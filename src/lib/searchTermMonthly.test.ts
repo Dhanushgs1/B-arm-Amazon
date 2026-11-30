@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { periodForMonth, periodContaining, periodDueOn, latestDuePeriod, bucketRows, toRow } from "./searchTermMonthly.ts";
+import { periodForMonth, periodContaining, latestDuePeriod, periodAwaitingMail, mailEligibleFrom, validateMonthData, bucketRows, toRow } from "./searchTermMonthly.ts";
 
 test("period is the whole calendar month: 31-day, 30-day and February", () => {
   assert.deepEqual(periodForMonth(2026, 10), { start: "2026-10-01", end: "2026-10-31", label: "Oct 2026" });
@@ -15,15 +15,37 @@ test("period is the whole calendar month: 31-day, 30-day and February", () => {
   assert.equal(periodContaining("2026-10-31").label, "Oct 2026");
 });
 
-test("mail is due only on the month's last day", () => {
-  assert.equal(periodDueOn("2026-10-31")?.label, "Oct 2026");
-  assert.equal(periodDueOn("2026-10-30"), null);
-  assert.equal(periodDueOn("2026-09-30")?.label, "Sep 2026");
-  assert.equal(periodDueOn("2027-02-28")?.label, "Feb 2027");
-  assert.equal(periodDueOn("2028-02-28"), null);
+test("the mail is never sent on the month's own last day — it waits for the month to end and settle", () => {
+  // Old behaviour: due ON 31 Oct at 9 AM, with the 31st (and the unsettled 30th) missing.
+  assert.notEqual(periodAwaitingMail("2026-10-31")?.label, "Oct 2026");
+  assert.equal(periodAwaitingMail("2026-11-30")?.label, "Oct 2026"); // Oct still waiting to be sent if never sent
+  assert.equal(periodAwaitingMail("2026-11-01"), null); // Oct ended hours ago — not settled
+  assert.equal(periodAwaitingMail("2026-11-02"), null);
+  assert.equal(periodAwaitingMail("2026-11-03")?.label, "Oct 2026");
+  assert.equal(periodAwaitingMail("2026-12-03")?.label, "Nov 2026");
+  assert.equal(periodAwaitingMail("2027-03-03")?.label, "Feb 2027");
+  assert.equal(mailEligibleFrom(periodForMonth(2026, 11)), "2026-12-03");
+  assert.equal(mailEligibleFrom(periodForMonth(2028, 2)), "2028-03-03");
+});
+
+test("latest due period is always the last month that has fully ended", () => {
   assert.equal(latestDuePeriod("2026-10-16").label, "Sep 2026");
-  assert.equal(latestDuePeriod("2026-10-31").label, "Oct 2026");
+  assert.equal(latestDuePeriod("2026-10-31").label, "Sep 2026");
   assert.equal(latestDuePeriod("2026-11-01").label, "Oct 2026");
+  assert.equal(latestDuePeriod("2027-01-05").label, "Dec 2026");
+});
+
+test("validation: both ends of the month must have data and the totals must agree", () => {
+  const period = periodForMonth(2026, 11);
+  const rows = (spend: number) => (spend ? [toRow({ searchTerm: "x", spend, sales: 0, orders: 0 })] : []);
+  assert.deepEqual(validateMonthData({ period, monthRows: rows(1000), firstDayRows: rows(30), lastDayRows: rows(40) }), { ok: true, problems: [] });
+  const noLast = validateMonthData({ period, monthRows: rows(1000), firstDayRows: rows(30), lastDayRows: [] });
+  assert.equal(noLast.ok, false);
+  assert.match(noLast.problems.join(";"), /last day \(30-11-2026\)/);
+  assert.equal(validateMonthData({ period, monthRows: [], firstDayRows: rows(30), lastDayRows: rows(40) }).ok, false);
+  const inconsistent = validateMonthData({ period, monthRows: rows(50), firstDayRows: rows(30), lastDayRows: rows(40) });
+  assert.equal(inconsistent.ok, false);
+  assert.match(inconsistent.problems.join(";"), /incomplete/);
 });
 
 test("sheets: orders 0 with spend, then non-overlapping ACOS bands", () => {

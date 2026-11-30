@@ -1,10 +1,17 @@
-// Monthly Search Terms mail (user, 2026-10-16): once a month, on the month's last day, the account's
-// Amazon search terms for that calendar month in four sheets — Orders 0, ACOS above 50%, ACOS 25–50%,
-// ACOS 13–25%.
+// Monthly Search Terms mail (user, 2026-10-16): once a month, the account's Amazon search terms for
+// the previous calendar month in four sheets — Orders 0, ACOS above 50%, ACOS 25–50%, ACOS 13–25%.
 //
 // Each period is a whole calendar month, 1st to its last day: the 31st in Jan, Mar, May, Jul, Aug, Oct
-// and Dec; the 30th in Apr, Jun, Sep and Nov; the 28th (29th in a leap year) in February. The mail goes
-// on that last day. Dates are IST calendar dates.
+// and Dec; the 30th in Apr, Jun, Sep and Nov; the 28th (29th in a leap year) in February. Dates are IST
+// calendar dates.
+//
+// WHEN it goes (changed 2026-11-30): the mail used to go at 9:00 AM IST ON the month's last day — so
+// the last day itself (15 of its 24 hours still to come) and the day before (Amazon's ad reports take
+// ~48h to settle) were missing or partial, and the "whole month" mail never had the whole month.
+// It now waits until SETTLE_DAYS full days after the month has ended (the 3rd of the next month), and
+// is only sent when the pulled data passes validateMonthData — the first and the last day of the
+// month both have search-term data, and the month's totals are consistent with them. Until then the
+// daily cron logs "waiting" and tries again the next day.
 //
 // Pure functions only (no imports) so node --test can run them; the API route is
 // src/pages/api/search-term-monthly-mail.ts and the Mail tab is on the Search Terms page.
@@ -31,19 +38,46 @@ export function periodContaining(date: string): MonthlyPeriod {
   return periodForMonth(Number(date.slice(0, 4)), Number(date.slice(5, 7)));
 }
 
-/** The period whose mail is due on `today` (its last day), or null. */
-export function periodDueOn(today: string): MonthlyPeriod | null {
-  const p = periodContaining(today);
-  return p.end === today ? p : null;
+/** Full days after a month ends before its data is treated as settled (Amazon ad reports finalise
+ *  over ~48 hours). The first send attempt is the (SETTLE_DAYS + 1)th of the next month. */
+export const SETTLE_DAYS = 2;
+
+const addDays = (d: string, n: number) => new Date(Date.parse(d + "T00:00:00Z") + n * 86_400_000).toISOString().slice(0, 10);
+
+/** The calendar month before the one `today` is in — the latest month that has fully ended. */
+export function latestDuePeriod(today: string): MonthlyPeriod {
+  return periodContaining(addDays(periodContaining(today).start, -1));
 }
 
-/** The most recent period whose mail day has come (today's, or the one before). */
-export function latestDuePeriod(today: string): MonthlyPeriod {
-  const due = periodDueOn(today);
-  if (due) return due;
-  const cur = periodContaining(today);
-  const before = new Date(Date.parse(cur.start + "T00:00:00Z") - 86_400_000).toISOString().slice(0, 10);
-  return periodContaining(before);
+/** First day the mail for `period` may be attempted: SETTLE_DAYS full days after it ended. */
+export function mailEligibleFrom(period: MonthlyPeriod): string {
+  return addDays(period.end, SETTLE_DAYS + 1);
+}
+
+/** The period the cron should be mailing on `today` — the previous month, once its data has had
+ *  SETTLE_DAYS to settle — or null (still too early). Never the month `today` is in. */
+export function periodAwaitingMail(today: string): MonthlyPeriod | null {
+  const prev = latestDuePeriod(today);
+  return today >= mailEligibleFrom(prev) ? prev : null;
+}
+
+export interface MonthValidation { ok: boolean; problems: string[] }
+
+/** Checks a pulled month before it is mailed:
+ *  - search terms came back for the month, with spend;
+ *  - the month's FIRST day and LAST day each have search-term spend (the data covers both ends —
+ *    a missing last day is exactly the old bug);
+ *  - the month's spend is at least the first and last days' spend together (the month pull and the
+ *    day pulls agree). */
+export function validateMonthData(input: { period: MonthlyPeriod; monthRows: SearchTermRow[]; firstDayRows: SearchTermRow[]; lastDayRows: SearchTermRow[] }): MonthValidation {
+  const spend = (rows: SearchTermRow[]) => rows.reduce((a, r) => a + r.spend, 0);
+  const problems: string[] = [];
+  const month = spend(input.monthRows), first = spend(input.firstDayRows), last = spend(input.lastDayRows);
+  if (!input.monthRows.length || month <= 0) problems.push(`no search-term spend came back for ${input.period.label}`);
+  if (first <= 0) problems.push(`no search-term data yet for the first day (${dmy(input.period.start)})`);
+  if (last <= 0) problems.push(`no search-term data yet for the last day (${dmy(input.period.end)})`);
+  if (month > 0 && month + 0.01 < first + last) problems.push(`the month's spend (${month.toFixed(2)}) is less than its first and last day together (${(first + last).toFixed(2)}) — the pull is incomplete`);
+  return { ok: problems.length === 0, problems };
 }
 
 export interface SearchTermRow {

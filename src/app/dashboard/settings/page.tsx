@@ -731,7 +731,7 @@ export default function SettingsPage() {
                 <SettingRow title="Monthly Summary" desc="Sent on the 1st of every month at 9:00 AM IST.">
                   <Toggle checked={monthlySummary} onChange={setMonthlySummary} />
                 </SettingRow>
-                <SettingRow title="Search Terms Monthly" desc="On the last day of every month at 9:00 AM IST: that month's search terms, 1st to the last day (30th / 31st; February 28th / 29th), in four sheets — Orders 0, ACOS above 50%, 25–50% and 13–25%. Status and Send now are on the Search Terms page's Mail tab.">
+                <SettingRow title="Search Terms Monthly" desc="After each month ends (from the 3rd of the next month, 9:00 AM IST, once the whole month's data is in): that month's search terms, 1st to the last day (30th / 31st; February 28th / 29th), in four sheets — Orders 0, ACOS above 50%, 25–50% and 13–25%. Status and Send now are on the Search Terms page's Mail tab.">
                   <Toggle checked={searchTermMonthly} onChange={setSearchTermMonthly} />
                 </SettingRow>
                 {(dailySummary || liveAlerts || fbaWarehouseAlerts || highAcosDaily || ratingDropAlerts || weeklySummary || monthlySummary || searchTermMonthly) && (

@@ -1,0 +1,67 @@
+// Synthetic data — NOT client data. Each block plants one known bug case with a known right answer.
+let idn = 0; const id = () => `00000000-0000-0000-0000-${String(++idn).padStart(12, "0")}`;
+const T = {};
+const add = (t, r) => (T[t] ||= []).push({ id: id(), ...r });
+const days = (a, b) => { const o = []; for (let d = new Date(a + "T00:00:00Z"); d.toISOString().slice(0, 10) <= b; d.setUTCDate(d.getUTCDate() + 1)) o.push(d.toISOString().slice(0, 10)); return o; };
+let oc = 1000000; const amzId = () => `402-${String(++oc).padStart(7, "0")}-${String(oc).padStart(7, "0")}`;
+
+// ── AMAZON (last week 16-22 Nov, this week 23-29 Nov) ──
+// SCG-B-1: 2 orders/day @ ₹500, every day of both weeks — but MIS (ERP) is MISSING 26 Nov.
+for (const d of days("2026-11-16", "2026-11-29")) for (let k = 0; k < 2; k++) {
+  const oid = amzId();
+  const row = { "amazon-order-id": oid, "purchase-date": `${d} 1${k}:15:00`, "order-status": "Shipped", sku: "SCG-B-1", quantity: "1", "item-price": "500.00", "product-name": "Gluco spark Meter" };
+  if (d !== "2026-11-26") add("amazon_orders", row);
+  // daily "AM ord" upload (UTC timestamp with offset), report_date = IST day
+  const utc = new Date(Date.parse(`${d}T1${k}:15:00+05:30`)).toISOString().replace(".000Z", "+00:00");
+  if (d >= "2026-11-23") add("barm_daily_am_orders", { order_id: oid, report_date: d, purchase_datetime: utc, order_status: "Shipped", sku: "SCG-B-1", product_name: "Gluco spark Meter", quantity: 1, item_price: 500, raw: { "order-item-id": `OI${oid}`, "purchase-date": utc } });
+}
+// SCG-B-2: one order placed 23 Nov 01:30 IST, stored by MIS WITH its UTC offset.
+add("amazon_orders", { "amazon-order-id": amzId(), "purchase-date": "2026-11-22T20:00:00+00:00", "order-status": "Shipped", sku: "SCG-B-2", quantity: "1", "item-price": "800.00", "product-name": "Gluco spark Strips" });
+// SCG-B-3: 2 orders last week @ ₹1000; this week 0 orders and 1 customer return.
+for (const d of ["2026-11-17", "2026-11-18"]) add("amazon_orders", { "amazon-order-id": amzId(), "purchase-date": `${d} 12:00:00`, "order-status": "Shipped", sku: "SCG-B-3", quantity: "1", "item-price": "1000.00", "product-name": "Gluco spark 50 Strips" });
+add("amazon_returns", { "Order ID": "402-1111111-1111111", "Return request date": "25-Nov-26", "Merchant SKU": "SCG-B-3", "Return quantity": "1", "Return type": "Customer return", "Item Name": "Gluco spark 50 Strips", "Order Amount": "1000", "Order quantity": "1", "Order date": "10-Nov-26" });
+// GSB01: no orders in either week, 1 FBA return this week; listing price ₹300.
+add("amazon_fba_returns", { "return-date": "2026-11-24T10:00:00+00:00", "order-id": "402-2222222-2222222", sku: "GSB01", quantity: "1", reason: "CUSTOMER_DAMAGED", "product-name": "Gluco Spark Bare" });
+add("barm_amazon_price_listing", { seller_sku: "GSB01", price: 300 });
+
+// ── FLIPKART (same weeks) ──
+const fk = (oi, od, d, status, qty, created, sku = "SCG-B-1") =>
+  add("fk_orders", { order_item_id: `OI:${oi}`, order_id: `OD:${od}`, order_date: `${d} 10:00:00`, order_item_status: status, sku: `SKU:${sku}`, quantity: String(qty), product_title: "Gluco spark", created_at: created });
+// Last week: 5 lines, 5 orders, each loaded once, DELIVERED.
+for (let i = 0; i < 5; i++) fk(`L${i}`, `LO${i}`, "2026-11-18", "DELIVERED", 1, "2026-11-25T06:00:00+00:00");
+// This week: 10 lines in 6 orders, each line loaded 3 times as its status advanced.
+for (let i = 0; i < 10; i++) {
+  const od = `TO${i % 6}`;
+  fk(`T${i}`, od, "2026-11-24", "APPROVED", 1, "2026-11-24 12:00:00+00");
+  fk(`T${i}`, od, "2026-11-24", "SHIPPED", 1, "2026-11-26 12:00:00+00");
+  fk(`T${i}`, od, "2026-11-24", "DELIVERED", 1, "2026-11-29 12:00:00+00");
+}
+// 2 lines approved, then cancelled in a later load.
+for (let i = 0; i < 2; i++) { fk(`C${i}`, `CO${i}`, "2026-11-25", "APPROVED", 1, "2026-11-25 12:00:00+00"); fk(`C${i}`, `CO${i}`, "2026-11-25", "CANCELLED", 1, "2026-11-27 12:00:00+00"); }
+// A partial return: one line, 3 units, exported in the latest load as 2 RETURNED + 1 DELIVERED.
+fk("P1", "PO1", "2026-11-23", "SHIPPED", 3, "2026-11-24 12:00:00+00");
+fk("P1", "PO1", "2026-11-23", "RETURNED", 2, "2026-11-29 12:00:00+00");
+fk("P1", "PO1", "2026-11-23", "DELIVERED", 1, "2026-11-29 12:00:00+00");
+add("barm_flipkart_listings", { seller_sku_id: "SCG-B-1", selling_price: 400, product_title: "Gluco spark", stock_count: 100 });
+// fk_returns: 3 returns this week in three date formats; one of them loaded twice.
+const fr = (rid, oi, date, created) => add("fk_returns", { "Return ID": rid, "Order Item ID": oi, "Order ID": "OD:X", SKU: "SCG-B-1", Quantity: "1", "Return Requested Date": date, "Return Type": "customer_return", created_at: created });
+fr("R1", "T1", "25-Nov-26", "2026-11-26 10:00:00+00");
+fr("R1", "T1", "25-Nov-26", "2026-11-29 10:00:00+00"); // repeat load
+fr("R2", "T2", "2026-11-26", "2026-11-29 10:00:00+00");
+fr("R3", "T3", "27/11/2026", "2026-11-29 10:00:00+00");
+
+// ── MEESHO (this week) ──
+const ms = (status, sub, date, created) => add("meesho_barm_ord", { "Reason for Credit Entry": status, "Sub Order No": sub, "Order Date": date, SKU: "SCG-B-1", Quantity: "1", "Supplier Listed Price (Incl. GST + Commission)": "350", "Product Name": "Gluco spark", created_at: created });
+const md = (status, sub, date, created) => add("barm_daily_ms_barm_orders", { order_status: status, sub_order_no: sub, report_date: date, sku: "SCG-B-1", quantity: 1, listed_price: 350, product_name: "Gluco spark", created_at: created });
+for (let i = 0; i < 5; i++) ms("DELIVERED", `M${i}_1`, "2026-11-24", "2026-11-28 09:00:00+00");
+// 2 sub-orders cancelled (daily upload, 27 Nov) — then a STALE meesho_barm_ord file (taken before the
+// cancellation) is loaded on 28 Nov and still says READY_TO_SHIP.
+for (let i = 0; i < 2; i++) { md("CANCELLED", `X${i}_1`, "2026-11-25", "2026-11-27T05:00:00.000+00:00"); ms("READY_TO_SHIP", `X${i}_1`, "2026-11-25", "2026-11-28 09:00:00+00"); }
+
+// ── WEBSITE: WooCommerce until 22 Oct, Shopify from 23 Oct ──
+const woo = (num, ddmmyyyy, sku, name, qty, total) => add("barm_online_orders", { "Order Number": num, "Order Date": `${ddmmyyyy} 11:00:00`, "Order Status": "Received", SKU: sku, "Item Name": name, Quantity: String(qty), "Order Total Amount": String(total), "created at": "2026-10-30T00:00:00Z" });
+["16", "17", "18", "19", "20"].forEach((d, i) => woo(`W${i}`, `${d}-10-2026`, "SCG-B-1", "Postpartum Kit", 1, 2699));
+woo("W9", "24-10-2026", "SCG-B-1", "Postpartum Kit", 1, 2699); // straggler on the old site after the move
+for (const d of days("2026-10-23", "2026-10-29")) add("barm_daily_google_orders", { invoice: `SHOPIFY-${d}-Postpartum kit`, order_date: d, product_name: "Postpartum kit", quantity: 2, price: 2699 });
+
+export const tables = T;

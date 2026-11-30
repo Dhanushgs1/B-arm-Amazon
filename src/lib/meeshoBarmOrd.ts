@@ -1,5 +1,6 @@
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { sharedFetch } from "@/lib/sharedFetch";
+import { mergeMeeshoSubOrders } from "@/lib/meeshoOrderRules";
 
 // Meesho orders now come from the Supabase table meesho_barm_ord (filled
 // outside this app), replacing the old /dashboard/meesho/upload page's
@@ -74,15 +75,10 @@ async function loadMeeshoOrderRows(): Promise<MeeshoOrderRow[]> {
     fetchAllRows(MEESHO_ORDERS_TABLE, (q) => q),
     fetchAllRows(MEESHO_DAILY_ORDERS_TABLE, (q) => q),
   ]);
-  const latest = new Map<string, MeeshoOrderRow>();
-  const keep = (row: MeeshoOrderRow) => {
-    if (!row.sub_order_no) return;
-    const prev = latest.get(row.sub_order_no);
-    if (!prev || row.created_at > prev.created_at) latest.set(row.sub_order_no, row);
-  };
-  raw.forEach((r) => keep(fromMeeshoBarmOrd(r)));
-  daily.forEach((r) => keep(fromDailyUpload(r)));
-  return [...latest.values()];
+  // Latest load per Sub Order No (by real time, not raw text), and a sub-order cancelled in ANY copy
+  // stays cancelled — a stale file loaded late must not turn a cancellation back into a sale
+  // (meeshoOrderRules.ts).
+  return mergeMeeshoSubOrders([...raw.map(fromMeeshoBarmOrd), ...daily.map(fromDailyUpload)]).rows;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

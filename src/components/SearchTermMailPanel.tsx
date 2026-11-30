@@ -7,7 +7,7 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabasePublic } from "@/lib/amazonReportUpload";
-import { SHEETS, istToday, periodContaining, latestDuePeriod, dmy } from "@/lib/searchTermMonthly";
+import { SHEETS, istToday, periodContaining, latestDuePeriod, mailEligibleFrom, dmy } from "@/lib/searchTermMonthly";
 import { CalendarClock, Download, Loader2, Mail, Send } from "lucide-react";
 
 const LOG_KEY = ["search_term_mail_log"];
@@ -22,6 +22,7 @@ const STATUS: Record<string, { text: string; cls: string }> = {
   sent: { text: "Mail sent", cls: "bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300" },
   failed: { text: "Mail failed", cls: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300" },
   paused: { text: "Not sent — email paused", cls: "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200" },
+  waiting: { text: "Waiting — month data not complete", cls: "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200" },
 };
 const chip = (s: string) => {
   const l = STATUS[s] ?? { text: s, cls: "bg-muted text-muted-foreground" };
@@ -61,7 +62,8 @@ export function SearchTermMailPanel({ keySlot }: { keySlot: string }) {
   const today = istToday();
   const current = periodContaining(today);
   const previous = latestDuePeriod(today);
-  const daysLeft = Math.round((Date.parse(current.end) - Date.parse(today)) / 86_400_000);
+  // The next mail: last month's if it is not sent yet, else this month's — each from the 3rd of the
+  // following month, once its data is complete (searchTermMonthly.ts).
 
   const settingsKey = ["email_settings", keySlot];
   const { data: settings } = useQuery<Record<string, unknown>>({
@@ -82,6 +84,9 @@ export function SearchTermMailPanel({ keySlot }: { keySlot: string }) {
     },
   });
   const lastSent = log?.find((r) => r.status === "sent" && !r.partial && r.period_end === previous.end);
+  const nextPeriod = lastSent ? current : previous;
+  const nextDate = lastSent ? mailEligibleFrom(current) : today >= mailEligibleFrom(previous) ? today : mailEligibleFrom(previous);
+  const daysLeft = Math.round((Date.parse(nextDate) - Date.parse(today)) / 86_400_000);
 
   const toggle = async () => {
     setBusy("toggle");
@@ -135,9 +140,10 @@ export function SearchTermMailPanel({ keySlot }: { keySlot: string }) {
         </div>
 
         <p className="mt-2 text-xs text-muted-foreground">
-          Goes out on the <b className="text-foreground">last day of every month at 9:00 AM IST</b> with that month&apos;s search terms from
-          the <b className="text-foreground">1st to the last day</b> — 31st in Jan, Mar, May, Jul, Aug, Oct, Dec; 30th in Apr, Jun, Sep, Nov;
-          28th / 29th in Feb. Sent to{" "}
+          Goes out <b className="text-foreground">after each month has ended — from the 3rd of the next month, 9:00 AM IST</b> — with
+          that month&apos;s search terms from the <b className="text-foreground">1st to the last day</b> (31st in Jan, Mar, May, Jul, Aug, Oct, Dec;
+          30th in Apr, Jun, Sep, Nov; 28th / 29th in Feb). It is sent only once the whole month&apos;s data is in — the first and last day
+          both have data and the totals agree; until then each daily run logs &quot;Waiting&quot; and tries again. Sent to{" "}
           <b className="text-foreground">{to || "— (set the notification email in Settings)"}</b>{cc && <> (cc {cc})</>}.
         </p>
 
@@ -148,7 +154,7 @@ export function SearchTermMailPanel({ keySlot }: { keySlot: string }) {
           </div>
           <div className="rounded-xl border border-border p-3">
             <p className="flex items-center gap-1 text-[11px] font-semibold text-muted-foreground"><CalendarClock className="h-3 w-3" /> Next mail</p>
-            <p className="text-sm font-bold">{dmy(current.end)}, 9:00 AM IST {daysLeft === 0 ? "(today)" : `(in ${daysLeft} day${daysLeft === 1 ? "" : "s"})`}</p>
+            <p className="text-sm font-bold">{nextPeriod.label}: from {dmy(nextDate)}, 9:00 AM IST {daysLeft <= 0 ? "(next daily run)" : `(in ${daysLeft} day${daysLeft === 1 ? "" : "s"})`}</p>
           </div>
           <div className="rounded-xl border border-border p-3">
             <p className="text-[11px] font-semibold text-muted-foreground">Last period ({previous.label})</p>

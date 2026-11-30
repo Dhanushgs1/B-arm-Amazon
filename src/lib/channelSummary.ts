@@ -4,7 +4,8 @@ import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
 import { loadMeeshoSkuPeriodData } from "@/lib/meeshoSkuPeriodData";
 import { loadBarmSkuPeriodData } from "@/lib/barmSkuPeriodData";
 import { fetchMisFkOrders, fetchMisFkReturns } from "@/lib/misAdapters";
-import { isFkSkeletonOrderRow } from "@/lib/flipkartOrderRules";
+import { dedupeFkOrderLines, isFkCancelled, fkOrderIdOf } from "@/lib/flipkartOrderRules";
+import { dedupeFkReturns } from "@/lib/flipkartReturnRules";
 import { DEFAULT_GST_MULTIPLIER } from "@/lib/masterProductSkuid";
 
 // Short "this period vs the previous period" summary for the Meesho, BARM and Flipkart Overview
@@ -107,7 +108,7 @@ export async function fetchBarmSummary(start: string, end: string): Promise<Chan
     previousRange: periods[0],
     dataThrough: data.dataThrough,
     returnsTracked: false,
-    note: "Sales = Order Total Amount once per order (includes shipping). Returns are not tracked — barm_online_orders has no returns data, so Net Orders = Orders.",
+    note: "Website: Shopify uploads from the first Shopify day on (Sales = Shopify Total sales), WooCommerce history before it (Sales = Order Total Amount once per order, includes shipping). Orders counts WooCommerce orders only — Shopify's export has no order numbers. Returns are not tracked, so Net Orders = Orders.",
   };
 }
 
@@ -116,11 +117,14 @@ export async function fetchBarmSummary(start: string, end: string): Promise<Chan
 // price (barm_flipkart_listings) × units, a COMPUTED figure (the order report carries no prices).
 export async function fetchFlipkartOrderSummary(start: string, end: string): Promise<ChannelSummary> {
   const periods = periodsFor(start, end);
-  const [orderRows, returnRows, listingRows] = await Promise.all([
+  const [orderRowsAll, returnRowsAll, listingRows] = await Promise.all([
     fetchMisFkOrders((q) => q.gte("order_date", periods[0].start).lte("order_date", end)),
     fetchMisFkReturns((q) => q.gte("return_requested_date", periods[0].start).lte("return_requested_date", end)).catch(() => []),
     fetchAllRows("barm_flipkart_listings", (q) => q).catch(() => []),
   ]);
+  // One copy per order line / return, at its latest status (fk_orders / fk_returns hold every load).
+  const orderRows = dedupeFkOrderLines(orderRowsAll).rows;
+  const returnRows = dedupeFkReturns(returnRowsAll).rows;
   const priceBySku = new Map<string, number>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (listingRows as any[]).forEach((r) => {
@@ -134,12 +138,12 @@ export async function fetchFlipkartOrderSummary(start: string, end: string): Pro
     let units = 0;
     let sales = 0;
     orderRows.forEach((r) => {
-      if (!inP(r.order_date) || isFkSkeletonOrderRow(r)) return;
-      if (String(r.order_item_status || "").toUpperCase().startsWith("CANCEL")) return;
+      if (!inP(r.order_date)) return;
+      if (isFkCancelled(r.order_item_status)) return;
       const qty = Number(r.quantity) || 0;
       units += qty;
       sales += qty * (priceBySku.get(String(r.sku || "").trim()) || 0);
-      if (r.order_id) ids.add(r.order_id);
+      ids.add(fkOrderIdOf(r));
     });
     let allReturns = 0;
     let customerReturns = 0;

@@ -1,7 +1,8 @@
 import * as XLSX from "xlsx-js-style";
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { fetchMisFkOrders, fetchMisFkReturns } from "@/lib/misAdapters";
-import { isFkSkeletonOrderRow } from "@/lib/flipkartOrderRules";
+import { dedupeFkOrderLines, isFkCancelled, fkOrderIdOf, averageOrderValue } from "@/lib/flipkartOrderRules";
+import { dedupeFkReturns } from "@/lib/flipkartReturnRules";
 import { categorizeTitle, resolveProductName, CATEGORY_COLORS } from "@/lib/categoryMap";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, gstMultiplierFromTax } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
@@ -78,7 +79,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
 
   // One fetch across the combined 2-week span; each period is a filter over it.
   // Listings is a current snapshot with no date column, so it is fetched whole.
-  const [orderRows, returnRows, listingRows, fsnRows, masterSkuid, productMarketing] = await Promise.all([
+  const [orderRowsAll, returnRowsAll, listingRows, fsnRows, masterSkuid, productMarketing] = await Promise.all([
     fetchMisFkOrders((q) => q.gte("order_date", lastWeek.start).lte("order_date", thisWeek.end)),
     fetchMisFkReturns((q) =>
       q.gte("return_requested_date", lastWeek.start).lte("return_requested_date", thisWeek.end)
@@ -95,6 +96,12 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   // master_product_marketing is the marketing team's freshest, most current master — checked
   // first; master_product_skuid only fills in a SKU it doesn't have.
   const resolveSkuidName = (sku: string, fallback: string) => resolveMarketingName(sku, resolveSkuidNameRaw(sku, fallback));
+
+  // fk_orders / fk_returns hold every load of Flipkart's reports, so each order line and each return
+  // appears once per load. One copy each, at its latest status — see flipkartOrderRules.ts /
+  // flipkartReturnRules.ts. (Skeleton rows are dropped inside dedupeFkOrderLines.)
+  const { rows: orderRows, stats: orderDedupe } = dedupeFkOrderLines(orderRowsAll);
+  const { rows: returnRows, duplicates: returnDuplicates } = dedupeFkReturns(returnRowsAll);
 
   if (!orderRows.length) {
     throw new Error(
@@ -139,6 +146,10 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   });
 
   const statsBySkuPeriod = new Map<string, Map<string, { orders: number; returns: number; adSpendTax: number }>>();
+  // Distinct Flipkart orders (order_id) per SKU per week — an order can hold several lines/units, so
+  // Orders and Units are different numbers, as on the Amazon report.
+  const orderIdsBySkuPeriod = new Map<string, Set<string>>();
+  const orderCountOf = (sku: string, label: string) => orderIdsBySkuPeriod.get(`${sku}|${label}`)?.size || 0;
   const ensureStat = (sku: string, label: string) => {
     let m = statsBySkuPeriod.get(sku);
     if (!m) { m = new Map(); statsBySkuPeriod.set(sku, m); }
@@ -155,14 +166,16 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   (orderRows as any[]).forEach((r) => {
     const sku = String(r.sku || "").trim();
     if (!sku || !r.order_date) return;
-    // Skeleton rows (no order_item_id) duplicate a real order line — see flipkartOrderRules.ts.
-    if (isFkSkeletonOrderRow(r)) return;
     const pd = periodForDate(String(r.order_date).slice(0, 10));
     if (!pd) return;
     const status = String(r.order_item_status || "").toUpperCase();
-    if (status.startsWith("CANCEL")) return;
+    if (isFkCancelled(status)) return;
     const s = ensureStat(sku, pd.label);
     s.orders += num(r.quantity);
+    const idKey = `${sku}|${pd.label}`;
+    let ids = orderIdsBySkuPeriod.get(idKey);
+    if (!ids) { ids = new Set(); orderIdsBySkuPeriod.set(idKey, ids); }
+    ids.add(fkOrderIdOf(r));
     // Without a Returns report the order report's own RETURNED status is the
     // only return signal there is; with one, returns come from it instead so
     // the same physical return isn't counted twice.
@@ -345,7 +358,8 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
         lastUnits: prev?.orders || 0, lastSales: prevSales,
         thisUnits: last?.orders || 0, thisSales: lastSales,
         delta, pct, reason, category: catBySku.get(p.sku) || "Other",
-        lastOrders: prev?.totalOrders || 0, thisOrders: last?.totalOrders || 0,
+        // Distinct orders (was net units — Total Orders — which made Orders and AOV disagree with Sales).
+        lastOrders: orderCountOf(p.sku, lastLabel), thisOrders: orderCountOf(p.sku, thisLabel),
         lastPrice, thisPrice,
         stock, returnsJump, thisReturns: last?.returns || 0,
         lastSpend: prev?.adSpendTax || 0, thisSpend: last?.adSpendTax || 0,
@@ -437,8 +451,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     const lastRev = ds.reduce((a, d) => a + d.lastSales, 0);
     const growth = lastRev > 0 ? thisRev / lastRev - 1 : 0;
     const units = ds.reduce((a, d) => a + d.thisUnits, 0);
-    // No distinct-order-id tracking in Flipkart's data (unlike Amazon) — "orders" here is
-    // the sum of each SKU's own Total Orders, same basis the "Flipkart Sales" sheet uses.
+    // Distinct orders per SKU, summed over the category's SKUs (an order holding two of its SKUs counts in each).
     const orders = ds.reduce((a, d) => a + d.thisOrders, 0);
     const returns = ds.reduce((a, d) => a + d.thisReturns, 0);
 
@@ -503,11 +516,20 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   const overallGrowth = totalLastRev > 0 ? totalThisRev / totalLastRev - 1 : totalThisRev > 0 ? 1 : 0;
   const totalThisUnits = deltas.reduce((a, d) => a + d.thisUnits, 0);
   const totalLastUnits = deltas.reduce((a, d) => a + d.lastUnits, 0);
-  const totalThisOrders = deltas.reduce((a, d) => a + d.thisOrders, 0);
-  const totalLastOrders = deltas.reduce((a, d) => a + d.lastOrders, 0);
+  // Distinct orders across every SKU shown — one order holding two SKUs is one order.
+  const globalOrderCount = (label: string) => {
+    const ids = new Set<string>();
+    deltas.forEach((d) => orderIdsBySkuPeriod.get(`${d.sku}|${label}`)?.forEach((id) => ids.add(id)));
+    return ids.size;
+  };
+  const totalThisOrders = globalOrderCount(thisLabel);
+  const totalLastOrders = globalOrderCount(lastLabel);
   const ordersGrowthPct = totalLastOrders > 0 ? totalThisOrders / totalLastOrders - 1 : 0;
   const unitsGrowthPct = totalLastUnits > 0 ? totalThisUnits / totalLastUnits - 1 : 0;
-  const avgOrderValue = totalThisOrders > 0 ? totalThisRev / totalThisOrders : 0;
+  // AOV = this week's sales ÷ this week's distinct orders, both over the same non-cancelled,
+  // de-duplicated order lines of the SKUs shown. It used to divide GROSS sales (every unit ordered)
+  // by NET units after returns — two different bases, which inflated AOV in any week with returns.
+  const avgOrderValue = averageOrderValue(totalThisRev, totalThisOrders);
   const aspThis = totalThisUnits > 0 ? totalThisRev / totalThisUnits : 0;
   const aspLast = totalLastUnits > 0 ? totalLastRev / totalLastUnits : 0;
   const aspChangePct = aspLast > 0 ? aspThis / aspLast - 1 : 0;
@@ -1727,6 +1749,8 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     ["'Sales (Price x Orders)' is COMPUTED, not realised revenue. Flipkart's order export carries no monetary columns at all, so there is no per-order price to sum — only the Earn More report has real money on it, and it is not used here. This column multiplies the CURRENT listing price by units ordered, so it ignores per-order discounts, offers and settlement deductions and will read HIGH against what actually landed in the bank. Use it for week-over-week direction, not for accounting."],
     ["Growth % compares this week's 'Sales (Price x Orders)' against last week's. It is blank for the first week, which has nothing to compare against."],
     ["Orders = SUM OF UNITS ordered (quantity), not the number of order records. CANCELLED lines are excluded: they never sold, so counting them would inflate both Orders and the sales figure."],
+    [`De-duplication: the order feed holds every load of the Order report, so each order line is counted once, at its latest status (latest load; without a load time, the most advanced status). This build read ${orderDedupe.input} order rows and kept ${orderDedupe.output} order lines (${orderDedupe.olderSnapshots} older copies, ${orderDedupe.exactRepeats} exact repeats and ${orderDedupe.skeletons} rows without an order item ID dropped${orderDedupe.unstampedConflicts ? `; ${orderDedupe.unstampedConflicts} lines had several statuses and no load time, so their most advanced status was used` : ""}). Each return is counted once too (${returnDuplicates} repeated return rows dropped).`],
+    ["Executive Dashboard 'Total Orders' and 'Avg Order Value' count DISTINCT Flipkart orders (order ID) — an order holding several units or SKUs is one order. Avg Order Value = this week's sales ÷ this week's distinct orders, both over the same non-cancelled lines."],
     [hasReturnsReport
       ? "Returns come from the uploaded Returns report, by Return Requested Date — which is why a return can belong to an order placed before this window, and Returns can exceed Orders for a SKU."
       : "No Returns report uploaded for this window, so Returns fall back to the Order report's own RETURNED status. Upload the Returns report for a fuller picture (it tracks in-transit returns the order report still shows as pending)."],

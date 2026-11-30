@@ -122,7 +122,10 @@ export function istDayWindowUtc(start: string, end: string): { gte: string; lt: 
 // order/return from ~18:30 UTC onward on the wrong (earlier) calendar day —
 // the same drift istDayWindowUtc's own comment documents.
 export function istDateOnly(utcIso: string): string {
-  const d = new Date(utcIso);
+  // A value with no zone is read as UTC, never as the machine's local time (new Date() on a naive
+  // string uses local time, so a browser in India and the UTC server put the same row on different days).
+  const s = String(utcIso).trim();
+  const d = new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(s) || !/\d{2}:\d{2}/.test(s) ? s : `${s.replace(" ", "T")}Z`);
   d.setUTCMinutes(d.getUTCMinutes() + 330);
   return d.toISOString().slice(0, 10);
 }

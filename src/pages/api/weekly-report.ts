@@ -14,6 +14,7 @@ import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
 import { readEmailSettings } from "@/lib/emailSettingsStore";
 import * as XLSX from "xlsx-js-style";
+import { istToday, addDaysIso } from "@/lib/amazonOrderTimeRules";
 
 // See send-email.ts's own config comment — this route's Supabase fetches (MIS orders/returns
 // across two weeks, ad-spend tables, the attached workbook) can run long, so it needs the same
@@ -104,8 +105,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const cc = toBody !== undefined ? ccBody : DEFAULT_CC;
 
   // Windows: this week = [end-6, end]; last week = [end-13, end-7]. Default end = yesterday.
+  // Default end = yesterday in IST (the server runs in UTC: before 05:30 IST its local "yesterday" was
+  // the day before IST yesterday, so a manual run in the early morning reported a week a day stale).
   let end = endDate as string | undefined;
-  if (!end) { const d = new Date(); d.setDate(d.getDate() - 1); end = iso(d); }
+  if (!end) end = addDaysIso(istToday(), -1);
   const endD = new Date(end + "T00:00:00");
   const thisStart = new Date(endD); thisStart.setDate(endD.getDate() - 6);
   const lastEnd = new Date(endD); lastEnd.setDate(endD.getDate() - 7);

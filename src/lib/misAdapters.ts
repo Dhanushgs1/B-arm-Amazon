@@ -1,6 +1,8 @@
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import type { UploadReportType } from "@/lib/amazonReportUpload";
+import { parseFkReturnDate } from "@/lib/flipkartReturnRules";
+import { misPurchaseDateToUtcIso, istDateOf } from "@/lib/amazonOrderTimeRules";
 
 // Adapters for the 6 report tables the client moved from this app's own
 // upload-populated barm_* tables to the pre-existing MIS (management
@@ -101,11 +103,10 @@ function dateOnly(v: unknown): string | null {
 // IST wall-clock time, not UTC — this converts it to the genuine UTC instant
 // (explicit "+05:30" offset, so the result doesn't depend on the server
 // process's own timezone).
+// A value that DOES carry its own offset ("...+00:00" / "Z") is that exact instant and must not be
+// shifted again — see misPurchaseDateToUtcIso in amazonOrderTimeRules.ts.
 function istWallClockToUtcIso(v: unknown): string | null {
-  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(str(v));
-  if (!m) return null;
-  const d = new Date(`${m[1]}T${m[2]}+05:30`);
-  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  return misPurchaseDateToUtcIso(v);
 }
 
 // ── in-memory filter shim ───────────────────────────────────────────────────
@@ -204,7 +205,8 @@ function mapMisAmazonOrderRow(row: RawRow) {
     // adSpendReportExport.ts) — never accidentally collapsing two genuinely
     // distinct line items that happen to share status+quantity.
     order_item_id: str(row.id),
-    purchase_date: purchaseUtcIso ? purchaseUtcIso.slice(0, 10) : null,
+    // The IST business day (was the UTC date, a day early for every order after 18:30 UTC).
+    purchase_date: purchaseUtcIso ? istDateOf(purchaseUtcIso) : null,
     purchase_datetime: purchaseUtcIso,
     order_status: str(row["order-status"]),
     fulfillment_channel: str(row["fulfillment-channel"]),
@@ -348,9 +350,11 @@ function mapMisFkReturnRow(row: RawRow) {
     total_price: toNum(row["Total Price"]),
     quantity: toInt(row.Quantity),
     ff_type: str(row["FF Type"]),
-    return_requested_date: parseDDMonYY(row["Return Requested Date"]),
-    return_approval_date: parseDDMonYY(row["Return Approval Date"]),
-    completed_date: parseDDMonYY(row["Completed Date"]),
+    // fk_returns' dates arrive in several formats (DD-Mon-YY, ISO, DD/MM/YYYY, Excel serial …) —
+    // parseDDMonYY read only the first, so every other row fell out of every report window.
+    return_requested_date: parseFkReturnDate(row["Return Requested Date"]),
+    return_approval_date: parseFkReturnDate(row["Return Approval Date"]),
+    completed_date: parseFkReturnDate(row["Completed Date"]),
     return_status: str(row["Return Status"]),
     completion_status: str(row["Completion Status"]),
     return_type: str(row["Return Type"]),

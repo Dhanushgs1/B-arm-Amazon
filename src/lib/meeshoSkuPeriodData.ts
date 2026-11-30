@@ -1,6 +1,7 @@
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { EXCLUDED_CATEGORIES, type PeriodWindow, type ProductRow } from "@/lib/amazonSkuPeriodData";
 import { fetchMeeshoOrderRows, fetchMeeshoReturnRows } from "@/lib/meeshoBarmOrd";
+import { isMeeshoCancelled } from "@/lib/meeshoOrderRules";
 import { categorizeTitle, resolveProductName } from "@/lib/categoryMap";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver } from "@/lib/masterProductSkuid";
@@ -93,7 +94,7 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] })
   orderRows.forEach((r) => {
     const pd = periodForDate(r.order_date);
     if (!r.sku || !pd) return;
-    if (r.order_status.toUpperCase().startsWith("CANCEL")) return;
+    if (isMeeshoCancelled(r.order_status)) return;
     const qty = Number(r.quantity) || 0;
     const s = ensurePeriodStat(r.sku, pd.label);
     s.orders += qty;

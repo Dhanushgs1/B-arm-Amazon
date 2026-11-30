@@ -147,10 +147,10 @@ async function runForSlot(req: NextApiRequest, slot: string, isMonday: boolean, 
   if (isMonday && (s.ratingDropAlerts ?? slot === "B")) {
     results.ratingDrop = await callReportEndpoint(req, "/api/rating-drop-alert", acct, `[${slot}] Rating drop`);
   }
-  // Monthly Search Terms — on the month's last day, that calendar month's search terms (1st to 30th /
-  // 31st; Feb 28th / 29th) in four sheets (Orders 0, ACOS >50%, 25–50%, 13–25%). The route itself
-  // decides whether today is the mail day and sends at most once per period (search-term-monthly-mail.ts).
-  // On by default for B-ARM.
+  // Monthly Search Terms — the previous calendar month's search terms (1st to its last day) in four
+  // sheets (Orders 0, ACOS >50%, 25–50%, 13–25%), from the 3rd of the next month and only once that
+  // month's data is complete. The route decides whether it is due, validates the data and sends at
+  // most once per period (search-term-monthly-mail.ts). On by default for B-ARM.
   if (s.searchTermMonthly ?? slot === "B") {
     results.searchTermMonthly = await callReportEndpoint(req, "/api/search-term-monthly-mail", acct, `[${slot}] Search terms monthly`);
   }

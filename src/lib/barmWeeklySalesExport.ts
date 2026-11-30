@@ -15,7 +15,7 @@ const BARM_CHANNEL: WeeklyChannel = {
   listingCheck: "website listing and search visibility",
   pulledAtNote: (dataPulledAt) => `Data pulled at: ${dataPulledAt}.`,
   methodNotes: [
-    "Source (Supabase): barm_online_orders — BARM website orders.",
+    "Source (Supabase): Shopify — the website's current store — from the daily 'Total sales by product' uploads (barm_daily_google_orders, invoice SHOPIFY-…), for every day from the first Shopify file on; WooCommerce history (barm_online_orders) for the days before it. A day is never read from both.",
     "Orders = units ordered, by Order Date. Only 'Received' orders count; rows whose shifted columns say 'cancelled' (Order Total Tax Amount) or 'RETURNED' (COD Fee) are skipped.",
     "Total Sales = Order Total Amount, counted once per order (it includes shipping). A single-product order's total is that product's sale. Multi-product orders can't be split without guessing, so each week's multi-product orders are summed into one 'Multi-product orders (not split)' row, with Price 0. Price = Total Sales ÷ Orders.",
     "All Returns / Customer Returns read 'Not tracked' — barm_online_orders has no returns data — so Total Orders = Orders.",

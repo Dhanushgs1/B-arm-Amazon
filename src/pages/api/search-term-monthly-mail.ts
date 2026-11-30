@@ -1,13 +1,15 @@
 // Monthly Search Terms mail (src/lib/searchTermMonthly.ts): the account's Amazon search terms for the
 // calendar month (1st to its last day — 30th / 31st, Feb 28th / 29th) in four sheets — Orders 0, ACOS above 50%,
-// ACOS 25–50%, ACOS 13–25% — mailed on the period's last day to the slot's Settings recipients.
+// ACOS 25–50%, ACOS 13–25% — mailed once the month has ended, its data has settled and passed the
+// checks in validateMonthData (searchTermMonthly.ts), to the slot's Settings recipients.
 // Search terms come live from SellerMate (get_search_term_performance), grouped like the Search Terms
 // page (search term × campaign × ad group). Every send is logged in barm_search_term_mail_log, which
 // the Search Terms page's Mail tab shows.
 //
 // Callers:
-//   - the daily 9:00 AM IST cron (scheduled-reports.ts), trigger "cron": sends only on the period's
-//     last day, once per slot and period;
+//   - the daily 9:00 AM IST cron (scheduled-reports.ts), trigger "cron": from the 3rd of the next
+//     month, the previous month — once per slot and period, and only when the pulled data is complete
+//     (otherwise it logs "waiting" and tries again the next day);
 //   - the Mail tab: "Send now" (trigger "manual") mails the current period so far, and "Download"
 //     (download: true) returns the workbook without mailing.
 //
@@ -24,7 +26,7 @@ import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth"
 import { emailSendingPaused, EMAIL_PAUSED_ERROR } from "@/lib/emailPause";
 import { escapeHtml } from "@/lib/htmlEscape";
 import {
-  SHEETS, bucketRows, toRow, istToday, periodContaining, periodDueOn, latestDuePeriod, dmy,
+  SHEETS, bucketRows, toRow, istToday, periodContaining, periodAwaitingMail, latestDuePeriod, mailEligibleFrom, validateMonthData, dmy,
   type MonthlyPeriod, type SearchTermRow,
 } from "@/lib/searchTermMonthly";
 
@@ -157,8 +159,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const today = istToday();
   let period: MonthlyPeriod & { partial: boolean };
   if (trigger === "cron") {
-    const due = periodDueOn(today);
-    if (!due) return res.status(200).json({ emailed: false, skipped: `not due — the ${periodContaining(today).label} mail goes on ${periodContaining(today).end}` });
+    const due = periodAwaitingMail(today);
+    if (!due) {
+      const prev = latestDuePeriod(today);
+      return res.status(200).json({ emailed: false, skipped: `not due — the ${prev.label} mail waits for the whole month's data to settle (from ${dmy(mailEligibleFrom(prev))})` });
+    }
     period = { ...due, partial: false };
   } else if (body.period === "previous") {
     period = { ...latestDuePeriod(today), partial: false };
@@ -192,6 +197,22 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const rows = await fetchSearchTerms(apiKey, accountId, workspaceId, period.start, period.end);
     const buckets = bucketRows(rows);
     const counts = Object.fromEntries(SHEETS.map((x) => [x.key, buckets[x.key].length]));
+
+    // A whole-month mail (cron, or the Mail tab's "previous month") goes only when the month's data
+    // is complete: both its first and last day have search-term data, and the totals agree. If not,
+    // nothing is mailed — the cron logs "waiting" and tries again tomorrow.
+    if (!period.partial && trigger !== "download") {
+      const [firstDayRows, lastDayRows] = [
+        await fetchSearchTerms(apiKey, accountId, workspaceId, period.start, period.start),
+        await fetchSearchTerms(apiKey, accountId, workspaceId, period.end, period.end),
+      ];
+      const check = validateMonthData({ period, monthRows: rows, firstDayRows, lastDayRows });
+      if (!check.ok) {
+        const reason = `Not sent — ${period.label} data is not complete yet: ${check.problems.join("; ")}. Tries again on the next daily run.`;
+        await log("waiting", counts, reason);
+        return res.status(200).json({ emailed: false, status: "waiting", period, counts, error: reason });
+      }
+    }
     const wb = buildWorkbook(buckets, period);
     const content = (XLSX.write(wb, { type: "buffer", bookType: "xlsx", compression: true }) as Buffer).toString("base64");
     const filename = `${accountName}_Search_Terms_${period.start}_to_${period.end}.xlsx`;

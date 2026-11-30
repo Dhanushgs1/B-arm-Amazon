@@ -2,7 +2,8 @@ import * as XLSX from "xlsx-js-style";
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { FK_REPORT_LABEL } from "@/lib/flipkartReportUpload";
 import { fetchMisFkOrders, fetchMisFkReturns } from "@/lib/misAdapters";
-import { isFkSkeletonOrderRow } from "@/lib/flipkartOrderRules";
+import { dedupeFkOrderLines } from "@/lib/flipkartOrderRules";
+import { dedupeFkReturns } from "@/lib/flipkartReturnRules";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, gstMultiplierFromTax } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 
@@ -201,7 +202,9 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     fetchAllRows(EARN_MORE_TABLE, (q) => q.gte("order_date", win30.start).lte("order_date", endDate)),
     fetchMisFkOrders((q) => q.gte("order_date", win30.start).lte("order_date", endDate)),
     fetchAllRows(LISTINGS_TABLE, (q) => q).catch(() => []),
-    fetchMisFkReturns((q) => q.gte("return_requested_date", win30.start).lte("return_requested_date", endDate)).catch(() => []),
+    fetchMisFkReturns((q) => q.gte("return_requested_date", win30.start).lte("return_requested_date", endDate))
+      .then((rows) => dedupeFkReturns(rows).rows)
+      .catch(() => []),
     fetchMasterSkuidMap(),
     fetchProductMarketingMap(),
   ]);
@@ -222,17 +225,12 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   // quantity stay in the key so the two legs of a partial return — which share
   // ONE order_item_id — both survive. See dedupeOrderReportRows in
   // flipkartReportUpload.ts.
-  const seenOrderKeys = new Set<string>();
+  // …and, on top of that, fk_orders holds every LOAD of the order report, so one order line appears
+  // once per status it passed through (APPROVED, SHIPPED, DELIVERED …) — the triple key above kept
+  // every one of them. dedupeFkOrderLines keeps each line once, at its latest load's status, and
+  // still keeps both legs of a partial return from that load (flipkartOrderRules.ts).
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const dedupedOrderRows = (orderRows as any[]).filter((r) => {
-    // Skeleton rows (no order_item_id) duplicate a real order line; the key below would otherwise
-    // keep one of them per quantity — see flipkartOrderRules.ts.
-    if (isFkSkeletonOrderRow(r)) return false;
-    const key = `${r.order_item_id}|${r.order_item_status}|${r.quantity}`;
-    if (seenOrderKeys.has(key)) return false;
-    seenOrderKeys.add(key);
-    return true;
-  });
+  const dedupedOrderRows = dedupeFkOrderLines(orderRows as any[]).rows;
 
   if (!fsnRows.length && !earnRows.length && !dedupedOrderRows.length) {
     throw new Error(

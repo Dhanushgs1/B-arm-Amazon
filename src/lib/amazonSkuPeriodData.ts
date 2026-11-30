@@ -7,6 +7,8 @@ import { categorizeTitle, resolveProductName } from "@/lib/categoryMap";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, fetchMasterSkuidAmazonCatalog } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
+import { fillMissingMisDays, type AmOrderRow } from "@/lib/amazonWeeklyFillRules";
+import { returnsOnlyPrice, returnUnitValue, periodFigures } from "@/lib/amazonReturnRules";
 
 // Per-SKU, per-period Amazon sales figures from the app's synced MIS tables (orders, AM/FBA/
 // SellerFlex returns) — never live SellerMate. Shared by the Weekly Sales Report (two periods:
@@ -86,8 +88,13 @@ export async function loadAmazonSkuPeriodData(opts: {
   const coveragePromise = fetchAllMisReportDataInfo();
   // Fetch every relevant row once across the whole span of the periods, split by date in memory
   // below — same "fetch once, filter per window" approach historicalAnalysisReportExport.ts uses for its 30/7-day windows.
-  const [orderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
+  let dailyUploadError: string | null = null;
+  const [misOrderRows, dailyOrderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
     fetchMisAmazonOrders((q) => q.gte("purchase_datetime", ordersWindow.gte).lt("purchase_datetime", ordersWindow.lt)),
+    // The seller's own daily "AM ord" uploads — only used to fill IST days the MIS feed has no orders
+    // for at all (see amazonWeeklyFillRules.ts). report_date is the IST business day.
+    fetchAllRows("barm_daily_am_orders", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd), ["report_date", "id"])
+      .catch((e: unknown) => { dailyUploadError = e instanceof Error ? e.message : String(e); return []; }),
     fetchMisAmazonReturns((q) => q.gte("return_request_date", rangeStart).lte("return_request_date", rangeEnd)),
     fetchMisFbaReturns((q) =>
       q.gte("return_date", fbaReturnsWindow.gte).lt("return_date", fbaReturnsWindow.lt)
@@ -131,6 +138,10 @@ export async function loadAmazonSkuPeriodData(opts: {
   // days than the one it's compared against, and every Growth % reads
   // catastrophically negative for no reason other than missing data — see
   // the identical check in flipkartWeeklySalesExport.ts, which this mirrors.
+  // MIS (ERP) orders, plus the verified daily upload's orders for any IST day MIS has none for —
+  // never both for the same day or the same order, so nothing is counted twice.
+  const fill = fillMissingMisDays(misOrderRows as unknown as AmOrderRow[], dailyOrderRows, rangeStart, rangeEnd);
+  const orderRows = fill.rows;
   const orderDates = orderRows.map((r) => r.purchase_date).filter((d): d is string => !!d).sort();
   const dataThrough = orderDates.length ? orderDates[orderDates.length - 1] : null;
   const staleDays = dataThrough
@@ -149,6 +160,19 @@ export async function loadAmazonSkuPeriodData(opts: {
     "All Returns and Customer Returns are understated for those days, so Total Orders and Total Sales are overstated.",
     fmtDot
   );
+  if (fill.filledDays.length) {
+    returnCoverageWarnings.push(
+      `ℹ Orders for ${fill.filledDays.map(fmtDot).join(", ")} are missing from the MIS (ERP) amazon_orders feed, so they were taken from the verified daily "AM ord" upload (barm_daily_am_orders) instead. Only whole days MIS has no orders for are filled; an order already in MIS is never added again.`
+    );
+  }
+  if (fill.thinDays.length) {
+    returnCoverageWarnings.push(
+      `⚠ The MIS (ERP) feed has fewer orders than the daily upload on ${fill.thinDays.map((d) => `${fmtDot(d.date)} (${d.misOrders} vs ${d.dailyOrders})`).join(", ")}. Those days were NOT topped up (to avoid double counting), so their orders may be understated — re-sync MIS for them.`
+    );
+  }
+  if (dailyUploadError) {
+    returnCoverageWarnings.push(`⚠ The daily "AM ord" upload table could not be read (${dailyUploadError}), so days missing from the MIS feed were not filled.`);
+  }
 
   // Uploaded Price/Listing snapshot, keyed by SKU. Two uses: filling in a shelf price for a period
   // where a SKU had zero orders, and standing in for an order row whose own price came through as 0.
@@ -239,11 +263,19 @@ export async function loadAmazonSkuPeriodData(opts: {
   });
   const adsOf = (sku: string, label: string) => adsBySkuPeriod.get(`${sku}|${label}`);
   const hasAdData = adRows.length > 0;
+  // Return rows name the product too — a SKU with returns but no orders in the window otherwise
+  // showed as its raw SKU and could be filed under "Other", which the report hides (amazonReturnRules.ts).
+  const returnNameBySku = new Map<string, string>();
+  const amReturnsBySku = new Map<string, { order_amount?: unknown; order_quantity?: unknown }[]>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   amReturnRows.forEach((r: any) => {
     if (!r.merchant_sku || !r.return_request_date) return;
     const pd = periodForDate(String(r.return_request_date).slice(0, 10));
     if (!pd) return;
+    if (r.item_name && !returnNameBySku.has(r.merchant_sku)) returnNameBySku.set(r.merchant_sku, r.item_name);
+    const list = amReturnsBySku.get(r.merchant_sku) || [];
+    list.push(r);
+    amReturnsBySku.set(r.merchant_sku, list);
     const qty = r.return_quantity || 0;
     const s = ensurePeriodStat(r.merchant_sku, pd.label);
     s.allReturns += qty;
@@ -258,6 +290,7 @@ export async function loadAmazonSkuPeriodData(opts: {
     // Analysis Report, which already bucketed FBA returns by IST.
     const pd = periodForDate(istDateOnly(r.return_date));
     if (!pd) return;
+    if (r.product_name && !returnNameBySku.has(r.sku)) returnNameBySku.set(r.sku, r.product_name);
     const qty = r.quantity || 0;
     const s = ensurePeriodStat(r.sku, pd.label);
     s.allReturns += qty;
@@ -318,7 +351,7 @@ export async function loadAmazonSkuPeriodData(opts: {
   const ensureProduct = (sku: string): ProductRow => {
     let p = products.get(sku);
     if (!p) {
-      const rawName = nameBySku.get(sku) || sku;
+      const rawName = nameBySku.get(sku) || returnNameBySku.get(sku) || sku;
       // Product Master's approved name wins over both the order-report name and the older
       // hand-maintained SKU_NAME_MAP in categoryMap.ts — same seller-curated priority as the
       // Amazon Sales report. A SKU the master doesn't have yet keeps whatever name resolveProductName
@@ -346,15 +379,21 @@ export async function loadAmazonSkuPeriodData(opts: {
       // reduces Total Orders by every return reported. Left unclamped: a return
       // recorded with no matching order THIS window (the order belongs to an
       // earlier period) legitimately goes negative.
-      const totalOrders = raw.orders - raw.allReturns;
-      const price = raw.orders > 0 ? raw.totalSales / raw.orders : 0;
-      // Total Sales must reflect the SAME net-of-returns units as Total Orders —
-      // raw.totalSales is the gross revenue for every unit ORDERED this period,
-      // so a fully-returned order (Total Orders 0) still showed its full gross
-      // revenue instead of 0. Also flagged by the seller (A019-13: Total Orders
-      // 0 but Total Sales showed 3,156, i.e. Orders x Price instead of Total
-      // Orders x Price).
-      const totalSales = price * totalOrders;
+      //
+      // A period with returns but NO orders takes a fallback price (the SKU's price in another period
+      // of this report, else the return's own Order Amount ÷ quantity, else the listing price), so
+      // those returns reduce Total Sales exactly as they reduce Total Orders. Before, Price was 0 and
+      // the returns came off Total Orders only — see amazonReturnRules.ts.
+      const otherPeriodPrice = periods
+        .map((o) => periodMap.get(o.label))
+        .map((o) => (o && o.orders > 0 ? o.totalSales / o.orders : 0))
+        .find((v) => v > 0);
+      const fallbackPrice = returnsOnlyPrice({
+        otherPeriodPrice,
+        returnUnitValue: returnUnitValue(amReturnsBySku.get(sku) || []),
+        listingPrice: catalogPriceBySku.get(sku),
+      });
+      const { totalOrders, price, totalSales } = periodFigures(raw, fallbackPrice);
       p.periods[pd.label] = { orders: raw.orders, allReturns: raw.allReturns, returns: raw.returns, totalOrders, price, totalSales };
       p.grandTotalSales += totalSales;
     });
