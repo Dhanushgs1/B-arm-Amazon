@@ -94,7 +94,7 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
   for (let c = 0; c < 5; c++) { const cell = wsS[XLSX.utils.encode_cell({ r: 5, c })]; if (cell) cell.s = head; }
   const lastMetricRow = 5 + sAoa.slice(6).findIndex((row) => !row.length) ;
   for (let r = 6; r <= lastMetricRow; r++) {
-    for (let c = 1; c <= 3; c++) { const cell = wsS[XLSX.utils.encode_cell({ r, c })]; if (cell && cell.t === "n") cell.z = "#,##0.##"; }
+    for (let c = 1; c <= 3; c++) { const cell = wsS[XLSX.utils.encode_cell({ r, c })]; if (cell && cell.t === "n") cell.z = Number.isInteger(cell.v) ? "#,##0" : "#,##0.00"; }
     const pc = wsS[XLSX.utils.encode_cell({ r, c: 4 })]; if (pc && pc.t === "n") pc.z = "0.0%";
   }
   wsS["!cols"] = [{ wch: 28 }, { wch: 20 }, { wch: 20 }, { wch: 14 }, { wch: 10 }];
