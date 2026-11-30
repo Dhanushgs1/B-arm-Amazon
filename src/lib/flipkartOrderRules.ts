@@ -244,3 +244,16 @@ export function fkInvoiceIndex(misRows: Record<string, unknown>[]): Map<string, 
 }
 
 export const fkInvoiceKey = (orderId: unknown, sku: unknown) => `${misOid(orderId)}|${misSku(sku)}`;
+
+/** Days in [start, end] with no Flipkart order line at all in fk_orders. Flipkart sells every day, so
+ *  such a day is missing data (not loaded yet, or a gap in the load), never a day of zero sales —
+ *  reports list these days in a data-availability warning instead of showing them as ₹0. */
+export function fkDaysWithoutData(orderDates: readonly unknown[], start: string, end: string): string[] {
+  const have = new Set(orderDates.map((d) => String(d ?? "").slice(0, 10)).filter(Boolean));
+  const out: string[] = [];
+  for (let t = Date.parse(`${start}T00:00:00Z`); t <= Date.parse(`${end}T00:00:00Z`); t += 86_400_000) {
+    const d = new Date(t).toISOString().slice(0, 10);
+    if (!have.has(d)) out.push(d);
+  }
+  return out;
+}

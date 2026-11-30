@@ -60,7 +60,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       const td = (v: string, bold = false) => `<td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right${bold ? ";font-weight:700" : ""}">${v}</td>`;
       return `<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:600">${CHANNEL_LABEL[c]}</td>`
         + td(b.current.units.toLocaleString("en-IN")) + td(b.current.orders.toLocaleString("en-IN")) + td(b.current.allReturns.toLocaleString("en-IN"))
-        + td(b.current.invoice ? `${money(b.current.invoice.sales)} invoiced${b.current.invoice.missingUnits ? ` (+${b.current.invoice.missingUnits} units not yet invoiced)` : ""}` : money(b.current.grossSales))
+        + td(money(b.current.grossSales))
         + td(money(b.current.netSales), true) + td(pct(change(b.previous.netSales, b.current.netSales))) + `</tr>`;
     }).join("");
     const gaps = [
@@ -70,7 +70,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     ];
     const html = `<div style="font-family:Arial,sans-serif;font-size:13px;color:#111827"><p>Hi team,</p>`
       + `<p>${ACCOUNT} sales for <b>${esc(windows.current.label)}</b> (vs ${esc(windows.previous.label)}). Each marketplace's Monthly Sales Report is attached — the same workbook as its Download page.</p>`
-      + `<table style="border-collapse:collapse;margin:10px 0"><tr style="background:#eef2ff">${["Marketplace", "Units", "Orders", "Returns", "Gross sales (Flipkart: invoiced)", "Net sales", `vs ${esc(windows.previous.label)}`].map((h) => `<th style="padding:6px 10px;border:1px solid #e5e7eb">${h}</th>`).join("")}</tr>${rows}</table>`
+      + `<table style="border-collapse:collapse;margin:10px 0"><tr style="background:#eef2ff">${["Marketplace", "Units", "Orders", "Returns", "Gross sales", "Net sales", `vs ${esc(windows.previous.label)}`].map((h) => `<th style="padding:6px 10px;border:1px solid #e5e7eb">${h}</th>`).join("")}</tr>${rows}</table>`
       + (gaps.length ? `<p style="font-weight:700">Data coverage</p><ul style="color:#92400e">${gaps.map((g) => `<li>${esc(g)}</li>`).join("")}</ul>` : "")
       + `<p style="color:#6b7280;font-size:12px">Gross = before returns, Net = after returns. How each figure is worked out is on each workbook's Notes sheet.</p></div>`;
     const attachments = SALES_CHANNELS.filter((c) => built[c]).map((c) => ({

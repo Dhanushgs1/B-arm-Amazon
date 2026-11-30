@@ -37,7 +37,7 @@ const MARKET_ADS: MarketplaceAdKey[] = ["amazon", "flipkart", "meesho"];
 type PlatformKey = "amazon" | "flipkart" | "meesho" | "shopify" | "google" | "meta";
 const PLATFORMS: { key: PlatformKey; label: string; color: string; href: string; brand?: BrandId; letter?: string; salesNote: string }[] = [
   { key: "amazon", label: "Amazon", color: "#FF9900", href: "/dashboard", brand: "amazon", salesNote: "Gross sales" },
-  { key: "flipkart", label: "Flipkart", color: "#2874F0", href: "/dashboard/flipkart", brand: "flipkart", salesNote: "Invoiced sales (ERP)" },
+  { key: "flipkart", label: "Flipkart", color: "#2874F0", href: "/dashboard/flipkart", brand: "flipkart", salesNote: "Gross sales" },
   { key: "meesho", label: "Meesho", color: "#9F2089", href: "/dashboard/meesho", brand: "meesho", salesNote: "Gross sales" },
   { key: "shopify", label: "Shopify (website)", color: "#5E8E3E", href: "/dashboard/shopify", brand: "shopify", salesNote: "Order total, cancellations left out" },
   { key: "google", label: "Google Ads", color: "#4285F4", href: "/dashboard/shopify/sources?source=google_ads", letter: "G", salesNote: "Shopify orders from Google Ads" },
@@ -119,11 +119,6 @@ function PlatformCard({ p, snap, loading, insights, note, summary }: { p: (typeo
           <Growth v={m.salesGrowth} />
         </div>
         {snap.salesPrev !== null && <p className="text-[11px] text-muted-foreground">{snap.attributed && snap.orders !== null ? `${num(snap.orders)} orders · ` : ""}last period {cur(snap.salesPrev)}</p>}
-        {(summary?.current.uninvoicedUnits ?? 0) > 0 && (
-          <p className="text-[11px] text-amber-700 dark:text-amber-300">
-            Partial — {num(summary!.current.uninvoicedUnits!)} unit(s) not invoiced yet ({cur(summary!.current.uninvoicedValue ?? 0)} at listing price, not included)
-          </p>
-        )}
       </div>
       {summary && <OrderStats s={summary} />}
       <div className="grid grid-cols-3 gap-2 text-xs border-t border-border/60 pt-2.5">
@@ -141,7 +136,7 @@ function PlatformCard({ p, snap, loading, insights, note, summary }: { p: (typeo
           <p className="font-black">
             {snap.attributed
               ? snap.adSpend && snap.orders ? cur(snap.adSpend / snap.orders) : "—"
-              : m.tacos === null ? (m.salesIncomplete ? "Awaiting invoices" : "—") : `${one(m.tacos)}%`}
+              : m.tacos === null ? "—" : `${one(m.tacos)}%`}
           </p>
         </div>
       </div>
@@ -340,7 +335,6 @@ export function OverallDashboard() {
       sales: s ? s.current.sales ?? 0 : null, salesPrev: s ? s.previous.sales ?? 0 : null, orders: s ? s.current.orders : null,
       adSpend: a ? a.spend : null, adSpendPrev: b ? b.spend : null, adSales: a ? a.sales : null,
       dataThrough: s?.dataThrough ?? null, rangeEnd: end,
-      uninvoicedUnits: s?.current.uninvoicedUnits, uninvoicedUnitsPrev: s?.previous.uninvoicedUnits,
     };
   }
   const shop = sales.shopify;
@@ -390,7 +384,6 @@ export function OverallDashboard() {
   const tacos = tacosSales > 0 ? (tacosKeys.reduce((t, k) => t + spendFor(k), 0) * GST_MULTIPLIER / tacosSales) * 100 : null;
   const g = (a: number, b: number) => (b > 0 ? Math.round(((a - b) / b) * 1000) / 10 : undefined);
   const allSales = salesReady.length === salesKeys.length;
-  const fkInvoicesIncomplete = (snaps.flipkart.uninvoicedUnits ?? 0) > 0 || (snaps.flipkart.uninvoicedUnitsPrev ?? 0) > 0;
   const allSpend = spendReady.length === spendKeys.length;
   const partial = (ready: number, of: number) => (ready < of ? ` · ${ready} of ${of} loaded` : "");
 
@@ -415,7 +408,7 @@ export function OverallDashboard() {
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
-        <KPICard title="Total Sales" value={cur(tot.sales)} subtitle={`Last period ${cur(tot.salesPrev)}${partial(salesReady.length, salesKeys.length)}${fkInvoicesIncomplete ? " · Flipkart partial: invoices not all loaded" : ""}`} trend={allSales && !fkInvoicesIncomplete ? g(tot.sales, tot.salesPrev) : undefined} accent="green" />
+        <KPICard title="Total Sales" value={cur(tot.sales)} subtitle={`Last period ${cur(tot.salesPrev)}${partial(salesReady.length, salesKeys.length)}`} trend={allSales ? g(tot.sales, tot.salesPrev) : undefined} accent="green" />
         <KPICard title="Orders" value={num(tot.orders)} subtitle={`${num(tot.units)} units · all 4 sales channels${partial(salesReady.length, salesKeys.length)}`} accent="blue" />
         <KPICard title="Returns" value={num(tot.returns)} subtitle={`${tot.units > 0 ? one((tot.returns / tot.units) * 100) + "% of units" : ""} · Shopify not tracked${partial(salesReady.length, salesKeys.length)}`} trend={allSales ? g(tot.returns, tot.returnsPrev) : undefined} inverseTrend accent="orange" />
         <KPICard title="Cancelled Orders" value={num(tot.cancelled)} subtitle={`Last period ${num(tot.cancelledPrev)}${partial(salesReady.length, salesKeys.length)}`} trend={allSales ? g(tot.cancelled, tot.cancelledPrev) : undefined} inverseTrend accent="purple" />

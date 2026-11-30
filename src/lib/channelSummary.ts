@@ -20,9 +20,6 @@ export interface PeriodSummary {
   adSpendTax: number | null;
   /** Orders cancelled before shipping (every line cancelled); undefined = not tracked for this channel. */
   cancelledOrders?: number;
-  /** Flipkart only: units with no ERP invoice yet (not in sales) and their value at listing price. */
-  uninvoicedUnits?: number;
-  uninvoicedValue?: number;
 }
 
 export interface ChannelSummary {
@@ -119,29 +116,24 @@ export async function fetchBarmSummary(start: string, end: string): Promise<Chan
   };
 }
 
-// Flipkart: the same loader as the Weekly / Monthly Sales Report (flipkartSkuPeriodData.ts) — one copy
-// per order line at its latest status, cancelled excluded, returns from the Returns report, missing
-// ERP lines filled from the daily upload — and Sales = actual INVOICED sales (ERP MIS input). Lines not
-// yet invoiced are not estimated; the note says how many there are.
+// Flipkart: the same loader as the Weekly / Monthly Sales Report (flipkartSkuPeriodData.ts) — fk_orders
+// only, one copy per order line at its latest status, cancelled excluded, returns from the Returns
+// report; days fk_orders hasn't reached are reported as missing data (not filled, not zero).
 export async function fetchFlipkartOrderSummary(start: string, end: string): Promise<ChannelSummary> {
   const periods = periodsFor(start, end);
   const { loadFlipkartSkuPeriodData } = await import("@/lib/flipkartSkuPeriodData");
   const data = await loadFlipkartSkuPeriodData({ periods });
-  const withInvoice = (label: string): PeriodSummary & { missingUnits: number } => {
-    const s = summarize(data, label);
-    let invoiced = 0, missingUnits = 0, missingValue = 0;
-    data.visibleRows.forEach((p) => { const st = p.periods[label]; invoiced += st?.invoicedSales || 0; missingUnits += st?.uninvoicedUnits || 0; missingValue += st?.uninvoicedValue || 0; });
-    return { ...s, sales: invoiced, missingUnits, uninvoicedUnits: missingUnits, uninvoicedValue: missingValue };
-  };
-  const cur = withInvoice("current"), prev = withInvoice("previous");
+  // Sales = listing price × units before returns (production's Flipkart Overview basis), from the same
+  // loader as the Weekly / Monthly / Historical reports, so every page agrees.
+  const missing = data.returnCoverageWarnings.find((w) => w.startsWith("⚠ DATA NOT AVAILABLE"));
   return {
-    current: cur,
-    previous: prev,
+    current: summarize(data, "current", "gross"),
+    previous: summarize(data, "previous", "gross"),
     currentRange: { start, end },
     previousRange: periods[0],
     dataThrough: data.dataThrough,
-    salesLabel: "Invoiced Sales",
-    note: `Invoiced Sales = actual Buyer Invoice Amount from the ERP MIS input for the period's order lines.${cur.missingUnits ? ` ${cur.missingUnits} unit(s) in this period have no invoice data yet and are not included.` : ""} Orders / units: one copy per order line at its latest status, cancelled excluded. Returns include courier returns; Customer Returns excludes them.`,
+    salesLabel: "Gross Sales",
+    note: `From fk_orders (Flipkart orders) and fk_returns. Sales = listing price × units, before returns — computed, the order report carries no prices. One copy per order line at its latest status, cancelled excluded. Returns include courier returns; Customer Returns excludes them.${missing ? ` ${missing}` : ""}`,
   };
 }
 
@@ -210,7 +202,7 @@ export async function fetchFlipkartAllSummary(start: string, end: string): Promi
     ...s,
     current: { ...s.current, adSpendTax: cur },
     previous: { ...s.previous, adSpendTax: before },
-    salesLabel: "Invoiced Sales",
-    note: "Flipkart: actual invoiced sales (ERP MIS input; lines not yet invoiced are excluded); returns from the returns report; FSN ad spend.",
+    salesLabel: "Gross Sales",
+    note: "Flipkart: listing price × units (computed, fk_orders only); returns from the returns report; FSN ad spend.",
   };
 }

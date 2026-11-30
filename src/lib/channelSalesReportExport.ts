@@ -30,11 +30,10 @@ export const METHOD_NOTES: Record<SalesChannel, string[]> = {
     "Net Units = Units − All Returns; Net Sales = Price × Net Units. A product with returns but no orders in a period takes its price from the other period, the return's own value, or its listing.",
   ],
   flipkart: [
-    "Source: the MIS fk_orders / fk_returns feeds — each order line once at its latest status, each return once.",
-    "Units = units ordered, cancelled lines excluded. Returns by Return Requested Date; Customer Returns exclude courier returns.",
+    "Source: fk_orders (Flipkart Orders export, loaded weekly) and fk_returns ONLY — each order line once at its latest status, each return once. The daily Flipkart upload is not used: days fk_orders hasn't reached are listed as DATA NOT AVAILABLE, never as zero sales.",
+    "Units = units ordered on every genuine order line (incl. the separate lines Flipkart splits a multi-unit order into), cancelled lines excluded. Returns by Return Requested Date; Customer Returns exclude courier returns.",
     "Net Units = Units − All Returns, floored at 0 per product (the Flipkart Weekly and Historical reports' Final rule).",
-    "REVENUE = Invoiced sales: the actual Buyer Invoice Amount of each order line's sale event in the ERP MIS input (flipkart_monthly_mis_input), matched by Flipkart Order ID + SKU — the figure the ERP MIS reports. Lines with no invoice data yet (the MIS is loaded once a month) are NOT estimated: they are counted as 'Units without invoice data' with their listing-price value shown separately.",
-    "Order value at listing price = current listing price (barm_flipkart_listings) × Units, kept as a separate figure; Net Sales = listing price × Net Units. Listing prices were about 25% above invoiced prices in October 2026, so the listing figures read high.",
+    "Gross Sales = current listing price (barm_flipkart_listings) × Units; Net Sales = listing price × Net Units. Computed — the order report carries no prices. No ERP invoice data is used.",
   ],
   meesho: [
     "Source: meesho_barm_ord and the daily 'MS BARM ord' upload, one row per sub-order (latest load; a sub-order cancelled in any copy stays cancelled). Returns: the three meesho_barm_return_* tables, each sub-order once.",
@@ -82,15 +81,7 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
     metric("All returns (units)", prev.allReturns, cur.allReturns),
     metric("Customer returns (units)", prev.customerReturns, cur.customerReturns),
     metric("Net units", prev.netUnits, cur.netUnits),
-    ...(cur.invoice || prev.invoice
-      ? [
-          metric("Invoiced sales (₹) — revenue", prev.invoice?.sales || 0, cur.invoice?.sales || 0, true),
-          metric("Units invoiced", prev.invoice?.units || 0, cur.invoice?.units || 0),
-          metric("Units without invoice data", prev.invoice?.missingUnits || 0, cur.invoice?.missingUnits || 0),
-          metric("…their value at listing price (₹)", prev.invoice?.missingValue || 0, cur.invoice?.missingValue || 0, true),
-          metric("Order value at listing price (₹)", prev.grossSales, cur.grossSales, true),
-        ]
-      : [metric("Gross sales (₹)", prev.grossSales, cur.grossSales, true)]),
+    metric("Gross sales (₹)", prev.grossSales, cur.grossSales, true),
     metric("Net sales (₹)", prev.netSales, cur.netSales, true),
     prev.aov === null || cur.aov === null
       ? ["Avg order value (₹)", prev.aov === null ? "n/a" : inr(prev.aov), cur.aov === null ? "n/a" : inr(cur.aov), "", ""]
@@ -110,23 +101,20 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
   XLSX.utils.book_append_sheet(wb, wsS, "Summary");
 
   // ── SKU-wise ──
-  const hasInvoice = !!(cur.invoice || prev.invoice);
-  const cols = ["SKU", "Product", "Department", `Units ${P}`, `Units ${C}`, "All Returns", "Customer Returns", "Net Units", "Price", "Orders (distinct)", hasInvoice ? "Order value (listing)" : "Gross Sales", "Net Sales", `Net Sales ${P}`, "Growth %", ...(hasInvoice ? ["Invoiced Sales", "Units without invoice"] : [])];
+  const cols = ["SKU", "Product", "Department", `Units ${P}`, `Units ${C}`, "All Returns", "Customer Returns", "Net Units", "Price", "Orders (distinct)", "Gross Sales", "Net Sales", `Net Sales ${P}`, "Growth %"];
   const ordersOf = (sku: string, label: string) => data.orderIdsBySkuPeriod.get(`${sku}|${label}`)?.size || 0;
   const skuRows = rows
     .map((r) => {
       const c = r.periods[C], p = r.periods[P];
       const g = change(p?.totalSales || 0, c?.totalSales || 0);
-      return [r.sku, r.name, data.catBySku.get(r.sku) || "Other", p?.orders || 0, c?.orders || 0, c?.allReturns || 0, c?.returns || 0, c?.totalOrders || 0, inr(c?.price || p?.price || 0), ordersOf(r.sku, C), inr(grossOf(c)), inr(c?.totalSales || 0), inr(p?.totalSales || 0), g ?? "",
-        ...(hasInvoice ? [inr(c?.invoicedSales || 0), c?.uninvoicedUnits || 0] : [])];
+      return [r.sku, r.name, data.catBySku.get(r.sku) || "Other", p?.orders || 0, c?.orders || 0, c?.allReturns || 0, c?.returns || 0, c?.totalOrders || 0, inr(c?.price || p?.price || 0), ordersOf(r.sku, C), inr(grossOf(c)), inr(c?.totalSales || 0), inr(p?.totalSales || 0), g ?? ""];
     })
     .sort((a, b) => (b[11] as number) - (a[11] as number));
-  const total = ["TOTAL", "", "", prev.units, cur.units, cur.allReturns, cur.customerReturns, cur.netUnits, "", cur.orders, inr(cur.grossSales), inr(cur.netSales), inr(prev.netSales), change(prev.netSales, cur.netSales) ?? "",
-    ...(hasInvoice ? [inr(cur.invoice?.sales || 0), cur.invoice?.missingUnits || 0] : [])];
+  const total = ["TOTAL", "", "", prev.units, cur.units, cur.allReturns, cur.customerReturns, cur.netUnits, "", cur.orders, inr(cur.grossSales), inr(cur.netSales), inr(prev.netSales), change(prev.netSales, cur.netSales) ?? ""];
   const wsK = XLSX.utils.aoa_to_sheet([cols, ...skuRows, total]);
   cols.forEach((_, c) => { const cell = wsK[XLSX.utils.encode_cell({ r: 0, c })]; if (cell) cell.s = head; });
   for (let r = 1; r <= skuRows.length + 1; r++) {
-    [8, 10, 11, 12, ...(hasInvoice ? [14] : [])].forEach((c) => { const cell = wsK[XLSX.utils.encode_cell({ r, c })]; if (cell && cell.t === "n") cell.z = "#,##0.00"; });
+    [8, 10, 11, 12].forEach((c) => { const cell = wsK[XLSX.utils.encode_cell({ r, c })]; if (cell && cell.t === "n") cell.z = "#,##0.00"; });
     const g = wsK[XLSX.utils.encode_cell({ r, c: 13 })]; if (g && g.t === "n") g.z = "0.0%";
   }
   cols.forEach((_, c) => { const cell = wsK[XLSX.utils.encode_cell({ r: skuRows.length + 1, c })]; if (cell) cell.s = { ...(cell.s || {}), ...bold }; });
@@ -184,9 +172,7 @@ export function channelReportMailHtml(opts: { channel: SalesChannel; windows: Re
     + `<table style="border-collapse:collapse;margin:10px 0"><tr style="background:#eef2ff"><th style="padding:6px 10px;border:1px solid #e5e7eb;text-align:left">Metric</th><th style="padding:6px 10px;border:1px solid #e5e7eb">${esc(w.previous.label)}</th><th style="padding:6px 10px;border:1px solid #e5e7eb">${esc(w.current.label)}</th><th style="padding:6px 10px;border:1px solid #e5e7eb">Change</th></tr>`
     + row("Units ordered", P.units, C.units) + row("Orders", P.orders, C.orders) + row("All returns", P.allReturns, C.allReturns)
     + row("Net units", P.netUnits, C.netUnits)
-    + (C.invoice || P.invoice
-      ? row("Invoiced sales (revenue)", P.invoice?.sales || 0, C.invoice?.sales || 0, true) + row("Units without invoice data", P.invoice?.missingUnits || 0, C.invoice?.missingUnits || 0) + row("Order value at listing price", P.grossSales, C.grossSales, true)
-      : row("Gross sales", P.grossSales, C.grossSales, true))
+    + row("Gross sales", P.grossSales, C.grossSales, true)
     + row("Net sales", P.netSales, C.netSales, true)
     + (P.aov === null || C.aov === null
       ? `<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:600">Avg order value</td><td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right">${P.aov === null ? "n/a" : money(P.aov)}</td><td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right;font-weight:700">${C.aov === null ? "n/a" : money(C.aov)}</td><td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right">—</td></tr>`

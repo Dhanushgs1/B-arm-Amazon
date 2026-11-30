@@ -65,21 +65,17 @@ export function AllMarketplacesSummary() {
     net: sum((s) => s.netOrders, "current"), netPrev: sum((s) => s.netOrders, "previous"),
     spend: sum((s) => s.adSpendTax, "current"), spendPrev: sum((s) => s.adSpendTax, "previous"),
   };
-  // Flipkart Sales are INVOICED sales: while any of its units still wait for an ERP invoice, its
-  // figure is partial, so growth and TACOS that use it are held back instead of shown wrong.
-  const invoicePending = (s: ChannelSummary) => (s.current.uninvoicedUnits ?? 0) > 0 || (s.previous.uninvoicedUnits ?? 0) > 0;
-  const anyInvoicePending = loaded.some((r) => invoicePending(r.s!));
   const range = loaded[0]?.s;
   const best = [...loaded].sort((a, b) => (b.s!.current.sales || 0) - (a.s!.current.sales || 0))[0];
 
   const insights: string[] = [];
   if (allLoaded && totals.sales > 0) {
     const share = (r: (typeof loaded)[number]) => ((r.s!.current.sales || 0) / totals.sales) * 100;
-    if (best) insights.push(`${best.label} is the biggest marketplace at ${cur(best.s!.current.sales || 0)} — ${share(best).toFixed(0)}% of all sales.`);
-    const overall = anyInvoicePending ? undefined : growth(totals.sales, totals.salesPrev);
+    if (best) insights.push(`${best.label} is the biggest marketplace at ${cur(best.s!.current.sales || 0)} — ${share(best).toFixed(0)}% of all gross sales.`);
+    const overall = growth(totals.sales, totals.salesPrev);
     if (overall !== undefined) insights.push(`All marketplaces together: ${cur(totals.sales)}, ${overall >= 0 ? "up" : "down"} ${Math.abs(overall).toFixed(1)}% vs the previous period (${cur(totals.salesPrev)}).`);
     const movers = loaded
-      .map((r) => ({ r, g: invoicePending(r.s!) ? undefined : growth(r.s!.current.sales || 0, r.s!.previous.sales || 0) }))
+      .map((r) => ({ r, g: growth(r.s!.current.sales || 0, r.s!.previous.sales || 0) }))
       .filter((x): x is { r: (typeof loaded)[number]; g: number } => x.g !== undefined);
     const up = movers.filter((x) => x.g > 0).sort((a, b) => b.g - a.g);
     const down = movers.filter((x) => x.g < 0).sort((a, b) => a.g - b.g);
@@ -91,12 +87,10 @@ export function AllMarketplacesSummary() {
       .sort((a, b) => b.v - a.v);
     if (rr.length) insights.push(`Highest return rate: ${rr[0].r.label} — ${rr[0].v.toFixed(1)}% of units returned (${num(rr[0].r.s!.current.allReturns)} of ${num(rr[0].r.s!.current.units)}).`);
     const tacos = loaded
-      .filter((r) => r.s!.current.adSpendTax !== null && (r.s!.current.sales || 0) > 0 && (r.s!.current.uninvoicedUnits ?? 0) === 0)
+      .filter((r) => r.s!.current.adSpendTax !== null && (r.s!.current.sales || 0) > 0)
       .map((r) => ({ r, v: ((r.s!.current.adSpendTax || 0) / (r.s!.current.sales || 1)) * 100 }))
       .sort((a, b) => a.v - b.v);
-    if (tacos.length > 1) insights.push(`Ad spend efficiency (ad spend ÷ sales): ${tacos.map((x) => `${x.r.label} ${x.v.toFixed(1)}%`).join(" · ")} — lowest is most efficient.`);
-    const pend = loaded.filter((r) => (r.s!.current.uninvoicedUnits ?? 0) > 0);
-    if (pend.length) insights.push(`⚠ ${pend.map((r) => `${r.label}: ${num(r.s!.current.uninvoicedUnits!)} unit(s) not invoiced yet (${cur(r.s!.current.uninvoicedValue ?? 0)} at listing price, not included)`).join("; ")} — its Sales is partial until the ERP loads the invoices; growth and TACOS for it are held back.`);
+    if (tacos.length > 1) insights.push(`Ad spend efficiency (ad spend ÷ gross sales): ${tacos.map((x) => `${x.r.label} ${x.v.toFixed(1)}%`).join(" · ")} — lowest is most efficient.`);
     const stale = loaded.filter((r) => r.s!.dataThrough && r.s!.dataThrough < r.s!.currentRange.end);
     if (stale.length) insights.push(`⚠ ${stale.map((r) => `${r.label} data only goes up to ${dot(r.s!.dataThrough!)}`).join("; ")} — its last days read as zero, so its growth looks lower than reality.`);
   }
@@ -110,7 +104,7 @@ export function AllMarketplacesSummary() {
         <div>
           <h3 className="text-sm font-black tracking-tight">All Marketplaces — Amazon · Flipkart · Meesho · Shopify</h3>
           <p className="text-[11px] text-muted-foreground">
-            Sales = sales before returns. Flipkart is its actual invoiced amount (ERP); the others are order value — see the basis note at the bottom.
+            Gross Sales = sales before returns, on the same basis for every marketplace, so the totals add up.
           </p>
         </div>
         {range && (
@@ -139,11 +133,11 @@ export function AllMarketplacesSummary() {
 
       {allLoaded && (
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3">
-          <KPICard title="Total Sales" value={cur(totals.sales)} subtitle={`Last period ${cur(totals.salesPrev)}${anyInvoicePending ? " · Flipkart partial: invoices not all loaded" : ""}`} trend={anyInvoicePending ? undefined : growth(totals.sales, totals.salesPrev)} accent="green" />
+          <KPICard title="Total Gross Sales" value={cur(totals.sales)} subtitle={`Last period ${cur(totals.salesPrev)}`} trend={growth(totals.sales, totals.salesPrev)} accent="green" />
           <KPICard title="Orders" value={num(totals.units)} subtitle={`units · ${num(totals.orders)} orders`} trend={growth(totals.units, totals.unitsPrev)} accent="blue" />
           <KPICard title="Returns" value={num(totals.returns)} subtitle="Shopify not tracked" trend={growth(totals.returns, totals.returnsPrev)} inverseTrend accent="orange" />
           <KPICard title="Net Orders" value={num(totals.net)} subtitle="Orders − Returns" trend={growth(totals.net, totals.netPrev)} accent="cyan" />
-          <KPICard title="Ad Spend" value={cur(totals.spend)} subtitle={totals.sales > 0 && !anyInvoicePending ? `${((totals.spend / totals.sales) * 100).toFixed(1)}% of sales (TACOS)` : anyInvoicePending ? "incl. 18% GST · TACOS once Flipkart invoices load" : "incl. 18% GST"} trend={growth(totals.spend, totals.spendPrev)} inverseTrend accent="pink" />
+          <KPICard title="Ad Spend" value={cur(totals.spend)} subtitle={totals.sales > 0 ? `${((totals.spend / totals.sales) * 100).toFixed(1)}% of gross sales (TACOS)` : "incl. 18% GST"} trend={growth(totals.spend, totals.spendPrev)} inverseTrend accent="pink" />
         </div>
       )}
 
@@ -152,7 +146,7 @@ export function AllMarketplacesSummary() {
           <thead>
             <tr className="text-left text-[10px] uppercase tracking-wider text-muted-foreground border-b border-border">
               <th className="py-2 pr-3">Marketplace</th>
-              <th className="py-2 pr-3 text-right">Sales</th>
+              <th className="py-2 pr-3 text-right">Gross Sales</th>
               <th className="py-2 pr-3 text-right">vs last</th>
               <th className="py-2 pr-3 w-32">Share</th>
               <th className="py-2 pr-3 text-right">Orders (units)</th>
@@ -183,7 +177,7 @@ export function AllMarketplacesSummary() {
                   ) : (
                     <>
                       <td className="py-2.5 pr-3 text-right font-bold">{cur(s.current.sales || 0)}</td>
-                      <td className="py-2.5 pr-3 text-right">{invoicePending(s) ? <span className="text-[11px] text-amber-700 dark:text-amber-300">awaiting invoices</span> : <Growth v={growth(s.current.sales || 0, s.previous.sales || 0)} />}</td>
+                      <td className="py-2.5 pr-3 text-right"><Growth v={growth(s.current.sales || 0, s.previous.sales || 0)} /></td>
                       <td className="py-2.5 pr-3">
                         <div className="flex items-center gap-2">
                           <div className="h-1.5 flex-1 rounded-full bg-muted overflow-hidden">
@@ -216,7 +210,7 @@ export function AllMarketplacesSummary() {
       </div>
       {allLoaded && (
         <div>
-          <h4 className="text-xs font-black uppercase tracking-widest text-muted-foreground mb-2">Sales — this period vs previous</h4>
+          <h4 className="text-xs font-black uppercase tracking-widest text-muted-foreground mb-2">Gross Sales — this period vs previous</h4>
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={chartData} margin={{ top: 8, right: 8, left: 8, bottom: 0 }}>
@@ -234,7 +228,7 @@ export function AllMarketplacesSummary() {
       )}
 
       <p className="text-[11px] text-muted-foreground">
-        Sales basis — Amazon: order item prices (gross) · Flipkart: actual invoiced sales from the ERP MIS (units not invoiced yet are left out and flagged; listing-price value is NOT used as revenue) · Meesho: Quantity × Supplier Listed Price · Shopify: order total of non-cancelled orders (test orders never count). Cancelled = orders cancelled before shipping (every line cancelled; not in Orders or Gross Sales). Returns include courier RTO; Shopify has no returns data. Ad Spend includes 18% GST. An amber &quot;Data up to&quot; date means that marketplace&apos;s data stops before the end of the selected range.
+        Gross Sales basis — Amazon: order item prices · Flipkart: listing price × units (computed) · Meesho: Quantity × Supplier Listed Price · Shopify: order total of non-cancelled orders (test orders never count). Cancelled = orders cancelled before shipping (every line cancelled; not in Orders or Gross Sales). Returns include courier RTO; Shopify has no returns data. Ad Spend includes 18% GST. An amber &quot;Data up to&quot; date means that marketplace&apos;s data stops before the end of the selected range.
       </p>
     </div>
   );

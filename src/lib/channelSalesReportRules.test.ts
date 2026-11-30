@@ -89,13 +89,13 @@ test("monthly mail: not before the 3rd; waits for every marketplace to reach the
   assert.equal(monthlyMailDecision("2027-01-05", { amazon: "2026-12-31", flipkart: "2026-12-31", meesho: "2026-12-31", website: "2026-12-31" }).month, "2026-12");
 });
 
-test("Flipkart invoice totals: invoiced sales and units without invoice are summed separately", () => {
+test("Flipkart totals: Gross Sales = listing price × units, AOV = gross ÷ distinct orders (no invoice data)", () => {
   const rows = [
-    { sku: "A", name: "A", periods: { cur: { orders: 3, allReturns: 0, returns: 0, totalOrders: 3, price: 400, totalSales: 1200, grossSales: 1200, invoicedSales: 560, invoicedUnits: 2, uninvoicedUnits: 1, uninvoicedValue: 400 } } },
+    { sku: "A", name: "A", periods: { cur: { orders: 3, allReturns: 1, returns: 1, totalOrders: 2, price: 400, totalSales: 800, grossSales: 1200 } } },
   ];
   const s = summarizePeriod(rows, new Map([["A|cur", new Set(["o1", "o2"])]]), "cur");
-  assert.deepEqual(s.invoice, { sales: 560, units: 2, missingUnits: 1, missingValue: 400 });
   assert.equal(s.grossSales, 1200);
-  const amazon = summarizePeriod([{ sku: "B", name: "B", periods: { cur: { orders: 1, allReturns: 0, returns: 0, totalOrders: 1, price: 10, totalSales: 10 } } }], new Map(), "cur");
-  assert.equal(amazon.invoice, undefined);
+  assert.equal(s.netSales, 800);
+  assert.equal(s.aov, 600);
+  assert.equal("invoice" in s, false);
 });

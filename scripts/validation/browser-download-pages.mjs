@@ -28,7 +28,7 @@ const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); c
 
   const pages = [
     { ch: "Amazon", path: "/dashboard/reports", weeklyUnits: 15 },
-    { ch: "Flipkart", path: "/dashboard/flipkart/reports", weeklyUnits: 20 },
+    { ch: "Flipkart", path: "/dashboard/flipkart/reports", weeklyUnits: 15 },
     { ch: "Meesho", path: "/dashboard/meesho/reports", weeklyUnits: 5 },
     { ch: "Website", path: "/dashboard/shopify/reports", month: "2026-10", monthlyGross: 37786 },
   ];

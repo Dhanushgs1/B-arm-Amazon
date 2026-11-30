@@ -188,3 +188,10 @@ test("invoice index: sale events only, keyed by Order ID + SKU, quotes and 'SKU:
   assert.deepEqual(idx.get(fkInvoiceKey("OD1", "SKU:A")), { amount: 552, units: 2 });
   assert.equal(idx.get(fkInvoiceKey("OD2", "A")), undefined);
 });
+
+test("Flipkart: days with no fk_orders data are listed (missing data, not zero sales)", async () => {
+  const { fkDaysWithoutData } = await import("./flipkartOrderRules.ts");
+  assert.deepEqual(fkDaysWithoutData(["2026-11-25", "2026-11-26T10:00:00", "2026-11-24"], "2026-11-24", "2026-11-29"), ["2026-11-27", "2026-11-28", "2026-11-29"]);
+  assert.deepEqual(fkDaysWithoutData(["2026-11-24", "2026-11-26"], "2026-11-24", "2026-11-26"), ["2026-11-25"]);
+  assert.deepEqual(fkDaysWithoutData([], "2026-11-01", "2026-11-01"), ["2026-11-01"]);
+});

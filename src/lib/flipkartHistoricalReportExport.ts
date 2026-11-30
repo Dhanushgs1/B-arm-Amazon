@@ -2,11 +2,11 @@ import * as XLSX from "xlsx-js-style";
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { FK_REPORT_LABEL } from "@/lib/flipkartReportUpload";
 import { fetchMisFkOrders, fetchMisFkReturns } from "@/lib/misAdapters";
-import { dedupeFkOrderLines, fkInvoiceIndex, fkInvoiceKey } from "@/lib/flipkartOrderRules";
+import { dedupeFkOrderLines, fkDaysWithoutData } from "@/lib/flipkartOrderRules";
+import { istToday } from "@/lib/amazonOrderTimeRules";
 import { dedupeFkReturns } from "@/lib/flipkartReturnRules";
 import {
   PRICE_MISSING_LABEL,
-  earnMoreCoverage,
   acosPopulation,
   priceCellValue,
   ratioFormula,
@@ -44,12 +44,10 @@ import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/p
 //                                   one file per day)
 //   Orders / Returns                Order report (order-item level, by status —
 //                                   see aggregateWindow).
-//   Revenue (Invoiced sales, Price  Flipkart's own invoices (flipkart_monthly_mis_input,
-//   fallback)                       Buyer Invoice Amount, Event Type "Sale") matched to
-//                                   the window's non-cancelled order lines — the same
-//                                   figure the Weekly/Monthly reports and the Overall
-//                                   page use (user, 30 Nov 2026). Earn more is read only
-//                                   for category / fulfilment metadata.
+//   Sales (Final sale value)        Price × valid order units (cancelled excluded), the
+//                                   same figure as the Weekly/Monthly reports and the
+//                                   Overview (user, 30 Nov 2026). No ERP invoices. Orders
+//                                   come from fk_orders only — no daily-upload fill.
 //   Stock / listing price / status  barm_flipkart_listings snapshot
 //
 // Unlike Amazon, Flipkart's ad export IS per-SKU for every campaign type, so
@@ -65,8 +63,6 @@ const NO_ADS = "(no ads data)";
 
 const FSN_TABLE = "barm_flipkart_fsn_report";
 const EARN_MORE_TABLE = "barm_flipkart_earn_more";
-/** Shown in place of Invoiced sales when no invoice matches the window's orders. */
-const INVOICE_MISSING_LABEL = "Invoice data missing";
 const LISTINGS_TABLE = "barm_flipkart_listings";
 // Orders/Returns moved to the MIS-synced fk_orders/fk_returns tables (see
 // misAdapters.ts) — this report used to read barm_flipkart_order_report/
@@ -249,34 +245,12 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const dedupedOrderRows = dedupeFkOrderLines(orderRows as any[]).rows;
 
-  // ── Revenue = Flipkart invoiced sales ──
-  // One record per (order, SKU) that has an invoice: its Buyer Invoice Amount and the order's units,
-  // dated on the ORDER date so it falls in the same window as the order. Invoices can be raised in
-  // the month after the order, so the MIS input is read up to the month after the window ends.
-  // An order line with no invoice yet is counted (units) and flagged, never valued or estimated.
-  const monthStart = (d: string) => `${d.slice(0, 7)}-01`;
-  const nextMonth = (d: string) => { const x = new Date(`${d.slice(0, 7)}-01T00:00:00Z`); x.setUTCMonth(x.getUTCMonth() + 1); return x.toISOString().slice(0, 10); };
-  let invoiceError: string | null = null;
-  const misInvoiceRows = await fetchAllRows("flipkart_monthly_mis_input", (q) => q.gte("mis_month", monthStart(win30.start)).lte("mis_month", nextMonth(endDate)))
-    .catch((e: unknown) => { invoiceError = e instanceof Error ? e.message : String(e); return []; });
-  const invoices = fkInvoiceIndex(misInvoiceRows as Record<string, unknown>[]);
-  const invoiceMonths = [...new Set((misInvoiceRows as Record<string, unknown>[]).map((r) => String(r.mis_month ?? "").slice(0, 7)).filter(Boolean))].sort();
-  const orderPairs = new Map<string, { sku: string; order_date: string; units: number }>();
-  dedupedOrderRows.forEach((r) => {
-    if (!r.sku || String(r.order_item_status || "").toUpperCase().startsWith("CANCEL")) return;
-    const key = fkInvoiceKey(r.order_id, r.sku);
-    const p = orderPairs.get(key) || { sku: r.sku, order_date: String(r.order_date || "").slice(0, 10), units: 0 };
-    p.units += num(r.quantity);
-    orderPairs.set(key, p);
-  });
-  const invoiceRows: { sku_id: string; order_date: string; final_sale_amount: number; final_sale_units: number }[] = [];
-  const uninvoicedUnitsBySku = new Map<string, number>();
-  orderPairs.forEach((p, key) => {
-    const inv = invoices.get(key);
-    if (inv) invoiceRows.push({ sku_id: p.sku, order_date: p.order_date, final_sale_amount: inv.amount, final_sale_units: p.units });
-    else uninvoicedUnitsBySku.set(p.sku, (uninvoicedUnitsBySku.get(p.sku) || 0) + p.units);
-  });
-  const uninvoicedUnits = [...uninvoicedUnitsBySku.values()].reduce((a, b) => a + b, 0);
+  // Days of the 30-day window with no fk_orders line at all (up to yesterday): missing data, listed in
+  // a warning, never shown as zero sales.
+  const yesterday = new Date(Date.parse(`${istToday()}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+  const lastCheckable = endDate < yesterday ? endDate : yesterday;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const missingOrderDays = win30.start <= lastCheckable ? fkDaysWithoutData((orderRows as any[]).map((r) => r.order_date), win30.start, lastCheckable) : [];
 
   if (!fsnRows.length && !earnRows.length && !dedupedOrderRows.length) {
     throw new Error(
@@ -333,8 +307,8 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   metaMap.forEach((m, sku) => { m.name = resolveSkuidName(sku, m.name); });
 
   // Price prefers the listings snapshot (what the SKU is actually listed at).
-  // Where no listing row exists, fall back to the window's invoiced ASP —
-  // invoiced sales / invoiced units — so ACOS/TACOS still have a denominator.
+  // Where no listing row exists, fall back to the window's realised ASP —
+  // final sale value / final units — so ACOS/TACOS still have a denominator.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const listingBySku = new Map<string, any>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -343,7 +317,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   });
   const hasListings = listingBySku.size > 0;
 
-  const aspBySku = realisedAspBySku(invoiceRows);
+  const aspBySku = realisedAspBySku(earnRows);
 
   metaMap.forEach((m, sku) => {
     const listing = listingBySku.get(sku.toLowerCase());
@@ -367,7 +341,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     pairIds: Map<string, { campaign: string; sku: string }>;
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function aggregateWindow(rowsFsn: any[], rowsEarn: any[], rowsOrder: any[], rowsReturns: any[]): WindowMaps {
+  function aggregateWindow(rowsFsn: any[], rowsOrder: any[], rowsReturns: any[]): WindowMaps {
     const pairs = new Map<string, PairAgg>();
     const skus = new Map<string, SkuAgg>();
     const pairIds = new Map<string, { campaign: string; sku: string }>();
@@ -426,6 +400,8 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       const s = ensureSku(r.sku);
       const qty = num(r.quantity);
       s.orderUnits += qty;
+      // Sales = listing price × valid order units (price resolved above; 0 when the SKU has none).
+      s.saleAmount += qty * (metaMap.get(r.sku)?.price || 0);
       if (!hasReturnsReport && status === "RETURNED") s.returns += qty;
     });
     if (hasReturnsReport) {
@@ -434,12 +410,6 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
         ensureSku(r.sku).returns += num(r.quantity);
       });
     }
-
-    // Revenue only: invoiced sales per SKU (see invoiceRows above).
-    rowsEarn.forEach((r) => {
-      if (!r.sku_id) return;
-      ensureSku(r.sku_id).saleAmount += num(r.final_sale_amount);
-    });
 
     // A SKU with real Orders/Returns but zero FSN rows in this window gets a
     // "(no ads data)" placeholder pair so it still gets a row in the Analysis
@@ -452,13 +422,10 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     return { pairs, skus, pairIds };
   }
 
-  // invoiceRows covers the 30-day window, so this is the invoice coverage of the whole window.
-  const invoiceCoverage = earnMoreCoverage(invoiceRows, win30.start, endDate);
-  const winA = aggregateWindow(fsnRows, invoiceRows, dedupedOrderRows, returnsRows);
+  const winA = aggregateWindow(fsnRows, dedupedOrderRows, returnsRows);
   const winB = aggregateWindow(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     fsnRows.filter((r: any) => r.report_date >= win7.start),
-    invoiceRows.filter((r) => r.order_date >= win7.start),
     dedupedOrderRows.filter((r) => r.order_date >= win7.start),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (returnsRows as any[]).filter((r) => r.return_requested_date >= win7.start)
@@ -1075,7 +1042,6 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   const gOrderUnits = shownSkuRows.reduce((s, r) => s + r.wA.orderUnits, 0);
   const gReturns = shownSkuRows.reduce((s, r) => s + r.wA.returns, 0);
   const gGrossSales = skuRows.reduce((s, r) => s + (winA.skus.get(r.sku)?.saleAmount || 0), 0);
-  const gListingValue = skuRows.reduce((s, r) => s + (r.meta.price > 0 ? r.meta.price * r.wA.orderUnits : 0), 0);
   // Average ACOS: priced campaign-SKU pairs only, numerator and denominator alike.
   const acosPop = acosPopulation(rows.map((r) => ({ sku: r.sku, price: r.meta.price, adUnits: r.wA.adUnits, spendTax: r.wA.spendTax })));
   // Average TACOS: all spend over all sales; unpriced SKUs with net units are disclosed.
@@ -1143,17 +1109,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     ["Orders on NON-ADVERTISED SKUs (see that sheet)", noAdsRows.reduce((s, r) => s + r.wA.orderUnits, 0), "", ""],
     ["Returns on NON-ADVERTISED SKUs", noAdsRows.reduce((s, r) => s + r.wA.returns, 0), "", ""],
     ["TOTAL Orders, whole account (units)", gOrderUnits + noAdsRows.reduce((s, r) => s + r.wA.orderUnits, 0), "", ""],
-    // Only a real invoice makes this figure a fact. With none in the window, a ₹0
-    // would read as a verified zero, so it says the data is missing.
-    [
-      uninvoicedUnits > 0 && invoiceCoverage.hasRecords
-        ? `Invoiced sales (₹) — ${uninvoicedUnits} ordered unit(s) not invoiced yet, NOT included`
-        : "Invoiced sales (₹)",
-      invoiceCoverage.hasRecords ? Math.round(gGrossSales) : INVOICE_MISSING_LABEL, "", "",
-    ],
-    // Kept apart from revenue on purpose: listing price × units is what the SKUs would fetch at
-    // today's listed price, not what Flipkart invoiced.
-    ["Order value at LISTING price (₹) — Price × units ordered; NOT revenue", Math.round(gListingValue), "", ""],
+    ["Final sale value (₹) — listing Price × valid order units (cancelled excluded)", Math.round(gGrossSales), "", ""],
     [
       `Average ACOS — at listing price: Spend+Tax ÷ (Price × Ad Units) (priced SKUs only; excludes ${acosPop.excludedSkuCount} SKU(s) with no price and ₹${Math.round(acosPop.excludedSpend)} of spend incl. GST)`,
       typeof acosPop.value === "number" ? pct(acosPop.value) : acosPop.value, "", "",
@@ -1163,17 +1119,6 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
         ? `Average TACOS — at listing price: Spend+Tax ÷ (Price × net units) (all SKUs; ${tacosPop.unpricedSkuWithSalesCount} SKU(s) with net sales but no price — their sales are NOT counted, not estimated)`
         : "Average TACOS — at listing price: Spend+Tax ÷ (Price × net units) (all SKUs)",
       typeof tacosPop.value === "number" ? pct(tacosPop.value) : tacosPop.value, "", "",
-    ],
-    // TACOS on actual revenue. Only when every ordered unit in the window has its invoice — on a
-    // partial total it would read too high, so it waits for the ERP instead.
-    [
-      "Average TACOS — on INVOICED revenue: Spend+Tax ÷ Invoiced sales (before returns)",
-      !invoiceCoverage.hasRecords
-        ? INVOICE_MISSING_LABEL
-        : uninvoicedUnits > 0
-          ? `Not available yet — ${uninvoicedUnits} unit(s) not invoiced (shown once the ERP loads the invoices)`
-          : gGrossSales > 0 ? pct(gSpendTax / gGrossSales) : "—",
-      "", "",
     ],
     ["", "", "", ""],
     ["✅ DATA INTEGRITY CHECKS (run before publishing)", "", "", ""],
@@ -1276,13 +1221,9 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     ...(unpricedSkuCount > 0
       ? [[`⚠️ ${unpricedSkuCount} SKU(s) have no listed price and no realised ASP in this window. Their Price, ACOS and TACOS show "${PRICE_MISSING_LABEL}". Average ACOS leaves their spend out (priced SKUs only); Average TACOS keeps all spend but cannot count their sales. Nothing is estimated.`]]
       : []),
-    ...(invoiceError
-      ? [[`⚠️ Flipkart invoice data (flipkart_monthly_mis_input) could not be read (${invoiceError}). Invoiced sales and the Price fallback are unavailable — shown as "${INVOICE_MISSING_LABEL}", not as ₹0.`]]
-      : !invoiceCoverage.hasRecords
-        ? [[`⚠️ No Flipkart invoice matches the orders between ${dotDate(win30.start)} and ${dotDate(endDate)} (invoice months on file in this range: ${invoiceMonths.join(", ") || "none"}). Invoiced sales and the Price fallback for SKUs without a listing are shown as "${INVOICE_MISSING_LABEL}", not as ₹0. They fill in once the ERP loads that month's invoices.`]]
-        : uninvoicedUnits > 0
-          ? [[`⚠️ ${uninvoicedUnits} ordered unit(s) in this window have no Flipkart invoice yet (invoice months on file: ${invoiceMonths.join(", ")}; ₹${Math.round([...uninvoicedUnitsBySku].reduce((a, [sku, u]) => a + u * num(listingBySku.get(sku.toLowerCase())?.selling_price), 0)).toLocaleString("en-IN")} at listing price). They are counted in Orders but NOT in Invoiced sales — nothing is estimated. The total completes once the ERP loads the remaining invoices.`]]
-          : []),
+    ...(missingOrderDays.length
+      ? [[`⚠️ DATA NOT AVAILABLE — fk_orders has no Flipkart orders for ${missingOrderDays.map(dotDate).join(", ")} (not loaded yet, or missing from the load). These days are NOT zero sales: their orders and sales are simply not in this report yet. They fill in when the next fk_orders load covers them. The daily upload is deliberately not used to fill them.`]]
+      : []),
     ...(staleDays > 0
       ? [[`⚠️ Both windows end on the selected date ${dotDate(endDate)}, but the newest uploaded row is from ${dotDate(dataThrough!)} — the last ${staleDays} day(s) of both windows have no data yet. Upload the newer files, or pick ${dotDate(dataThrough!)} as the end date, to remove that empty tail.`]]
       : []),
@@ -1301,19 +1242,18 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       ? ["Returns = the Quantity of every row in the dedicated Returns report whose Return Requested Date falls in this window, per SKU — it tracks a return from the moment it's requested through in-transit/completed, which the Order report's order_item_status can still show as pending (RETURN_REQUESTED) or can miss entirely if the underlying order falls outside this window."]
       : ["Returns = the Quantity of Order report rows with status RETURNED (no dedicated Returns report was uploaded for this window, so this is the fallback — upload one to get the fuller, more accurate figure described above)."],
     ["Total Units (#) = the SKU's ad-attributed units across ALL its campaigns, so it repeats on every campaign row for that SKU, while Ad Units (#) is just that one campaign's share. For a SKU advertised by a single campaign the two are equal."],
-    ["REVENUE vs LISTING VALUE — two different figures, never mixed: 'Invoiced sales' (Key Insights) is what Flipkart actually invoiced (ERP MIS). 'Order value at LISTING price' is Price × units at today's listed price — shown only for comparison, never as revenue. ACOS, Real time ACOS and the TACOS sheet keep the seller workbook's formulas, which divide by the LISTING Price, so they are labelled 'at listing price'; listing prices ran ~25% above invoiced prices in Oct 2026, so these read LOWER than the same ratios on invoiced revenue. 'Average TACOS — on INVOICED revenue' (Key Insights) is the actual-revenue figure; it is shown only when every ordered unit in the window is invoiced."],
+    ["Final sale value (Key Insights) = listing Price × valid order units (cancelled lines excluded), from fk_orders only — the same Flipkart sales figure as the Weekly / Monthly Sales Reports and the Overview. It is computed: the Order report carries no prices. ACOS, Real time ACOS and TACOS divide by the same listing Price (the seller workbook's formulas). No ERP invoice data is used."],
     ["CPC (Analysis report) = Spend+Tax / Ad Units. ACOS = CPC / Price. Real time CPC = Spend+Tax / Final Orders (Orders - Returns; untouched Spend+Tax when Final is 0 or less). Real time ACOS = Real time CPC / Price. TACOS = Spend+Tax / (Price x Final). Final, CPC and ACOS are live Excel formulas so the sheet recalculates if you edit a Price or an Orders figure."],
     ["TACOS sheet is keyed PER SKU, and its CPC is a DIFFERENT metric from the Analysis report's: here CPC = Spend+Tax / Final orders (cost per net order), matching the Amazon workbook's TACOS tab. TACOS (= CPC / Price) comes out the same either way."],
     [
       hasListings
-        ? "Price comes from the barm_flipkart_listings snapshot (selling_price), with Stock / MRP / Listing Status alongside it. Where a SKU has no listing row, Price falls back to the window's invoiced ASP (invoiced sales / invoiced units)."
-        : "No listings snapshot is on file, so Price is the window's invoiced ASP (invoiced sales / invoiced units) for every SKU, and Stock / MRP / Listing Status are blank. Upload the Flipkart listings file on the Upload Data tab to pin these to the real listing.",
+        ? "Price comes from the barm_flipkart_listings snapshot (selling_price), with Stock / MRP / Listing Status alongside it. Where a SKU has no listing row, Price falls back to the window's realised ASP from the Earn more report (final sale value / final units), when Earn more has rows."
+        : "No listings snapshot is on file, so Price is the window's realised ASP from the Earn more report (final sale value / final units) for every SKU, and Stock / MRP / Listing Status are blank. Upload the Flipkart listings file on the Upload Data tab to pin these to the real listing.",
     ],
     ["The listing block is a CURRENT snapshot, not time-windowed — it is shared by both the 30-day and 7-day blocks."],
     ["'Orders, returns, adspend' sheet: 4 independent top-20 lists side by side. A given row is NOT a joined record — the SKU in the Orders columns has no relation to the SKU in the Returns columns of that row."],
     ["FSN report / Returns report sheets: verbatim dumps of the uploaded files for the 30-day window, every original column kept (each uploaded row stores its source row, so nothing is trimmed)."],
     ["Order report rows are order-item level and include RETURNED, CANCELLED and in-flight statuses (READY_TO_SHIP, RETURN_REQUESTED, ...). It is now the SOURCE of the Orders/Returns figures (see the Orders line above) as well as operational detail (SLA breaches, logistics partner, return reasons)."],
-    ["Invoiced sales (Key Insights) = Flipkart's own Buyer Invoice Amount (flipkart_monthly_mis_input, Event Type 'Sale', loaded from the ERP MIS) for every non-cancelled order line in the window, matched on Order ID + SKU and dated on the order date — the same revenue figure as the Weekly/Monthly Sales Reports and the Overall page. Order lines with no invoice yet are counted in Orders but not in Invoiced sales, and are flagged at the top of this sheet. The Price fallback (no listings row) is the invoiced ASP. ACOS/TACOS still use the listing Price. Earn more is no longer used for revenue (only for category / fulfilment)."],
     ["Order report rows repeating an (Order item ID, status, Quantity) triple are collapsed to one before this sheet is built (both here and at upload time) — Flipkart's export occasionally repeats a line item verbatim. This key deliberately does NOT include Order ID + SKU: Flipkart splits a 2-unit order of one SKU into two SEPARATE order item IDs of quantity 1, so keying on (Order ID, SKU, Quantity) silently deleted one leg of every such order and made Orders read low. The two legs of a partial return, which share ONE order item ID, both survive because their status and quantity differ."],
     ["Campaign ID (Analysis report) comes from the FSN report, looked up by Campaign Name — Flipkart's other three exports don't carry an ID, only the FSN report does."],
     ["Re-uploading a file that overlaps a period already uploaded replaces that period rather than duplicating it, so this report is safe to regenerate after a re-upload."],
@@ -1337,7 +1277,6 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     staleDays,
     missingSources: [
       !fsnRows.length && FK_REPORT_LABEL.fsn_report,
-      !invoiceRows.length && "Flipkart invoices (ERP MIS)",
       !orderRows.length && FK_REPORT_LABEL.order_report,
       !returnsRows.length && FK_REPORT_LABEL.returns,
     ].filter(Boolean) as string[],

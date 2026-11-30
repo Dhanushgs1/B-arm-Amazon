@@ -80,16 +80,3 @@ test("spend with no credited sales is flagged once (not also as weak ROAS)", () 
   const i = platformInsights(snap({ adSales: 0, attributed: true, salesPrev: null }));
   assert.deepEqual(i.map((x) => x.text), ["Spent ₹1,000 on ads with no sales credited to them."]);
 });
-
-test("Flipkart with invoices still missing: TACOS and growth held back, not shown wrong", () => {
-  const m = platformMetrics(snap({ uninvoicedUnits: 40 }));
-  assert.equal(m.tacos, null);
-  assert.equal(m.salesGrowth, null);
-  assert.equal(m.salesIncomplete, true);
-  assert.equal(platformMetrics(snap({ uninvoicedUnitsPrev: 5 })).salesGrowth, null);
-  assert.notEqual(platformMetrics(snap({ uninvoicedUnitsPrev: 5 })).tacos, null);
-  const i = platformInsights(snap({ uninvoicedUnits: 40 }));
-  assert.ok(i.some((x) => x.text.includes("40 unit(s) have no invoice")));
-  // fully invoiced → unchanged
-  assert.equal(Math.round(platformMetrics(snap({ uninvoicedUnits: 0 })).tacos! * 10) / 10, 11.8);
-});

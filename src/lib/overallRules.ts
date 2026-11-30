@@ -107,10 +107,6 @@ export interface PlatformSnapshot {
   adSales: number | null;
   /** Whether `sales` is the platform's own sales (TACOS makes sense) or ad-attributed sales. */
   attributed?: boolean;
-  /** Flipkart: units in this / the previous period with no ERP invoice yet. Sales are then partial,
-   *  so growth and TACOS are held back (shown once the invoices load) rather than shown wrong. */
-  uninvoicedUnits?: number;
-  uninvoicedUnitsPrev?: number;
   dataThrough?: string | null;
   rangeEnd: string;
 }
@@ -120,10 +116,8 @@ export const growthPct = (now: number | null, before: number | null): number | n
 
 export function platformMetrics(p: PlatformSnapshot) {
   const roas = p.adSpend && p.adSpend > 0 && p.adSales !== null ? p.adSales / p.adSpend : null;
-  const incomplete = (p.uninvoicedUnits ?? 0) > 0, prevIncomplete = (p.uninvoicedUnitsPrev ?? 0) > 0;
-  const tacos = !p.attributed && !incomplete && p.adSpend !== null && p.sales && p.sales > 0 ? ((p.adSpend * GST_MULTIPLIER) / p.sales) * 100 : null;
-  const salesGrowth = incomplete || prevIncomplete ? null : growthPct(p.sales, p.salesPrev);
-  return { salesGrowth, spendGrowth: growthPct(p.adSpend, p.adSpendPrev), roas, tacos, salesIncomplete: incomplete };
+  const tacos = !p.attributed && p.adSpend !== null && p.sales && p.sales > 0 ? ((p.adSpend * GST_MULTIPLIER) / p.sales) * 100 : null;
+  return { salesGrowth: growthPct(p.sales, p.salesPrev), spendGrowth: growthPct(p.adSpend, p.adSpendPrev), roas, tacos };
 }
 
 export interface Insight { platform: string; tone: "good" | "watch"; text: string }
@@ -138,7 +132,6 @@ export function platformInsights(p: PlatformSnapshot): Insight[] {
   const { salesGrowth: g, spendGrowth: sg, roas, tacos } = platformMetrics(p);
   const add = (tone: Insight["tone"], text: string) => out.push({ platform: p.label, tone, text });
 
-  if ((p.uninvoicedUnits ?? 0) > 0) add("watch", `${p.uninvoicedUnits} unit(s) have no invoice in the ERP yet, so Sales is partial — growth and TACOS are shown once the invoices load.`);
   if (p.dataThrough && p.dataThrough < p.rangeEnd) add("watch", `Data only goes up to ${dot(p.dataThrough)} — upload the latest file; the last days read as zero.`);
   if (g !== null && g >= SALES_MOVE) add("good", `Sales up ${one(g)}% (${rupees(p.sales!)} vs ${rupees(p.salesPrev!)}).`);
   if (g !== null && g <= -SALES_MOVE) add("watch", `Sales down ${one(-g)}% (${rupees(p.sales!)} vs ${rupees(p.salesPrev!)}).`);
