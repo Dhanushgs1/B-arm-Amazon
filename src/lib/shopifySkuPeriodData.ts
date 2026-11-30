@@ -1,6 +1,6 @@
 import type { PeriodWindow, ProductRow } from "@/lib/amazonSkuPeriodData";
 import { categorizeTitle } from "@/lib/categoryMap";
-import { shopifyLinesFromOrders } from "@/lib/barmWebsiteSourceRules";
+import { shopifyLinesFromOrders, shopifyOrderNumberGaps } from "@/lib/barmWebsiteSourceRules";
 import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
 
 // Website (Shopify only — user, 30 Nov 2026: "website ku only shopify, woocommerce vena") for the
@@ -105,7 +105,13 @@ export async function loadShopifySkuPeriodData(opts: { periods: PeriodWindow[] }
     return ra !== rb ? ra - rb : b.grandTotalSales - a.grandTotalSales;
   });
 
+  // Shopify order numbers missing from the live feed whose dates (between their neighbours) touch this
+  // report's range — orders the feed never received, so their sales are not in this report.
+  const gaps = shopifyOrderNumberGaps(allOrders).filter((g) => g.before >= rangeStart && g.after <= rangeEnd);
   const returnCoverageWarnings = [
+    ...(gaps.length
+      ? [`⚠ DATA NOT AVAILABLE — ${gaps.length} Shopify order number(s) are missing from the live feed for this period: ${gaps.slice(0, 40).map((g) => `#${g.number}`).join(", ")}${gaps.length > 40 ? " …" : ""}. Shopify numbers orders consecutively, so these are orders the webhook never received (placed before it went live on 23 Oct 2026 and not changed since). Their sales are NOT in this report — they are missing data, not zero sales.`]
+      : []),
     `Website = Shopify only (live orders, read as the Shopify tab reads them). ${cancelledInRange} cancelled order(s) in this range are left out. Returns are not in the Shopify feed, so Net = Gross. WooCommerce (the old site) is not included.`,
     ...(staleDays > 0 && dataThrough ? [`⚠ Shopify orders only reach ${fmtDot(dataThrough)}, but the report runs to ${fmtDot(rangeEnd)}.`] : []),
   ];

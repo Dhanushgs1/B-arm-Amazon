@@ -31,3 +31,14 @@ test("cancelled orders are left out; refunded units are taken off the units", ()
   const [l] = shopifyLinesFromOrders([order({ items: [{ title: "Kit", variant_title: null, sku: null, quantity: 2, refunded_quantity: 1, price: 100, line_total: 200 }] })]);
   assert.equal(l.quantity, 1);
 });
+
+test("Shopify order-number gaps: numbers missing between orders the feed has, with neighbour dates", async () => {
+  const { shopifyOrderNumberGaps } = await import("./barmWebsiteSourceRules.ts");
+  const orders = [
+    { order_number: 1011, order_date: "2026-09-17" }, { order_number: 1013, order_date: "2026-09-21" },
+    { order_number: 1017, order_date: "2026-09-24" }, { order_number: 1013, order_date: "2026-09-21" },
+  ];
+  assert.deepEqual(shopifyOrderNumberGaps(orders).map((g) => g.number), [1012, 1014, 1015, 1016]);
+  assert.deepEqual(shopifyOrderNumberGaps(orders)[0], { number: 1012, after: "2026-09-17", before: "2026-09-21" });
+  assert.deepEqual(shopifyOrderNumberGaps([{ order_number: 1, order_date: "x" }, { order_number: 2, order_date: "y" }]), []);
+});

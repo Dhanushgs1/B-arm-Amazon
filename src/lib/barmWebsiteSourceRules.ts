@@ -55,3 +55,17 @@ export function shopifyLinesFromOrders(orders: ShopifyOrderLike[]): ShopifyLine[
   }
   return out;
 }
+
+/** Shopify numbers real orders consecutively (#1011, #1012, …), so a number missing between two
+ *  orders the feed has is an order the feed never received. Returns each missing number with the
+ *  dates of its neighbours (its own date lies between them), oldest first. `orders` = real orders
+ *  only (test orders excluded). */
+export function shopifyOrderNumberGaps(orders: readonly { order_number: number; order_date: string }[]): { number: number; after: string; before: string }[] {
+  const byNo = [...new Map(orders.filter((o) => Number.isInteger(o.order_number)).map((o) => [o.order_number, o.order_date])).entries()].sort((a, b) => a[0] - b[0]);
+  const gaps: { number: number; after: string; before: string }[] = [];
+  for (let i = 1; i < byNo.length; i++) {
+    const [prevNo, prevDate] = byNo[i - 1], [no, date] = byNo[i];
+    for (let n = prevNo + 1; n < no; n++) gaps.push({ number: n, after: prevDate, before: date });
+  }
+  return gaps;
+}
