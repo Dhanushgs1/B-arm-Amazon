@@ -381,3 +381,35 @@ test("price snapshot: an insert whose response was lost is NOT retried (it may a
   await assert.rejects(upload.uploadParsedRows("price_listing", [listingRow("A", "100", "200")], "listing.txt"));
   assert.equal(fake.rowsOf(PRICE).length, 1, "stored once, not twice");
 });
+
+// ── Upload card "data on file" (30 Nov 2026) ─────────────────────────────────────────────────────────
+// A failed summary read must never look like an empty table: the SP card showed "No data" with 25,150 rows
+// on file because its read failed while the database was busy.
+const infoMod = upload as unknown as { fetchReportDataInfo: (t: string) => Promise<{ rowCount: number; minDate: string | null; maxDate: string | null; error?: string }> };
+
+test("data on file: SP card shows its row count and date range", async () => {
+  await upSp([line("2026-11-20", "A", 1), line("2026-11-29", "B", 2), line("2026-09-24", "C", 3)]);
+  const info = await infoMod.fetchReportDataInfo("sp_advertised_product");
+  assert.deepEqual([info.rowCount, info.minDate, info.maxDate, info.error], [3, "2026-09-24", "2026-11-29", undefined]);
+});
+
+test("data on file: a read that times out once is retried and the card still shows the dates", async () => {
+  await upSp([line("2026-11-20", "A", 1), line("2026-11-29", "B", 2)]);
+  let failures = 1;
+  fake.faults.push((c) => (c.op === "select" && c.table === SP && failures-- > 0 ? TIMEOUT : null));
+  const info = await infoMod.fetchReportDataInfo("sp_advertised_product");
+  assert.deepEqual([info.rowCount, info.minDate, info.maxDate, info.error], [2, "2026-11-20", "2026-11-29", undefined]);
+});
+
+test("data on file: a read that keeps failing reports an error instead of looking like no data", async () => {
+  await upSp([line("2026-11-20", "A", 1)]);
+  fake.faults.push((c) => (c.op === "select" && c.table === SP ? TIMEOUT : null));
+  const info = await infoMod.fetchReportDataInfo("sp_advertised_product");
+  assert.match(info.error ?? "", /statement timeout/);
+});
+
+test("data on file: a snapshot card whose count read fails reports an error", async () => {
+  fake.faults.push((c) => (c.op === "select" && c.table === PRICE ? TIMEOUT : null));
+  const info = await infoMod.fetchReportDataInfo("price_listing");
+  assert.match(info.error ?? "", /statement timeout/);
+});

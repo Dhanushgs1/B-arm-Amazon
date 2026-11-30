@@ -4,7 +4,7 @@
 // the real tables have, so a duplicate-key write fails the way Postgres does.
 
 type Row = Record<string, unknown>;
-type Filter = { col: string; op: "gte" | "lte" | "gt" | "lt" | "eq" | "in"; val: unknown };
+type Filter = { col: string; op: "gte" | "lte" | "gt" | "lt" | "eq" | "in" | "notnull"; val: unknown };
 export interface FakeCall { op: "insert" | "upsert" | "delete" | "select"; table: string; filters: Filter[] }
 
 /** Failure injection: each hook sees the call about to run and returns an error message to fail it, or null.
@@ -46,6 +46,7 @@ function keyOf(row: Row, fields: string[]): string {
 function matches(row: Row, filters: Filter[]): boolean {
   return filters.every(({ col, op, val }) => {
     if (op === "in") return (val as unknown[]).map(String).includes(String(row[col] ?? ""));
+    if (op === "notnull") return row[col] !== null && row[col] !== undefined;
     const v = String(row[col] ?? "");
     const t = String(val);
     if (op === "gte") return v >= t;
@@ -117,7 +118,7 @@ function execute(table: string, op: FakeCall["op"], payload: Row[] | undefined, 
 class SelectFailed extends Error {}
 
 /** SELECT: filter, order (ascending, by the given columns), then slice by range (inclusive from..to). */
-function selectRows(table: string, filters: Filter[], orderCols: string[], from: number | null, to: number | null): Row[] {
+function selectRows(table: string, filters: Filter[], orderCols: string[], from: number | null, to: number | null, desc = false): Row[] {
   const call: FakeCall = { op: "select", table, filters: [...filters] };
   const injectedError = injected(call);
   calls.push(call);
@@ -127,7 +128,7 @@ function selectRows(table: string, filters: Filter[], orderCols: string[], from:
     rows = [...rows].sort((a, b) => {
       for (const c of orderCols) {
         const av = String(a[c] ?? ""), bv = String(b[c] ?? "");
-        if (av !== bv) return av < bv ? -1 : 1;
+        if (av !== bv) return (av < bv ? -1 : 1) * (desc ? -1 : 1);
       }
       return 0;
     });
@@ -143,10 +144,15 @@ function builder(table: string) {
   const orderCols: string[] = [];
   let rangeFrom: number | null = null;
   let rangeTo: number | null = null;
+  let desc = false;
+  let wantCount = false;
   const b = {
     // after insert/upsert, .select() only asks for the written rows back; the op stays a write
-    select: () => b,
-    order: (col: string) => (orderCols.push(col), b),
+    select: (_cols?: string, opts?: { count?: string }) => ((wantCount = wantCount || opts?.count === "exact"), b),
+    order: (col: string, opts?: { ascending?: boolean }) => (orderCols.push(col), (desc = opts?.ascending === false), b),
+    limit: (n: number) => ((rangeFrom = 0), (rangeTo = n - 1), b),
+    // only the "is not null" form the upload module uses
+    not: (col: string, _op: string, _val: unknown) => (filters.push({ col, op: "notnull", val: null }), b),
     range: (from: number, to: number) => ((rangeFrom = from), (rangeTo = to), b),
     delete: () => {
       op = "delete";
@@ -171,7 +177,11 @@ function builder(table: string) {
     in: (col: string, val: unknown[]) => (filters.push({ col, op: "in", val }), b),
     then<R>(resolve: (v: unknown) => R, reject?: (e: unknown) => R) {
       try {
-        if (op === "select") return resolve({ data: selectRows(table, filters, orderCols, rangeFrom, rangeTo), error: null });
+        if (op === "select") {
+          const all = selectRows(table, filters, orderCols, null, null, desc);
+          const data = rangeFrom === null || rangeTo === null ? all : all.slice(rangeFrom, rangeTo + 1);
+          return resolve({ data, error: null, ...(wantCount ? { count: all.length } : {}) });
+        }
         return resolve(execute(table, op, payload, filters, onConflict));
       } catch (e) {
         if (e instanceof SelectFailed) return resolve({ data: null, error: { message: e.message } });

@@ -131,6 +131,14 @@ function DataOnFileCaption({
     );
   }
   if (!info) return null;
+  if (info.error) {
+    // A failed read is not an empty table — say so, so busy-database moments never look like lost data.
+    return (
+      <p className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold mt-1" title={info.error}>
+        &#9888; Couldn&apos;t load data on file (database busy) — press refresh at the top to try again
+      </p>
+    );
+  }
   const stale = staleAfterDays !== undefined ? staleness(info.maxDate, staleAfterDays, SP_CARD_STALE_WHY) : null;
   if (info.minDate) {
     return (

@@ -981,17 +981,38 @@ export interface ReportDataInfo {
   rowCount: number;
   minDate: string | null;
   maxDate: string | null;
+  /** Set when the summary could not be read (after retries) — the card must not show this as "No data". */
+  error?: string;
+}
+
+type InfoResult = { data?: unknown; count?: number | null; error: { message: string } | null };
+
+/** A read for the card summary, retried twice (0.5 s, 1 s) — these are cheap, so a busy moment usually clears. */
+async function readInfo(run: () => PromiseLike<InfoResult>): Promise<InfoResult> {
+  let last: InfoResult = { error: { message: "unknown error" } };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      last = await run();
+      if (!last.error) return last;
+    } catch (e) {
+      last = { error: { message: e instanceof Error ? e.message : String(e) } };
+    }
+    if (attempt < 3 && dayWriteOptions.retryDelayMs > 0) await new Promise((r) => setTimeout(r, 500 * attempt));
+  }
+  return last;
 }
 
 // Per-card "data on file" summary — a date range for date-scoped reports, or
-// just a row count for the two snapshot types (Price / FBA Inventory).
+// a plain row count for the snapshot types. A failed read returns `error`
+// instead of an empty summary, so a busy database never looks like lost data.
 export async function fetchReportDataInfo(type: UploadReportType): Promise<ReportDataInfo> {
   const table = REPORT_TABLE[type];
   const dateCol = DATE_COLUMN[type];
 
   if (!dateCol) {
-    const { count } = await supabasePublic.from(table).select("*", { count: "exact", head: true });
-    return { rowCount: count || 0, minDate: null, maxDate: null };
+    const res = await readInfo(() => supabasePublic.from(table).select("*", { count: "exact", head: true }) as PromiseLike<InfoResult>);
+    if (res.error) return { rowCount: 0, minDate: null, maxDate: null, error: res.error.message };
+    return { rowCount: res.count || 0, minDate: null, maxDate: null };
   }
 
   // Rows with no date yet (e.g. an SF/AM return not picked up, so its
@@ -999,13 +1020,15 @@ export async function fetchReportDataInfo(type: UploadReportType): Promise<Repor
   // Postgres sorts NULLs FIRST on a descending order by default, so without
   // this filter the "max date" query returns one of those blank rows instead
   // of the latest real date, showing an empty end date in the upload card.
-  const [{ data: minRows, count }, { data: maxRows }] = await Promise.all([
-    supabasePublic.from(table).select(dateCol, { count: "exact" }).not(dateCol, "is", null).order(dateCol, { ascending: true }).limit(1),
-    supabasePublic.from(table).select(dateCol).not(dateCol, "is", null).order(dateCol, { ascending: false }).limit(1),
+  const [minRes, maxRes] = await Promise.all([
+    readInfo(() => supabasePublic.from(table).select(dateCol, { count: "exact" }).not(dateCol, "is", null).order(dateCol, { ascending: true }).limit(1) as PromiseLike<InfoResult>),
+    readInfo(() => supabasePublic.from(table).select(dateCol).not(dateCol, "is", null).order(dateCol, { ascending: false }).limit(1) as PromiseLike<InfoResult>),
   ]);
-  const minDate = (minRows?.[0] as Record<string, string> | undefined)?.[dateCol] ?? null;
-  const maxDate = (maxRows?.[0] as Record<string, string> | undefined)?.[dateCol] ?? null;
-  return { rowCount: count || 0, minDate: minDate ? minDate.slice(0, 10) : null, maxDate: maxDate ? maxDate.slice(0, 10) : null };
+  const failed = minRes.error ?? maxRes.error;
+  if (failed) return { rowCount: 0, minDate: null, maxDate: null, error: failed.message };
+  const minDate = (minRes.data as Record<string, string>[] | null)?.[0]?.[dateCol] ?? null;
+  const maxDate = (maxRes.data as Record<string, string>[] | null)?.[0]?.[dateCol] ?? null;
+  return { rowCount: minRes.count || 0, minDate: minDate ? minDate.slice(0, 10) : null, maxDate: maxDate ? maxDate.slice(0, 10) : null };
 }
 
 export async function fetchAllReportDataInfo(): Promise<Record<UploadReportType, ReportDataInfo>> {
