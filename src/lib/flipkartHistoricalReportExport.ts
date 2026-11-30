@@ -898,7 +898,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   // ═══════════════════════════════════════════════════════════════════════
   const TACOS_WIN = ["Spend+Tax", "Orders", "Returns", "Final", "CPC (per net order)", "TACOS"];
   const tacosAoa: (string | number)[][] = [
-    ["", "", "", label30, "", "", "", "", "", label7, "", "", "", "", ""],
+    ["TACOS at LISTING price (Price = listing)", "", "", label30, "", "", "", "", "", label7, "", "", "", "", ""],
     ["SKU ID", "Product", "Price", ...TACOS_WIN, ...TACOS_WIN],
   ];
   const tacosSkuRows = [...skuRows].sort((a, b) => (excelSortKey(a.sku) < excelSortKey(b.sku) ? -1 : 1));
@@ -1075,6 +1075,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   const gOrderUnits = shownSkuRows.reduce((s, r) => s + r.wA.orderUnits, 0);
   const gReturns = shownSkuRows.reduce((s, r) => s + r.wA.returns, 0);
   const gGrossSales = skuRows.reduce((s, r) => s + (winA.skus.get(r.sku)?.saleAmount || 0), 0);
+  const gListingValue = skuRows.reduce((s, r) => s + (r.meta.price > 0 ? r.meta.price * r.wA.orderUnits : 0), 0);
   // Average ACOS: priced campaign-SKU pairs only, numerator and denominator alike.
   const acosPop = acosPopulation(rows.map((r) => ({ sku: r.sku, price: r.meta.price, adUnits: r.wA.adUnits, spendTax: r.wA.spendTax })));
   // Average TACOS: all spend over all sales; unpriced SKUs with net units are disclosed.
@@ -1150,15 +1151,29 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
         : "Invoiced sales (₹)",
       invoiceCoverage.hasRecords ? Math.round(gGrossSales) : INVOICE_MISSING_LABEL, "", "",
     ],
+    // Kept apart from revenue on purpose: listing price × units is what the SKUs would fetch at
+    // today's listed price, not what Flipkart invoiced.
+    ["Order value at LISTING price (₹) — Price × units ordered; NOT revenue", Math.round(gListingValue), "", ""],
     [
-      `Average ACOS (priced SKUs only; excludes ${acosPop.excludedSkuCount} SKU(s) with no price and ₹${Math.round(acosPop.excludedSpend)} of spend incl. GST)`,
+      `Average ACOS — at listing price: Spend+Tax ÷ (Price × Ad Units) (priced SKUs only; excludes ${acosPop.excludedSkuCount} SKU(s) with no price and ₹${Math.round(acosPop.excludedSpend)} of spend incl. GST)`,
       typeof acosPop.value === "number" ? pct(acosPop.value) : acosPop.value, "", "",
     ],
     [
       tacosPop.unpricedSkuWithSalesCount > 0
-        ? `Average TACOS (all SKUs; ${tacosPop.unpricedSkuWithSalesCount} SKU(s) with net sales but no price — their sales are NOT counted, not estimated)`
-        : "Average TACOS (all SKUs)",
+        ? `Average TACOS — at listing price: Spend+Tax ÷ (Price × net units) (all SKUs; ${tacosPop.unpricedSkuWithSalesCount} SKU(s) with net sales but no price — their sales are NOT counted, not estimated)`
+        : "Average TACOS — at listing price: Spend+Tax ÷ (Price × net units) (all SKUs)",
       typeof tacosPop.value === "number" ? pct(tacosPop.value) : tacosPop.value, "", "",
+    ],
+    // TACOS on actual revenue. Only when every ordered unit in the window has its invoice — on a
+    // partial total it would read too high, so it waits for the ERP instead.
+    [
+      "Average TACOS — on INVOICED revenue: Spend+Tax ÷ Invoiced sales (before returns)",
+      !invoiceCoverage.hasRecords
+        ? INVOICE_MISSING_LABEL
+        : uninvoicedUnits > 0
+          ? `Not available yet — ${uninvoicedUnits} unit(s) not invoiced (shown once the ERP loads the invoices)`
+          : gGrossSales > 0 ? pct(gSpendTax / gGrossSales) : "—",
+      "", "",
     ],
     ["", "", "", ""],
     ["✅ DATA INTEGRITY CHECKS (run before publishing)", "", "", ""],
@@ -1286,6 +1301,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       ? ["Returns = the Quantity of every row in the dedicated Returns report whose Return Requested Date falls in this window, per SKU — it tracks a return from the moment it's requested through in-transit/completed, which the Order report's order_item_status can still show as pending (RETURN_REQUESTED) or can miss entirely if the underlying order falls outside this window."]
       : ["Returns = the Quantity of Order report rows with status RETURNED (no dedicated Returns report was uploaded for this window, so this is the fallback — upload one to get the fuller, more accurate figure described above)."],
     ["Total Units (#) = the SKU's ad-attributed units across ALL its campaigns, so it repeats on every campaign row for that SKU, while Ad Units (#) is just that one campaign's share. For a SKU advertised by a single campaign the two are equal."],
+    ["REVENUE vs LISTING VALUE — two different figures, never mixed: 'Invoiced sales' (Key Insights) is what Flipkart actually invoiced (ERP MIS). 'Order value at LISTING price' is Price × units at today's listed price — shown only for comparison, never as revenue. ACOS, Real time ACOS and the TACOS sheet keep the seller workbook's formulas, which divide by the LISTING Price, so they are labelled 'at listing price'; listing prices ran ~25% above invoiced prices in Oct 2026, so these read LOWER than the same ratios on invoiced revenue. 'Average TACOS — on INVOICED revenue' (Key Insights) is the actual-revenue figure; it is shown only when every ordered unit in the window is invoiced."],
     ["CPC (Analysis report) = Spend+Tax / Ad Units. ACOS = CPC / Price. Real time CPC = Spend+Tax / Final Orders (Orders - Returns; untouched Spend+Tax when Final is 0 or less). Real time ACOS = Real time CPC / Price. TACOS = Spend+Tax / (Price x Final). Final, CPC and ACOS are live Excel formulas so the sheet recalculates if you edit a Price or an Orders figure."],
     ["TACOS sheet is keyed PER SKU, and its CPC is a DIFFERENT metric from the Analysis report's: here CPC = Spend+Tax / Final orders (cost per net order), matching the Amazon workbook's TACOS tab. TACOS (= CPC / Price) comes out the same either way."],
     [

@@ -20,6 +20,9 @@ export interface PeriodSummary {
   adSpendTax: number | null;
   /** Orders cancelled before shipping (every line cancelled); undefined = not tracked for this channel. */
   cancelledOrders?: number;
+  /** Flipkart only: units with no ERP invoice yet (not in sales) and their value at listing price. */
+  uninvoicedUnits?: number;
+  uninvoicedValue?: number;
 }
 
 export interface ChannelSummary {
@@ -126,9 +129,9 @@ export async function fetchFlipkartOrderSummary(start: string, end: string): Pro
   const data = await loadFlipkartSkuPeriodData({ periods });
   const withInvoice = (label: string): PeriodSummary & { missingUnits: number } => {
     const s = summarize(data, label);
-    let invoiced = 0, missingUnits = 0;
-    data.visibleRows.forEach((p) => { const st = p.periods[label]; invoiced += st?.invoicedSales || 0; missingUnits += st?.uninvoicedUnits || 0; });
-    return { ...s, sales: invoiced, missingUnits };
+    let invoiced = 0, missingUnits = 0, missingValue = 0;
+    data.visibleRows.forEach((p) => { const st = p.periods[label]; invoiced += st?.invoicedSales || 0; missingUnits += st?.uninvoicedUnits || 0; missingValue += st?.uninvoicedValue || 0; });
+    return { ...s, sales: invoiced, missingUnits, uninvoicedUnits: missingUnits, uninvoicedValue: missingValue };
   };
   const cur = withInvoice("current"), prev = withInvoice("previous");
   return {

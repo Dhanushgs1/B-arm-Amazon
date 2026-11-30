@@ -54,6 +54,15 @@ export function mailEligibleFrom(period: MonthlyPeriod): string {
   return addDays(period.end, SETTLE_DAYS + 1);
 }
 
+/** Whether a logged send counts as THE mail for `period`. Only one sent on or after the month's
+ *  eligible day does: the old rule mailed on the month's last day, before the month was complete
+ *  (e.g. "Nov 2026" went on 30 Nov 2026 at 09:05 IST), and such a send must not stop the corrected,
+ *  complete mail from going out. `sentAt` is the log's timestamp (UTC); compared as an IST day. */
+export function countsAsMonthlySend(period: MonthlyPeriod, sentAt: string): boolean {
+  const ist = new Date(Date.parse(sentAt) + 5.5 * 3_600_000).toISOString().slice(0, 10);
+  return ist >= mailEligibleFrom(period);
+}
+
 /** The period the cron should be mailing on `today` — the previous month, once its data has had
  *  SETTLE_DAYS to settle — or null (still too early). Never the month `today` is in. */
 export function periodAwaitingMail(today: string): MonthlyPeriod | null {

@@ -56,6 +56,19 @@ got["Flipkart Historical 30-day Invoiced sales (= weekly invoiced, both weeks)"]
 const fkLast = await cs.fetchFlipkartOrderSummary(LW.start, LW.end);
 expectedHist = Math.round((fk.current.sales || 0) + (fkLast.current.sales || 0));
 
+// Invoice reconciliation: the ERP loads November's invoices in December (mis_month 2026-12) for the
+// three daily-upload orders that had none (DO1, DO2, DO3 = 7 units). Nothing else changes; the next
+// run must pick them up by itself, and running again must not count them twice.
+for (const [oid, units] of [["DO1", 1], ["DO2", 1], ["DO3", 5]]) {
+  tables.flipkart_monthly_mis_input.push({ "Order ID": oid, SKU: "SKU:SCG-B-1", "Event Type": "Sale", "Event Sub Type": "Sale", "Item Quantity": units, "Buyer Invoice Amount": String(300 * units), "Buyer Invoice Date": "2026-12-02 00:00:00", mis_month: "2026-12-01" });
+}
+const fkAfter = await cs.fetchFlipkartOrderSummary(TW.start, TW.end);
+const fkAgain = await cs.fetchFlipkartOrderSummary(TW.start, TW.end);
+got["Invoices loaded later: invoiced sales update by themselves (3,640 + 7 × 300)"] = fkAfter.current.sales;
+got["Invoices loaded later: units without invoice drop to 0"] = fkAfter.current.uninvoicedUnits;
+got["Invoices loaded later: a second run gives the same figure (no double count)"] = fkAgain.current.sales;
+got["Invoices loaded later: units and orders unchanged"] = `${fkAfter.current.units}/${fkAfter.current.orders}`;
+
 // Website report = Shopify only (user, 30 Nov 2026) — the same live orders the Shopify tab reads.
 const { loadShopifySkuPeriodData } = await L("shopifySkuPeriodData");
 const webData = await loadShopifySkuPeriodData({ periods: [{ label: "W", start: "2026-10-23", end: "2026-10-29" }] });
@@ -74,6 +87,10 @@ got["Search Term mail on 31 Oct (month not over)"] = mailOn("2026-10-31");
 got["Search Term mail on 3 Nov"] = mailOn("2026-11-03");
 
 const want = {
+  "Invoices loaded later: invoiced sales update by themselves (3,640 + 7 × 300)": 5740,
+  "Invoices loaded later: units without invoice drop to 0": 0,
+  "Invoices loaded later: a second run gives the same figure (no double count)": 5740,
+  "Invoices loaded later: units and orders unchanged": "20/10",
   "Flipkart Historical 30-day Invoiced sales (= weekly invoiced, both weeks)": expectedHist,
   "Amazon last week units": 16,
   "Amazon last week Total Sales": 9000,

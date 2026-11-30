@@ -65,3 +65,13 @@ test("sheets: orders 0 with spend, then non-overlapping ACOS bands", () => {
   assert.deepEqual(names("acos25"), ["a50", "a25"]);
   assert.deepEqual(names("acos13"), ["a13"]);
 });
+
+test("a send made before the month was complete does not block the corrected mail", async () => {
+  const { countsAsMonthlySend } = await import("./searchTermMonthly.ts");
+  const nov = periodForMonth(2026, 11);
+  // production's old rule: 30 Nov 2026 03:35 UTC (09:05 IST) — month not over
+  assert.equal(countsAsMonthlySend(nov, "2026-11-30 03:35:18.945219+00"), false);
+  assert.equal(countsAsMonthlySend(nov, "2026-12-02T20:00:00Z"), true); // 3 Dec 01:30 IST
+  assert.equal(countsAsMonthlySend(nov, "2026-12-02T18:00:00Z"), false); // 2 Dec 23:30 IST
+  assert.equal(countsAsMonthlySend(nov, "2026-12-05T03:35:00Z"), true);
+});

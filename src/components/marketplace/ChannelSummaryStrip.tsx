@@ -59,8 +59,8 @@ export function ChannelSummaryStrip({
               <KPICard
                 title={data.salesLabel ?? "Sales"}
                 value={cur(data.current.sales)}
-                subtitle={`Last period ${cur(data.previous.sales || 0)}`}
-                trend={growth(data.current.sales, data.previous.sales || 0)}
+                subtitle={`Last period ${cur(data.previous.sales || 0)}${(data.current.uninvoicedUnits ?? 0) > 0 ? ` · partial: ${data.current.uninvoicedUnits} unit(s) not invoiced yet (${cur(data.current.uninvoicedValue ?? 0)} at listing price)` : ""}`}
+                trend={(data.current.uninvoicedUnits ?? 0) > 0 || (data.previous.uninvoicedUnits ?? 0) > 0 ? undefined : growth(data.current.sales, data.previous.sales || 0)}
                 accent="green"
               />
             )}
@@ -102,8 +102,8 @@ export function ChannelSummaryStrip({
             ) : data.current.sales !== null ? (
               <KPICard
                 title="Avg Order Value"
-                value={cur(data.current.orders ? data.current.sales / data.current.orders : 0)}
-                subtitle="Sales ÷ orders"
+                value={(data.current.uninvoicedUnits ?? 0) > 0 ? "—" : cur(data.current.orders ? data.current.sales / data.current.orders : 0)}
+                subtitle={(data.current.uninvoicedUnits ?? 0) > 0 ? "Shown once all invoices are loaded" : "Sales ÷ orders"}
                 accent="purple"
               />
             ) : (

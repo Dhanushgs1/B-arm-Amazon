@@ -26,7 +26,7 @@ import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth"
 import { emailSendingPaused, EMAIL_PAUSED_ERROR } from "@/lib/emailPause";
 import { escapeHtml } from "@/lib/htmlEscape";
 import {
-  SHEETS, bucketRows, toRow, istToday, periodContaining, periodAwaitingMail, latestDuePeriod, mailEligibleFrom, validateMonthData, dmy,
+  SHEETS, bucketRows, toRow, istToday, periodContaining, periodAwaitingMail, latestDuePeriod, mailEligibleFrom, validateMonthData, dmy, countsAsMonthlySend,
   type MonthlyPeriod, type SearchTermRow,
 } from "@/lib/searchTermMonthly";
 
@@ -188,10 +188,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     if (trigger !== "download" && !to) throw new Error("No recipient — set the notification email in Settings.");
 
     if (trigger === "cron") {
-      const { data: prev, error: pErr } = await supabasePublic.from(LOG).select("id")
-        .eq("key_slot", slot).eq("period_end", period.end).eq("partial", false).eq("status", "sent").limit(1);
+      const { data: prev, error: pErr } = await supabasePublic.from(LOG).select("id, checked_at")
+        .eq("key_slot", slot).eq("period_end", period.end).eq("partial", false).eq("status", "sent");
       if (pErr) throw new Error(`mail log read failed: ${pErr.message}`);
-      if (prev?.length) return res.status(200).json({ emailed: false, skipped: `already sent for ${period.label}` });
+      // A send made before the month was complete (the old last-day rule) doesn't count.
+      if ((prev || []).some((r: { checked_at: string }) => countsAsMonthlySend(period, r.checked_at)))
+        return res.status(200).json({ emailed: false, skipped: `already sent for ${period.label}` });
     }
 
     const rows = await fetchSearchTerms(apiKey, accountId, workspaceId, period.start, period.end);
