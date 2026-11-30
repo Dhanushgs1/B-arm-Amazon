@@ -1,6 +1,7 @@
 import * as XLSX from "xlsx-js-style";
 import { CATEGORY_COLORS } from "@/lib/categoryMap";
 import { loadAmazonSkuPeriodData, EXCLUDED_CATEGORIES, type PeriodWindow } from "@/lib/amazonSkuPeriodData";
+import { grossOf as grossOfStat } from "@/lib/channelSalesReportRules";
 
 // SKU-wise Weekly Sales Report, built for the Weekly Report email attachment (and the weekly
 // download). Fixed to exactly two periods (last week / this week — the same windows the email
@@ -342,7 +343,11 @@ export function renderWeeklySalesWorkbook(opts: {
   const totalLastOrders = globalOrderCount(lastLabel);
   const ordersGrowthPct = totalLastOrders > 0 ? totalThisOrders / totalLastOrders - 1 : 0;
   const unitsGrowthPct = totalLastUnits > 0 ? totalThisUnits / totalLastUnits - 1 : 0;
-  const avgOrderValue = totalThisOrders > 0 ? totalThisRev / totalThisOrders : 0;
+  // AOV = this week's GROSS order value ÷ this week's distinct orders, over the same SKUs. It used to
+  // divide NET sales (after returns, which can include returns of earlier weeks' orders) by the
+  // gross order count — two different bases, the same mismatch fixed for Flipkart.
+  const grossThisOrderValue = deltas.reduce((a, d) => a + grossOfStat(visibleRows.find((p) => p.sku === d.sku)?.periods[thisLabel]), 0);
+  const avgOrderValue = totalThisOrders > 0 ? grossThisOrderValue / totalThisOrders : 0;
   const aspThis = totalThisUnits > 0 ? totalThisRev / totalThisUnits : 0;
   const aspLast = totalLastUnits > 0 ? totalLastRev / totalLastUnits : 0;
   const aspChangePct = aspLast > 0 ? aspThis / aspLast - 1 : 0;

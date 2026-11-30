@@ -10,7 +10,7 @@ import { Download, Eye, Loader2, Send } from "lucide-react";
 import { useDashboard } from "@/lib/DashboardContext";
 import { CHANNEL_LABEL, TEST_RECIPIENTS, reportWindows, type ReportPeriod, type SalesChannel } from "@/lib/channelSalesReportRules";
 
-type Summary = { units: number; orders: number; allReturns: number; netUnits: number; grossSales: number; netSales: number; aov: number };
+type Summary = { units: number; orders: number; allReturns: number; netUnits: number; grossSales: number; netSales: number; aov: number | null };
 type ApiResult = {
   error?: string; duplicate?: boolean; sentAt?: string; emailed?: boolean; paused?: boolean;
   filename?: string; content?: string; subject?: string; to?: string[]; cc?: string[];
@@ -122,7 +122,7 @@ export function ChannelSalesReportCard({ channel }: { channel: SalesChannel }) {
           <p><b>To:</b> {preview.to?.join(", ")}{preview.cc?.length ? <> · <b>Cc:</b> {preview.cc.join(", ")}</> : null}</p>
           <p><b>Attachment:</b> {preview.filename} ({preview.skuCount} products)</p>
           {preview.current && preview.previous && (
-            <p><b>{preview.windows?.current.label}:</b> {preview.current.units} units · {preview.current.orders} orders · {preview.current.allReturns} returns · gross {inr(preview.current.grossSales)} · net {inr(preview.current.netSales)} · AOV {inr(preview.current.aov)}
+            <p><b>{preview.windows?.current.label}:</b> {preview.current.units} units · {preview.current.orders} orders · {preview.current.allReturns} returns · gross {inr(preview.current.grossSales)} · net {inr(preview.current.netSales)} · AOV {preview.current.aov === null ? "n/a" : inr(preview.current.aov)}
               <span className="text-muted-foreground"> (previous: net {inr(preview.previous.netSales)})</span></p>
           )}
           {preview.windows?.partialCurrent && <p className="text-amber-700 dark:text-amber-400 font-semibold">This period is not complete yet — it runs past yesterday.</p>}

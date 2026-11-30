@@ -82,7 +82,9 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
     metric("Net units", prev.netUnits, cur.netUnits),
     metric("Gross sales (₹)", prev.grossSales, cur.grossSales, true),
     metric("Net sales (₹)", prev.netSales, cur.netSales, true),
-    metric("Avg order value (₹)", prev.aov, cur.aov, true),
+    prev.aov === null || cur.aov === null
+      ? ["Avg order value (₹)", prev.aov === null ? "n/a" : inr(prev.aov), cur.aov === null ? "n/a" : inr(cur.aov), "", ""]
+      : metric("Avg order value (₹)", prev.aov, cur.aov, true),
     [],
     ...(data.returnCoverageWarnings.length ? [["Data coverage"], ...data.returnCoverageWarnings.map((x) => [x])] : [["Data coverage: no gaps reported by the source tables."]]),
   ];
@@ -137,7 +139,7 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
   const notes = [
     [`${reportTitle(channel, w.period)} — how the figures are worked out`],
     ...METHOD_NOTES[channel].map((n) => [n]),
-    ["Orders = distinct order numbers (one order holding several units or products is one order). AOV = Gross Sales ÷ Orders, both over the same rows."],
+    ["Orders = distinct order numbers (one order holding several units or products is one order). AOV = Gross Sales ÷ Orders, both over the same rows; it reads n/a when part of the period's sales has no order numbers (Website days from Shopify)."],
     ["Discontinued products are left out; every other product with orders or returns in either period is listed."],
     [`Weekly = the 7 days ending the chosen date vs the 7 days before. Monthly = a calendar month vs the month before. Dates are IST calendar days.`],
   ];
@@ -168,7 +170,9 @@ export function channelReportMailHtml(opts: { channel: SalesChannel; windows: Re
     + `<table style="border-collapse:collapse;margin:10px 0"><tr style="background:#eef2ff"><th style="padding:6px 10px;border:1px solid #e5e7eb;text-align:left">Metric</th><th style="padding:6px 10px;border:1px solid #e5e7eb">${esc(w.previous.label)}</th><th style="padding:6px 10px;border:1px solid #e5e7eb">${esc(w.current.label)}</th><th style="padding:6px 10px;border:1px solid #e5e7eb">Change</th></tr>`
     + row("Units ordered", P.units, C.units) + row("Orders", P.orders, C.orders) + row("All returns", P.allReturns, C.allReturns)
     + row("Net units", P.netUnits, C.netUnits) + row("Gross sales", P.grossSales, C.grossSales, true) + row("Net sales", P.netSales, C.netSales, true)
-    + row("Avg order value", P.aov, C.aov, true) + `</table>`
+    + (P.aov === null || C.aov === null
+      ? `<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:600">Avg order value</td><td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right">${P.aov === null ? "n/a" : money(P.aov)}</td><td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right;font-weight:700">${C.aov === null ? "n/a" : money(C.aov)}</td><td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right">—</td></tr>`
+      : row("Avg order value", P.aov, C.aov, true)) + `</table>`
     + (warnings.length ? `<p style="font-weight:700;margin-top:14px">Data coverage</p><ul style="color:#92400e">${warnings.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : "")
     + `<p style="color:#6b7280;font-size:12px">How each figure is worked out is on the workbook's Notes sheet.</p></div>`;
 }

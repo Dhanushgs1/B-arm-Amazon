@@ -61,3 +61,8 @@ test("two different returns are never merged", () => {
   ]);
   assert.equal(out.length, 2);
 });
+
+test("the '26 November, 2026' format found in production fk_returns is read", () => {
+  assert.equal(parseFkReturnDate("26 November, 2026"), "2026-11-26");
+  assert.equal(parseFkReturnDate("1 September, 2026"), "2026-09-01");
+});

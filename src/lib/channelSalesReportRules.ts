@@ -87,8 +87,10 @@ export interface PeriodSummary {
   netUnits: number;
   grossSales: number;
   netSales: number;
-  /** Gross sales ÷ distinct orders, both over the same rows (0 when no order numbers). */
-  aov: number;
+  /** Gross sales ÷ distinct orders, both over the same rows. null when part of the period's sales
+   *  has no order numbers (Website days from Shopify) — dividing those sales by the other days' orders
+   *  would overstate it. */
+  aov: number | null;
 }
 
 /** Gross sales of one SKU-period: the loader's own gross figure, else Price × units ordered. */
@@ -99,10 +101,13 @@ export const grossOf = (s: PeriodStatLike | undefined) => (s ? (typeof s.grossSa
 export function summarizePeriod(rows: SkuRowLike[], orderIdsBySkuPeriod: Map<string, Set<string>>, label: string): PeriodSummary {
   const ids = new Set<string>();
   const t: PeriodSummary = { units: 0, orders: 0, allReturns: 0, customerReturns: 0, netUnits: 0, grossSales: 0, netSales: 0, aov: 0 };
+  let salesWithoutOrderNumbers = false;
   for (const r of rows) {
     const s = r.periods[label];
-    orderIdsBySkuPeriod.get(`${r.sku}|${label}`)?.forEach((id) => ids.add(id));
+    const own = orderIdsBySkuPeriod.get(`${r.sku}|${label}`);
+    own?.forEach((id) => ids.add(id));
     if (!s) continue;
+    if (grossOf(s) > 0 && !own?.size) salesWithoutOrderNumbers = true;
     t.units += s.orders;
     t.allReturns += s.allReturns;
     t.customerReturns += s.returns;
@@ -111,7 +116,7 @@ export function summarizePeriod(rows: SkuRowLike[], orderIdsBySkuPeriod: Map<str
     t.netSales += s.totalSales;
   }
   t.orders = ids.size;
-  t.aov = t.orders > 0 ? t.grossSales / t.orders : 0;
+  t.aov = salesWithoutOrderNumbers ? null : t.orders > 0 ? t.grossSales / t.orders : 0;
   return t;
 }
 
@@ -156,4 +161,29 @@ export function findDuplicateSend(log: MailLogRow[], send: { subject: string; to
     if (Number.isFinite(at) && at >= since) return r;
   }
   return null;
+}
+
+// ── Monthly sales email (replaces the old placeholder "Monthly Performance Report", B-ARM only) ──
+export const MONTHLY_MAIL_FIRST_DAY = 3;   // never before the 3rd: a month's last days need ~48h to arrive
+export const MONTHLY_MAIL_LAST_WAIT_DAY = 10; // after the 10th it goes anyway, naming the gaps
+
+export interface MonthlyMailDecision {
+  month: string; // "YYYY-MM" — the previous calendar month
+  action: "not-due" | "wait" | "send";
+  /** Marketplaces whose data does not yet reach the month's last day. */
+  incomplete: SalesChannel[];
+}
+
+/** Whether the monthly sales email for last month goes today. `dataThrough` = each marketplace's last
+ *  order date on file. The cron asks daily; email_log keeps it to once per month. */
+export function monthlyMailDecision(today: string, dataThrough: Partial<Record<SalesChannel, string | null>>): MonthlyMailDecision {
+  // reportWindows' default month is the last complete month relative to `today`.
+  const w = reportWindows("monthly", { today });
+  const month = w.current.start.slice(0, 7);
+  const day = Number(today.slice(8, 10));
+  const sameMonthAfter = today.slice(0, 7) !== month;
+  if (!sameMonthAfter || day < MONTHLY_MAIL_FIRST_DAY) return { month, action: "not-due", incomplete: [] };
+  const incomplete = SALES_CHANNELS.filter((c) => !dataThrough[c] || String(dataThrough[c]) < w.current.end);
+  if (incomplete.length && day < MONTHLY_MAIL_LAST_WAIT_DAY) return { month, action: "wait", incomplete };
+  return { month, action: "send", incomplete };
 }

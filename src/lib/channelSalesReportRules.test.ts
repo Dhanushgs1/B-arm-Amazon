@@ -35,6 +35,16 @@ test("summary: distinct orders across SKUs, gross vs net, AOV on the same rows",
   assert.deepEqual(s, { units: 5, orders: 3, allReturns: 1, customerReturns: 1, netUnits: 4, grossSales: 420, netSales: 300, aov: 140 });
 });
 
+test("AOV is n/a (null) when part of the sales has no order numbers (Shopify days)", () => {
+  const rows = [
+    { sku: "W", name: "Woo", periods: { cur: { orders: 1, allReturns: 0, returns: 0, totalOrders: 1, price: 2699, totalSales: 2699 } } },
+    { sku: "S", name: "Shopify title", periods: { cur: { orders: 2, allReturns: 0, returns: 0, totalOrders: 2, price: 2699, totalSales: 5398 } } },
+  ];
+  const s = summarizePeriod(rows, new Map([["W|cur", new Set(["o1"])]]), "cur");
+  assert.equal(s.orders, 1);
+  assert.equal(s.aov, null);
+});
+
 test("change is null with nothing to compare against", () => {
   assert.equal(change(0, 10), null);
   assert.equal(change(100, 125), 0.25);
@@ -64,4 +74,17 @@ test("duplicate send: same subject + same recipients within 24h, sent or queued"
 test("recipients compare as a set", () => {
   assert.equal(normalizeRecipients(" B@x.com; a@x.com,a@x.com "), "a@x.com,b@x.com");
   assert.equal(normalizeRecipients(["a@x.com", "b@x.com"]), "a@x.com,b@x.com");
+});
+
+import { monthlyMailDecision } from "./channelSalesReportRules.ts";
+
+test("monthly mail: not before the 3rd; waits for every marketplace to reach the month end; goes after the 10th regardless", () => {
+  const full = { amazon: "2026-11-30", flipkart: "2026-11-30", meesho: "2026-11-30", website: "2026-11-30" };
+  assert.deepEqual(monthlyMailDecision("2026-12-01", full), { month: "2026-11", action: "not-due", incomplete: [] });
+  assert.deepEqual(monthlyMailDecision("2026-12-02", full), { month: "2026-11", action: "not-due", incomplete: [] });
+  assert.deepEqual(monthlyMailDecision("2026-12-03", full), { month: "2026-11", action: "send", incomplete: [] });
+  const lag = { ...full, flipkart: "2026-11-27", website: null };
+  assert.deepEqual(monthlyMailDecision("2026-12-03", lag), { month: "2026-11", action: "wait", incomplete: ["flipkart", "website"] });
+  assert.deepEqual(monthlyMailDecision("2026-12-10", lag), { month: "2026-11", action: "send", incomplete: ["flipkart", "website"] });
+  assert.equal(monthlyMailDecision("2027-01-05", { amazon: "2026-12-31", flipkart: "2026-12-31", meesho: "2026-12-31", website: "2026-12-31" }).month, "2026-12");
 });
