@@ -31,7 +31,7 @@ function fmtDot(iso: string): string {
   return `${d}.${m}.${y}`;
 }
 
-export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>> }> {
+export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[] }> {
   const { periods } = opts;
   if (periods.length === 0) throw new Error("loadMeeshoSkuPeriodData: no periods");
   const rangeStart = periods[0].start;
@@ -228,5 +228,7 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] })
     dataPulledAt, dataThrough, staleDays, returnCoverageWarnings,
     visibleRows, rowsByCategory, catBySku, categoryAgg, periodTotals,
     stockOf, adsOf, hasAdData, orderCountOf, orderIdsBySkuPeriod, cancelledOrdersByPeriod,
+    /** Days that have at least one order (for the report's data-completeness check). */
+    orderDays: [...new Set(orderDates)],
   };
 }

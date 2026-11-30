@@ -96,7 +96,11 @@ check("a recipient passed in the request is ignored", !JSON.stringify(bodyTo.to)
 //    goes out; preview says so. Only an explicit "send anyway with incomplete data" sends.
 check("preview reports the data as incomplete, with the missing days", pv.completeness?.complete === false && /fk_orders has no Flipkart orders/.test(pv.completeness.reasons.join()), JSON.stringify(pv.completeness));
 const s0 = await call({ channel: "flipkart", ...W, action: "send" });
-check("send with incomplete data is refused (409) and nothing is sent", s0.status === 409 && s0.incomplete === true && sent.length === 0, `${s0.status} ${sent.length}`);
+check("send with incomplete data is HELD (409): the report is not sent", s0.status === 409 && s0.incomplete === true && s0.held === true && !sent.some((m) => m.subject === s0.subject), `${s0.status} ${sent.length}`);
+check("…and ONE hold notice goes to Dhanush only, naming the report and the missing data", sent.length === 1 && sent[0].to === "dhanush@stratai.io" && !sent[0].cc && sent[0].subject === "HELD — B-ARM Flipkart Weekly Sales Report — 20.11.2026 to 26.11.2026 (data incomplete)" && /NOT sent/.test(sent[0].data.html) && /fk_orders has no Flipkart orders/.test(sent[0].data.html), JSON.stringify(sent.map((m) => m.subject)));
+const s0b = await call({ channel: "flipkart", ...W, action: "send" });
+check("a second held attempt the same day sends no second notice", s0b.status === 409 && sent.length === 1, `${sent.length}`);
+sent.length = 0; // the checks below count report mails only
 const s1 = await call({ channel: "flipkart", ...W, action: "send", sendIncomplete: true });
 const dl = await call({ channel: "flipkart", ...W, action: "download" });
 check("send mails exactly once", s1.status === 200 && s1.emailed && sent.length === 1, JSON.stringify(s1).slice(0, 200));
@@ -125,6 +129,20 @@ process.env.EMAIL_SENDING_PAUSED = "true";
 const p = await call({ channel: "website", ...W, action: "send", sendIncomplete: true });
 check("EMAIL_SENDING_PAUSED stops the send", p.status === 503 && sent.length === 3);
 delete process.env.EMAIL_SENDING_PAUSED;
+
+// 7. Monthly email: incomplete data is never sent — it waits, then is HELD with one notice to Dhanush.
+{
+  const { default: monthly } = await import(`${ROOT}/src/pages/api/monthly-sales-report.ts`);
+  const callM = async (body) => { let status = 200, json; const res = { status(x) { status = x; return this; }, json(j) { json = j; return this; } };
+    await monthly({ method: "POST", headers: { "x-m360-internal": "selftest-secret" }, body }, res); return { status, ...json }; };
+  const before = sent.length;
+  const wait = await callM({ to: "someone@example.com", today: "2026-12-05" });
+  check("monthly: incomplete before the 10th → waits, nothing sent", wait.emailed === false && wait.decision?.action === "wait" && sent.length === before, JSON.stringify(wait).slice(0, 160));
+  const hold = await callM({ to: "someone@example.com", today: "2026-12-10" });
+  check("monthly: still incomplete on the 10th → HELD, report not sent, one notice to Dhanush", hold.held === true && hold.emailed === false && sent.length === before + 1 && sent[sent.length - 1].to === "dhanush@stratai.io" && sent[sent.length - 1].subject === "HELD — B-ARM Monthly Sales Report — Nov 2026 (data incomplete)", JSON.stringify(hold).slice(0, 200));
+  const hold2 = await callM({ to: "someone@example.com", today: "2026-12-11" });
+  check("monthly: next day → still held, no second notice", hold2.held === true && sent.length === before + 1);
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exitCode = fail ? 1 : 0;

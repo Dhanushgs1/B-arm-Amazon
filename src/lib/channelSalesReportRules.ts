@@ -181,36 +181,64 @@ export function findDuplicateSend(log: MailLogRow[], send: { subject: string; to
 
 // ── Monthly sales email (replaces the old placeholder "Monthly Performance Report", B-ARM only) ──
 export const MONTHLY_MAIL_FIRST_DAY = 3;   // never before the 3rd: a month's last days need ~48h to arrive
-export const MONTHLY_MAIL_LAST_WAIT_DAY = 10; // after the 10th it goes anyway, naming the gaps
+export const MONTHLY_MAIL_LAST_WAIT_DAY = 10; // from the 10th, still-incomplete data is HELD and Dhanush is notified (never sent incomplete)
 
 export interface MonthlyMailDecision {
   month: string; // "YYYY-MM" — the previous calendar month
-  action: "not-due" | "wait" | "send";
-  /** Marketplaces whose data does not yet reach the month's last day. */
+  action: "not-due" | "wait" | "hold" | "send";
+  /** Marketplaces whose data is not complete for the month (or the month before). */
   incomplete: SalesChannel[];
 }
 
-/** Whether the monthly sales email for last month goes today. `dataThrough` = each marketplace's last
- *  order date on file. The cron asks daily; email_log keeps it to once per month. */
-export function monthlyMailDecision(today: string, dataThrough: Partial<Record<SalesChannel, string | null>>): MonthlyMailDecision {
+/** Whether the monthly sales email for last month goes today. `complete` = each marketplace's
+ *  reportDataCompleteness for the month (and the month before). Incomplete data is NEVER sent (user,
+ *  30 Nov 2026): before the 10th the cron waits quietly; from the 10th it HOLDS and notifies. The cron asks
+ *  daily; email_log keeps the mail — and the hold notice — to once per month. */
+export function monthlyMailDecision(today: string, complete: Partial<Record<SalesChannel, boolean>>): MonthlyMailDecision {
   // reportWindows' default month is the last complete month relative to `today`.
   const w = reportWindows("monthly", { today });
   const month = w.current.start.slice(0, 7);
   const day = Number(today.slice(8, 10));
   const sameMonthAfter = today.slice(0, 7) !== month;
   if (!sameMonthAfter || day < MONTHLY_MAIL_FIRST_DAY) return { month, action: "not-due", incomplete: [] };
-  const incomplete = SALES_CHANNELS.filter((c) => !dataThrough[c] || String(dataThrough[c]) < w.current.end);
-  if (incomplete.length && day < MONTHLY_MAIL_LAST_WAIT_DAY) return { month, action: "wait", incomplete };
+  const incomplete = SALES_CHANNELS.filter((c) => complete[c] !== true);
+  if (incomplete.length) return { month, action: day < MONTHLY_MAIL_LAST_WAIT_DAY ? "wait" : "hold", incomplete };
   return { month, action: "send", incomplete };
 }
 
-/** Is the current period's data complete enough to send? Complete = the period has ended, the orders
- *  data reaches its last day, and the loader reported no missing days ("⚠ DATA NOT AVAILABLE"). */
-export function reportDataCompleteness(w: ReportWindows, dataThrough: string | null, warnings: string[]): { complete: boolean; reasons: string[] } {
+/** Is the data complete enough to send? BOTH periods are checked (user, 30 Nov 2026):
+ *   - the current period has ended;
+ *   - the orders data reaches the current period's last day;
+ *   - with `orderDays` (Amazon, Flipkart, Meesho): every day of the previous AND current period has orders
+ *     — a day with none is a missing load, not a zero-sales day, for these marketplaces;
+ *   - the loader reported no missing data ("⚠ DATA NOT AVAILABLE" — e.g. Flipkart days, Shopify order numbers). */
+export function reportDataCompleteness(w: ReportWindows, dataThrough: string | null, warnings: string[], orderDays?: string[]): { complete: boolean; reasons: string[] } {
   const reasons: string[] = [];
   if (w.partialCurrent) reasons.push(`the period ${w.current.label} has not ended yet`);
   if (!dataThrough) reasons.push("no orders data at all for this period");
   else if (dataThrough < w.current.end) reasons.push(`orders data only reaches ${dot(dataThrough)}, the period ends ${dot(w.current.end)}`);
+  if (orderDays) {
+    const have = new Set(orderDays);
+    const lastChecked = dataThrough && dataThrough < w.current.end ? dataThrough : w.current.end; // days after the data end are already named above
+    for (const [name, win] of [["previous", w.previous], ["current", w.current]] as const) {
+      const missing: string[] = [];
+      for (let d = win.start; d <= win.end && d <= lastChecked; d = addDays(d, 1)) if (!have.has(d)) missing.push(dot(d));
+      if (missing.length) reasons.push(`no orders on file for ${missing.join(", ")} (${name} ${w.period === "weekly" ? "week" : "month"} ${win.label})`);
+    }
+  }
   warnings.filter((x) => x.startsWith("⚠ DATA NOT AVAILABLE")).forEach((x) => reasons.push(x.replace(/^⚠ DATA NOT AVAILABLE — /, "")));
   return { complete: reasons.length === 0, reasons };
 }
+
+/** The hold notice that goes to the weekly/monthly recipient instead of an incomplete report. */
+export function holdNotice(reportSubjectLine: string, reasons: Partial<Record<SalesChannel, string[]>> | string[]): { subject: string; html: string } {
+  const esc = (x: string) => x.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+  const items = Array.isArray(reasons)
+    ? reasons.map((r) => `<li>${esc(r)}</li>`)
+    : Object.entries(reasons).filter(([, r]) => r && r.length).map(([c, r]) => `<li><b>${esc(CHANNEL_LABEL[c as SalesChannel])}</b>: ${esc(r!.join("; "))}</li>`);
+  return {
+    subject: `HELD — ${reportSubjectLine} (data incomplete)`,
+    html: `<div style="font-family:Arial,sans-serif;font-size:13px;color:#111827"><p><b>The report below was NOT sent</b> because its data is not complete:</p><p><b>${esc(reportSubjectLine)}</b></p><ul style="color:#92400e">${items.join("")}</ul><p>It will not go out automatically with incomplete data. Once the missing data is loaded, send it from the dashboard's Download page (or it goes on its next scheduled run).</p></div>`,
+  };
+}
+

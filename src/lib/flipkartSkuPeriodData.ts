@@ -32,7 +32,7 @@ function fmtDot(iso: string): string {
   return `${d}.${m}.${y}`;
 }
 
-export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>> }> {
+export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[] }> {
   const { periods } = opts;
   if (periods.length === 0) throw new Error("loadFlipkartSkuPeriodData: no periods");
   const rangeStart = periods[0].start;
@@ -191,6 +191,7 @@ export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] 
   ];
 
   return {
+    orderDays: [...new Set(orderRowsAll.map((r) => String(r.order_date || "").slice(0, 10)).filter(Boolean))],
     dataPulledAt, dataThrough, staleDays, returnCoverageWarnings,
     visibleRows, rowsByCategory, catBySku, categoryAgg, periodTotals,
     stockOf: () => undefined, adsOf: () => undefined, hasAdData: false,

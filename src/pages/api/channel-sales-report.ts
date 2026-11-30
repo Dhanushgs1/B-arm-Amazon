@@ -20,7 +20,7 @@ import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { emailSendingPaused, EMAIL_PAUSED_ERROR } from "@/lib/emailPause";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import {
-  SALES_CHANNELS, TEST_RECIPIENTS, WEEKLY_MONTHLY_RECIPIENTS, reportDataCompleteness, findDuplicateSend, reportSubject, reportWindows,
+  SALES_CHANNELS, TEST_RECIPIENTS, WEEKLY_MONTHLY_RECIPIENTS, reportDataCompleteness, holdNotice, findDuplicateSend, reportSubject, reportWindows,
   type ReportPeriod, type SalesChannel,
 } from "@/lib/channelSalesReportRules";
 import { buildChannelSalesWorkbook, channelReportMailHtml } from "@/lib/channelSalesReportExport";
@@ -46,7 +46,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const data = await loadChannelReportData(channel, windows);
     const built = buildChannelSalesWorkbook({ channel, windows, data, accountName: ACCOUNT });
     const content = (XLSX.write(built.wb, { type: "buffer", bookType: "xlsx", compression: true }) as Buffer).toString("base64");
-    const completeness = reportDataCompleteness(windows, data.dataThrough, data.returnCoverageWarnings);
+    const completeness = reportDataCompleteness(windows, data.dataThrough, data.returnCoverageWarnings, data.orderDays);
     const summary = { windows, current: built.current, previous: built.previous, skuCount: built.skuCount, dataThrough: data.dataThrough, warnings: data.returnCoverageWarnings, completeness };
     if (action === "download") return res.status(200).json({ filename: built.filename, content, ...summary });
 
@@ -60,7 +60,21 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
     // ── send ── never with incomplete data unless the user confirms it explicitly
     if (!completeness.complete && body.sendIncomplete !== true) {
-      return res.status(409).json({ incomplete: true, reasons: completeness.reasons, subject, to, error: `Data is not complete — nothing was sent: ${completeness.reasons.join("; ")}.` });
+      // HOLD the report and notify the recipient (Dhanush) — at most once a day per report.
+      const notice = holdNotice(subject.replace(/^\[TEST\] /, ""), completeness.reasons);
+      let notified = false;
+      if (!emailSendingPaused()) {
+        const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
+        const { data: prior } = await supabasePublic.from("email_log").select("subject,to_addr,cc_addr,status,created_at").eq("subject", notice.subject).gte("created_at", since);
+        if (!findDuplicateSend(prior || [], { subject: notice.subject, to: WEEKLY_MONTHLY_RECIPIENTS })) {
+          const r = await internalFetch(`${internalOrigin()}/api/send-email`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ type: "custom", to: WEEKLY_MONTHLY_RECIPIENTS.join(","), subject: notice.subject, data: { html: notice.html, channel } }),
+          });
+          notified = r.ok;
+        }
+      }
+      return res.status(409).json({ incomplete: true, held: true, notified, reasons: completeness.reasons, subject, to, error: `Data is not complete — the report is held, nothing was sent${notified ? " (a hold notice went to " + WEEKLY_MONTHLY_RECIPIENTS.join(", ") + ")" : ""}: ${completeness.reasons.join("; ")}.` });
     }
     const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
     const { data: log, error: logErr } = await supabasePublic.from("email_log")

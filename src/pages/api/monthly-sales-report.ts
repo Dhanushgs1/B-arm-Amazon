@@ -16,8 +16,8 @@ import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { emailSendingPaused, EMAIL_PAUSED_ERROR } from "@/lib/emailPause";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import {
-  CHANNEL_LABEL, MONTHLY_MAIL_LAST_WAIT_DAY, SALES_CHANNELS, change, findDuplicateSend, istToday, monthlyMailDecision, reportWindows,
-  type SalesChannel, WEEKLY_MONTHLY_RECIPIENTS,
+  CHANNEL_LABEL, SALES_CHANNELS, change, findDuplicateSend, istToday, monthlyMailDecision, reportWindows,
+  type SalesChannel, WEEKLY_MONTHLY_RECIPIENTS, reportDataCompleteness, holdNotice,
 } from "@/lib/channelSalesReportRules";
 import { buildChannelSalesWorkbook, type BuiltChannelReport } from "@/lib/channelSalesReportExport";
 import { loadChannelReportData } from "@/lib/channelSalesReportData";
@@ -40,20 +40,36 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
   try {
     const windows = reportWindows("monthly", { today });
-    const built: Partial<Record<SalesChannel, BuiltChannelReport & { warnings: string[]; dataThrough: string | null }>> = {};
+    const built: Partial<Record<SalesChannel, BuiltChannelReport & { warnings: string[]; dataThrough: string | null; completeness: { complete: boolean; reasons: string[] } }>> = {};
     const errors: string[] = [];
     for (const ch of SALES_CHANNELS) {
       try {
         const data = await loadChannelReportData(ch, windows);
-        built[ch] = { ...buildChannelSalesWorkbook({ channel: ch, windows, data, accountName: ACCOUNT }), warnings: data.returnCoverageWarnings, dataThrough: data.dataThrough };
+        built[ch] = { ...buildChannelSalesWorkbook({ channel: ch, windows, data, accountName: ACCOUNT }), warnings: data.returnCoverageWarnings, dataThrough: data.dataThrough,
+          completeness: reportDataCompleteness(windows, data.dataThrough, data.returnCoverageWarnings, data.orderDays) };
       } catch (e) {
         errors.push(`${CHANNEL_LABEL[ch]}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    const decision = monthlyMailDecision(today, Object.fromEntries(SALES_CHANNELS.map((c) => [c, built[c]?.dataThrough ?? null])));
-    if (decision.action !== "send") return res.status(200).json({ emailed: false, decision, month: windows.current.label, errors });
-
+    // Complete = this month AND the month before, every marketplace (a marketplace that failed to build is not complete).
+    const decision = monthlyMailDecision(today, Object.fromEntries(SALES_CHANNELS.map((c) => [c, built[c]?.completeness.complete === true])));
     const subject = `${ACCOUNT} Monthly Sales Report — ${windows.current.label}`;
+    const reasons = Object.fromEntries(SALES_CHANNELS.map((c) => [c, built[c] ? built[c]!.completeness.reasons : [`could not be built: ${errors.find((e) => e.startsWith(CHANNEL_LABEL[c])) || "error"}`]]));
+    if (decision.action === "hold") {
+      // Never send incomplete data: hold, and tell the recipient once per month.
+      const notice = holdNotice(subject, reasons);
+      if (body.dryRun === true) return res.status(200).json({ emailed: false, held: true, dryRun: true, decision, notice, reasons });
+      const { data: prior } = await supabasePublic.from("email_log").select("subject,to_addr,cc_addr,status,created_at").eq("subject", notice.subject);
+      if (findDuplicateSend(prior || [], { subject: notice.subject, to }, new Date(), 24 * 62)) return res.status(200).json({ emailed: false, held: true, notified: "already", decision, reasons });
+      if (emailSendingPaused()) return res.status(503).json({ paused: true, held: true, error: EMAIL_PAUSED_ERROR });
+      const r = await internalFetch(`${internalOrigin()}/api/send-email`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "custom", to: to.join(","), subject: notice.subject, data: { html: notice.html, channel: "all" } }),
+      });
+      return res.status(200).json({ emailed: false, held: true, notified: r.ok, decision, reasons });
+    }
+    if (decision.action !== "send") return res.status(200).json({ emailed: false, decision, month: windows.current.label, errors, reasons });
+
     const rows = SALES_CHANNELS.map((c) => {
       const b = built[c];
       if (!b) return `<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:600">${CHANNEL_LABEL[c]}</td><td colspan="6" style="padding:6px 10px;border:1px solid #e5e7eb;color:#b91c1c">Could not be built — see below</td></tr>`;
@@ -64,7 +80,6 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         + td(money(b.current.netSales), true) + td(pct(change(b.previous.netSales, b.current.netSales))) + `</tr>`;
     }).join("");
     const gaps = [
-      ...(decision.incomplete.length ? [`Data for ${decision.incomplete.map((c) => CHANNEL_LABEL[c]).join(", ")} does not reach ${windows.current.end} — sent after waiting until the ${MONTHLY_MAIL_LAST_WAIT_DAY}th.`] : []),
       ...errors,
       ...SALES_CHANNELS.flatMap((c) => (built[c]?.warnings || []).filter((w) => w.startsWith("⚠")).map((w) => `${CHANNEL_LABEL[c]}: ${w}`)),
     ];

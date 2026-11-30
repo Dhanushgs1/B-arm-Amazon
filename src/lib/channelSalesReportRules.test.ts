@@ -86,15 +86,40 @@ test("recipients compare as a set", () => {
 
 import { monthlyMailDecision } from "./channelSalesReportRules.ts";
 
-test("monthly mail: not before the 3rd; waits for every marketplace to reach the month end; goes after the 10th regardless", () => {
-  const full = { amazon: "2026-11-30", flipkart: "2026-11-30", meesho: "2026-11-30", website: "2026-11-30" };
+test("monthly mail: not before the 3rd; waits while incomplete; from the 10th HOLDS — never sends incomplete data", () => {
+  const full = { amazon: true, flipkart: true, meesho: true, website: true };
   assert.deepEqual(monthlyMailDecision("2026-12-01", full), { month: "2026-11", action: "not-due", incomplete: [] });
   assert.deepEqual(monthlyMailDecision("2026-12-02", full), { month: "2026-11", action: "not-due", incomplete: [] });
   assert.deepEqual(monthlyMailDecision("2026-12-03", full), { month: "2026-11", action: "send", incomplete: [] });
-  const lag = { ...full, flipkart: "2026-11-27", website: null };
+  const lag = { ...full, flipkart: false, website: false };
   assert.deepEqual(monthlyMailDecision("2026-12-03", lag), { month: "2026-11", action: "wait", incomplete: ["flipkart", "website"] });
-  assert.deepEqual(monthlyMailDecision("2026-12-10", lag), { month: "2026-11", action: "send", incomplete: ["flipkart", "website"] });
-  assert.equal(monthlyMailDecision("2027-01-05", { amazon: "2026-12-31", flipkart: "2026-12-31", meesho: "2026-12-31", website: "2026-12-31" }).month, "2026-12");
+  assert.deepEqual(monthlyMailDecision("2026-12-10", lag), { month: "2026-11", action: "hold", incomplete: ["flipkart", "website"] });
+  assert.deepEqual(monthlyMailDecision("2026-12-20", { amazon: true }), { month: "2026-11", action: "hold", incomplete: ["flipkart", "meesho", "website"] });
+  assert.equal(monthlyMailDecision("2027-01-05", full).month, "2026-12");
+});
+
+test("data completeness: BOTH weeks are checked day by day when order days are known", async () => {
+  const { reportDataCompleteness } = await import("./channelSalesReportRules.ts");
+  const w = reportWindows("weekly", { today: "2026-12-04" }); // prev Fri 20 – Thu 26 Nov, current Fri 27 Nov – Thu 3 Dec
+  const all: string[] = [];
+  for (let t = Date.parse("2026-11-20T00:00:00Z"); t <= Date.parse("2026-12-03T00:00:00Z"); t += 86_400_000) all.push(new Date(t).toISOString().slice(0, 10));
+  assert.equal(reportDataCompleteness(w, "2026-12-03", [], all).complete, true);
+  const prevGap = reportDataCompleteness(w, "2026-12-03", [], all.filter((d) => d !== "2026-11-22"));
+  assert.equal(prevGap.complete, false);
+  assert.match(prevGap.reasons[0], /22\.11\.2026 \(previous week 20\.11\.2026-26\.11\.2026\)/);
+  const curGap = reportDataCompleteness(w, "2026-12-03", [], all.filter((d) => d !== "2026-11-30"));
+  assert.match(curGap.reasons[0], /30\.11\.2026 \(current week/);
+  // without order days (Website) only the data end date and loader warnings count
+  assert.equal(reportDataCompleteness(w, "2026-12-03", []).complete, true);
+});
+
+test("hold notice: names the held report and every reason; marked HELD", async () => {
+  const { holdNotice } = await import("./channelSalesReportRules.ts");
+  const n = holdNotice("B-ARM Monthly Sales Report — Nov 2026", { flipkart: ["orders data only reaches 27.11.2026"], amazon: [] });
+  assert.equal(n.subject, "HELD — B-ARM Monthly Sales Report — Nov 2026 (data incomplete)");
+  assert.match(n.html, /NOT sent/);
+  assert.match(n.html, /<b>Flipkart<\/b>: orders data only reaches 27\.11\.2026/);
+  assert.equal(n.html.includes("Amazon"), false);
 });
 
 test("Flipkart totals: Gross Sales = listing price × units, AOV = gross ÷ distinct orders (no invoice data)", () => {

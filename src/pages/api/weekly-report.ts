@@ -16,7 +16,8 @@ import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth"
 import { readEmailSettings } from "@/lib/emailSettingsStore";
 import * as XLSX from "xlsx-js-style";
 import { istToday } from "@/lib/amazonOrderTimeRules";
-import { WEEKLY_MONTHLY_RECIPIENTS, latestCompletedThursday } from "@/lib/channelSalesReportRules";
+import { WEEKLY_MONTHLY_RECIPIENTS, latestCompletedThursday, reportDataCompleteness, holdNotice, dot as dotIso } from "@/lib/channelSalesReportRules";
+import { loadChannelReportData } from "@/lib/channelSalesReportData";
 
 // See send-email.ts's own config comment — this route's Supabase fetches (MIS orders/returns
 // across two weeks, ad-spend tables, the attached workbook) can run long, so it needs the same
@@ -231,6 +232,20 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
 
     let emailResult: any = null;
+    // B-ARM: check BOTH weeks are complete before sending; if not, HOLD and notify (user, 30 Nov 2026).
+    if (send && to && barm) {
+      const w = { period: "weekly" as const, current: { ...T, label: `${dotIso(T.start)}-${dotIso(T.end)}` }, previous: { ...L, label: `${dotIso(L.start)}-${dotIso(L.end)}` }, partialCurrent: T.end >= istToday() };
+      const chk = await loadChannelReportData("amazon", w);
+      const completeness = reportDataCompleteness(w, chk.dataThrough, chk.returnCoverageWarnings, chk.orderDays);
+      if (!completeness.complete) {
+        const notice = holdNotice(`B-ARM Amazon Weekly Sales Report — ${dotIso(T.start)} to ${dotIso(T.end)}`, completeness.reasons);
+        const r = await internalFetch(`${internalOrigin()}/api/send-email`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: "custom", to: WEEKLY_MONTHLY_RECIPIENTS.join(","), subject: notice.subject, data: { html: notice.html, channel: "amazon" } }),
+        });
+        return res.status(200).json({ thisWeek: T, lastWeek: L, whatsappText, emailed: false, held: true, notified: r.ok, reasons: completeness.reasons });
+      }
+    }
     if (send && to) {
       const r = await internalFetch(`${internalOrigin()}/api/send-email`, {
         method: "POST", headers: { "Content-Type": "application/json" },

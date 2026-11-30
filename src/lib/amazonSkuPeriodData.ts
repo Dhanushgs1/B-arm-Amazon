@@ -543,5 +543,7 @@ export async function loadAmazonSkuPeriodData(opts: {
     dataPulledAt, dataThrough, staleDays, returnCoverageWarnings,
     products, rows, visibleRows, rowsByCategory, catBySku, categoryAgg, periodTotals,
     stockOf, adsOf, hasAdData, orderCountOf, orderIdsBySkuPeriod, cancelledOrdersByPeriod,
+    /** IST days that have at least one order (for the report's data-completeness check). */
+    orderDays: [...new Set(orderDates)],
   };
 }
