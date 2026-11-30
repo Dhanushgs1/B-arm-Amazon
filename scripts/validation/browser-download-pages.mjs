@@ -65,7 +65,7 @@ const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); c
     const prev = card.locator("text=Subject:").first(); await prev.waitFor({ timeout: 120000 });
     const txt = await card.innerText();
     check(`${p.ch}: preview subject is [TEST] ${p.ch} Monthly`, txt.includes(`[TEST] B-ARM ${p.ch} Monthly Sales Report`), txt.slice(0, 300));
-    check(`${p.ch}: preview To = the two test addresses`, txt.includes("To: kaviyapriyabarm@gmail.com, akshaya.v@b-arm.com"));
+    check(`${p.ch}: preview To = Dhanush only`, txt.includes("To: dhanush@stratai.io"));
     check(`${p.ch}: preview names the attachment`, /Attachment: .*_Monthly_Sales_Report_/.test(txt));
     await card.screenshot({ path: `${OUT}/${p.ch}-preview.png` });
     await card.getByRole("button", { name: /Send now to test recipients/ }).click();

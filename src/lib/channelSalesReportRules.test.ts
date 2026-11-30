@@ -62,7 +62,7 @@ test("subject and file name name the channel, period and dates; test mails are m
 test("duplicate send: same subject + same recipients within 24h, sent or queued", () => {
   const subject = "[TEST] B-ARM Amazon Weekly Sales Report — 23.11.2026 to 29.11.2026";
   const now = new Date("2026-11-30T10:00:00Z");
-  const log = [{ subject, to_addr: "akshaya.v@b-arm.com, kaviyapriyabarm@gmail.com", cc_addr: "", status: "sent", created_at: "2026-11-30 06:00:00+00" }];
+  const log = [{ subject, to_addr: "Dhanush@stratai.io ", cc_addr: "", status: "sent", created_at: "2026-11-30 06:00:00+00" }];
   assert.ok(findDuplicateSend(log, { subject, to: TEST_RECIPIENTS }, now));
   assert.equal(findDuplicateSend(log, { subject, to: TEST_RECIPIENTS }, new Date("2026-12-01T07:00:00Z")), null); // >24h
   assert.equal(findDuplicateSend(log, { subject: subject.replace("Amazon", "Meesho"), to: TEST_RECIPIENTS }, now), null);

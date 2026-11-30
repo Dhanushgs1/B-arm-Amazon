@@ -17,7 +17,7 @@ import { emailSendingPaused, EMAIL_PAUSED_ERROR } from "@/lib/emailPause";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import {
   CHANNEL_LABEL, MONTHLY_MAIL_LAST_WAIT_DAY, SALES_CHANNELS, change, findDuplicateSend, istToday, monthlyMailDecision, reportWindows,
-  type SalesChannel,
+  type SalesChannel, WEEKLY_MONTHLY_RECIPIENTS,
 } from "@/lib/channelSalesReportRules";
 import { buildChannelSalesWorkbook, type BuiltChannelReport } from "@/lib/channelSalesReportExport";
 import { loadChannelReportData } from "@/lib/channelSalesReportData";
@@ -33,9 +33,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   if (!guard(req, res, checkInternal)) return;
   const body = req.body || {};
-  const to: string[] = String(body.to || "").split(/[,;]/).map((x: string) => x.trim()).filter(Boolean);
-  const cc: string[] = String(body.cc || "").split(/[,;]/).map((x: string) => x.trim()).filter(Boolean);
-  if (!to.length) return res.status(400).json({ error: "to is required" });
+  // B-ARM monthly email: Dhanush only (user, 30 Nov 2026), whatever the caller passes.
+  const to: string[] = [...WEEKLY_MONTHLY_RECIPIENTS];
+  const cc: string[] = [];
   const today = /^\d{4}-\d{2}-\d{2}$/.test(body.today || "") ? body.today : istToday();
 
   try {

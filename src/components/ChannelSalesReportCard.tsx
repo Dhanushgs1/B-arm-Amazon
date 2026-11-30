@@ -116,7 +116,7 @@ export function ChannelSalesReportCard({ channel }: { channel: SalesChannel }) {
         <div className="mt-4 rounded-xl border border-border p-4 text-xs space-y-2">
           <div className="flex flex-wrap gap-4">
             <label className="flex items-center gap-1.5"><input type="radio" name={`csr-rcpt-${channel}`} checked={recipients === "test"} disabled={!!busy} onChange={() => showPreview("test")} /> Test mail ({TEST_RECIPIENTS.join(", ")})</label>
-            <label className="flex items-center gap-1.5"><input type="radio" name={`csr-rcpt-${channel}`} checked={recipients === "team"} disabled={!!busy} onChange={() => showPreview("team")} /> Team (Settings recipients)</label>
+            <label className="flex items-center gap-1.5"><input type="radio" name={`csr-rcpt-${channel}`} checked={recipients === "team"} disabled={!!busy} onChange={() => showPreview("team")} /> Final mail (no [TEST] mark) — Dhanush only</label>
           </div>
           <p><b>Subject:</b> {preview.subject}</p>
           <p><b>To:</b> {preview.to?.join(", ")}{preview.cc?.length ? <> · <b>Cc:</b> {preview.cc.join(", ")}</> : null}</p>
@@ -136,7 +136,7 @@ export function ChannelSalesReportCard({ channel }: { channel: SalesChannel }) {
             </div>
           ) : (
             <button onClick={() => send(false)} disabled={!!busy} className={`${btn} bg-indigo-600 text-white border-indigo-600`}>
-              {busy === "send" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send size={14} />} Send now to {recipients === "test" ? "test recipients" : "team"}
+              {busy === "send" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send size={14} />} Send now to {recipients === "test" ? "test recipient" : "Dhanush"}
             </button>
           )}
         </div>

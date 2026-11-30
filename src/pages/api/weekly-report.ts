@@ -16,6 +16,7 @@ import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth"
 import { readEmailSettings } from "@/lib/emailSettingsStore";
 import * as XLSX from "xlsx-js-style";
 import { istToday, addDaysIso } from "@/lib/amazonOrderTimeRules";
+import { WEEKLY_MONTHLY_RECIPIENTS } from "@/lib/channelSalesReportRules";
 
 // See send-email.ts's own config comment — this route's Supabase fetches (MIS orders/returns
 // across two weeks, ad-spend tables, the attached workbook) can run long, so it needs the same
@@ -104,8 +105,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   }
   // Fallback applies only when no recipient was resolved above — gating the whole fallback on
   // `to` (not `cc` individually) keeps an intentional "no CC" from being overwritten with DEFAULT_CC.
-  const to = toBody !== undefined ? toBody : DEFAULT_TO;
-  const cc = toBody !== undefined ? ccBody : DEFAULT_CC;
+  // B-ARM's weekly email goes to Dhanush only (user, 30 Nov 2026), from every path (cron, Settings
+  // button, Reports button). The Lkn slot (A) keeps its recipients unchanged.
+  const barm = slot !== "A";
+  const to = barm ? WEEKLY_MONTHLY_RECIPIENTS.join(",") : toBody !== undefined ? toBody : DEFAULT_TO;
+  const cc = barm ? undefined : toBody !== undefined ? ccBody : DEFAULT_CC;
 
   // Windows: this week = [end-6, end]; last week = [end-13, end-7]. Default end = yesterday.
   // Default end = yesterday in IST (the server runs in UTC: before 05:30 IST its local "yesterday" was

@@ -76,10 +76,10 @@ check("website monthly Oct 2026 units = 14", web.current.units === 14, `got ${we
 check("monthly report compares with the previous month (Sep 2026)", web.windows.previous.label === "Sep 2026");
 check("website monthly Oct orders = 7 Shopify orders and AOV is a number", web.current.orders === 7 && Math.round(web.current.aov) === Math.round(37786 / 7), JSON.stringify([web.current.orders, web.current.aov]));
 
-// 2. Preview sends nothing; recipients are the two test addresses only.
+// 2. Preview sends nothing; the only recipient is Dhanush.
 const pv = await call({ channel: "flipkart", ...W, action: "preview" });
 check("preview sends no mail", sent.length === 0);
-check("test recipients = kaviyapriyabarm@gmail.com, akshaya.v@b-arm.com only", JSON.stringify(pv.to) === '["kaviyapriyabarm@gmail.com","akshaya.v@b-arm.com"]' && pv.cc.length === 0, JSON.stringify(pv.to));
+check("test recipient = dhanush@stratai.io only", JSON.stringify(pv.to) === '["dhanush@stratai.io"]' && pv.cc.length === 0, JSON.stringify(pv.to));
 check("test subject is marked [TEST]", pv.subject === "[TEST] B-ARM Flipkart Weekly Sales Report — 23.11.2026 to 29.11.2026", pv.subject);
 check("mail body carries the TEST banner and the figures", pv.html.includes("TEST MAIL") && pv.html.includes("₹6,000") && pv.html.includes("23.11.2026"));
 const bodyTo = await call({ channel: "flipkart", ...W, action: "preview", to: "attacker@example.com" });
@@ -89,7 +89,7 @@ check("a recipient passed in the request is ignored", !JSON.stringify(bodyTo.to)
 const s1 = await call({ channel: "flipkart", ...W, action: "send" });
 const dl = await call({ channel: "flipkart", ...W, action: "download" });
 check("send mails exactly once", s1.status === 200 && s1.emailed && sent.length === 1, JSON.stringify(s1).slice(0, 200));
-check("mail goes to the two test addresses", sent[0]?.to === "kaviyapriyabarm@gmail.com,akshaya.v@b-arm.com" && !sent[0]?.cc, sent[0]?.to);
+check("mail goes to Dhanush only", sent[0]?.to === "dhanush@stratai.io" && !sent[0]?.cc, sent[0]?.to);
 check("attachment file name", sent[0]?.attachments?.[0]?.filename === "Flipkart_Weekly_Sales_Report_2026-11-23_to_2026-11-29.xlsx");
 check("attachment = the downloaded workbook (every sheet identical)", ["Summary", "SKU-wise", "Department", "Notes"].every((n) => {
   const a = sheet(sent[0].attachments[0].content, n), b = sheet(dl.content, n);
@@ -107,7 +107,7 @@ check("a different marketplace's report is not a duplicate", s4.status === 200 &
 
 // 5. Team recipients come from saved Settings, not the request.
 const team = await call({ channel: "amazon", ...W, action: "preview", recipients: "team" });
-check("team recipients = saved Settings (to + cc), no [TEST] mark", team.to.join() === "team-lead@example.com" && team.cc.join() === "team2@example.com" && !team.subject.startsWith("[TEST]"), JSON.stringify([team.to, team.cc, team.subject]));
+check("final (non-test) weekly/monthly mail = Dhanush only, NOT the saved Settings list (daily emails keep that), no [TEST] mark", team.to.join() === "dhanush@stratai.io" && team.cc.length === 0 && !team.subject.startsWith("[TEST]"), JSON.stringify([team.to, team.cc]));
 
 // 6. Paused switch respected.
 process.env.EMAIL_SENDING_PAUSED = "true";

@@ -16,12 +16,11 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import * as XLSX from "xlsx-js-style";
 import { checkSessionOrInternal, guard } from "@/lib/apiAuth";
-import { readEmailSettings } from "@/lib/emailSettingsStore";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { emailSendingPaused, EMAIL_PAUSED_ERROR } from "@/lib/emailPause";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import {
-  SALES_CHANNELS, TEST_RECIPIENTS, findDuplicateSend, reportSubject, reportWindows,
+  SALES_CHANNELS, TEST_RECIPIENTS, WEEKLY_MONTHLY_RECIPIENTS, findDuplicateSend, reportSubject, reportWindows,
   type ReportPeriod, type SalesChannel,
 } from "@/lib/channelSalesReportRules";
 import { buildChannelSalesWorkbook, channelReportMailHtml } from "@/lib/channelSalesReportExport";
@@ -51,14 +50,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     if (action === "download") return res.status(200).json({ filename: built.filename, content, ...summary });
 
     const test = body.recipients !== "team";
-    let to: string[], cc: string[] = [];
-    if (test) to = TEST_RECIPIENTS;
-    else {
-      const s = await readEmailSettings("B");
-      if (!s.notifEmail) return res.status(400).json({ error: "No notification email saved in Settings for B-ARM" });
-      to = String(s.notifEmail).split(/[,;]/).map((x) => x.trim()).filter(Boolean);
-      cc = String(s.ccEmail || "").split(/[,;]/).map((x) => x.trim()).filter(Boolean);
-    }
+    // Weekly / Monthly emails go to Dhanush only, test or not (user, 30 Nov 2026) — never the saved
+    // Settings list, which the daily emails use.
+    const to: string[] = test ? [...TEST_RECIPIENTS] : [...WEEKLY_MONTHLY_RECIPIENTS], cc: string[] = [];
     const subject = reportSubject(channel, windows, ACCOUNT, test);
     const html = channelReportMailHtml({ channel, windows, built, warnings: data.returnCoverageWarnings, accountName: ACCOUNT, test });
     if (action === "preview") return res.status(200).json({ subject, to, cc, html, filename: built.filename, ...summary });

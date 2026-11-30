@@ -16,7 +16,11 @@ export const CHANNEL_LABEL: Record<SalesChannel, string> = {
 export const SALES_CHANNELS: SalesChannel[] = ["amazon", "flipkart", "meesho", "website"];
 
 /** Proposed test recipients (the user's choice, 30 Nov 2026). "Send test mail" goes ONLY to these. */
-export const TEST_RECIPIENTS = ["kaviyapriyabarm@gmail.com", "akshaya.v@b-arm.com"];
+/** B-ARM weekly and monthly emails go to Dhanush only (user, 30 Nov 2026). The daily emails keep
+ *  their own lists (saved Settings / their routes) and are not affected. */
+export const WEEKLY_MONTHLY_RECIPIENTS = ["dhanush@stratai.io"];
+/** Test sends of the Weekly / Monthly Sales Report — the same single recipient. */
+export const TEST_RECIPIENTS = WEEKLY_MONTHLY_RECIPIENTS;
 
 export interface ReportWindow { label: string; start: string; end: string }
 export interface ReportWindows {
