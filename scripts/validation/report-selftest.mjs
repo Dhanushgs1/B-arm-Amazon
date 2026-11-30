@@ -43,12 +43,13 @@ const sheet = (b64, name) => XLSX.utils.sheet_to_json(XLSX.read(Buffer.from(b64,
 
 let pass = 0, fail = 0;
 const check = (name, ok, detail = "") => { if (ok) pass++; else fail++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : `  ${detail}`}`); };
+// Weekly = Friday–Thursday: any end date snaps to its Thursday, so 29 Nov → Fri 20 – Thu 26 Nov.
 const W = { period: "weekly", endDate: "2026-11-29" };
 
 // 1. Report figures — the planted right answers (same as selftest.mjs).
 const expect = {
   amazon: { units: 15, netSales: 6500, allReturns: 2 },
-  flipkart: { units: 15, grossSales: 6000, orders: 8, allReturns: 3 },
+  flipkart: { units: 15, grossSales: 6000, orders: 8, allReturns: 2 }, // the 27 Nov return falls in the next Fri–Thu week
   meesho: { units: 5, grossSales: 1750 },
 };
 for (const [ch, want] of Object.entries(expect)) {
@@ -86,17 +87,21 @@ check("website monthly Oct orders = 7 Shopify orders and AOV is a number", web.c
 const pv = await call({ channel: "flipkart", ...W, action: "preview" });
 check("preview sends no mail", sent.length === 0);
 check("test recipient = dhanush@stratai.io only", JSON.stringify(pv.to) === '["dhanush@stratai.io"]' && pv.cc.length === 0, JSON.stringify(pv.to));
-check("test subject is marked [TEST]", pv.subject === "[TEST] B-ARM Flipkart Weekly Sales Report — 23.11.2026 to 29.11.2026", pv.subject);
-check("mail body carries the TEST banner and the figures", pv.html.includes("TEST MAIL") && pv.html.includes("₹6,000") && pv.html.includes("23.11.2026"));
+check("test subject is marked [TEST]", pv.subject === "[TEST] B-ARM Flipkart Weekly Sales Report — 20.11.2026 to 26.11.2026", pv.subject);
+check("mail body carries the TEST banner and the figures", pv.html.includes("TEST MAIL") && pv.html.includes("₹6,000") && pv.html.includes("20.11.2026"));
 const bodyTo = await call({ channel: "flipkart", ...W, action: "preview", to: "attacker@example.com" });
 check("a recipient passed in the request is ignored", !JSON.stringify(bodyTo.to).includes("attacker"));
 
-// 3. Send: one mail, the same workbook as the download, to the test addresses.
-const s1 = await call({ channel: "flipkart", ...W, action: "send" });
+// 3. Completeness: the sample week has days with no Flipkart data, so a plain send is REFUSED and nothing
+//    goes out; preview says so. Only an explicit "send anyway with incomplete data" sends.
+check("preview reports the data as incomplete, with the missing days", pv.completeness?.complete === false && /fk_orders has no Flipkart orders/.test(pv.completeness.reasons.join()), JSON.stringify(pv.completeness));
+const s0 = await call({ channel: "flipkart", ...W, action: "send" });
+check("send with incomplete data is refused (409) and nothing is sent", s0.status === 409 && s0.incomplete === true && sent.length === 0, `${s0.status} ${sent.length}`);
+const s1 = await call({ channel: "flipkart", ...W, action: "send", sendIncomplete: true });
 const dl = await call({ channel: "flipkart", ...W, action: "download" });
 check("send mails exactly once", s1.status === 200 && s1.emailed && sent.length === 1, JSON.stringify(s1).slice(0, 200));
 check("mail goes to Dhanush only", sent[0]?.to === "dhanush@stratai.io" && !sent[0]?.cc, sent[0]?.to);
-check("attachment file name", sent[0]?.attachments?.[0]?.filename === "Flipkart_Weekly_Sales_Report_2026-11-23_to_2026-11-29.xlsx");
+check("attachment file name", sent[0]?.attachments?.[0]?.filename === "Flipkart_Weekly_Sales_Report_2026-11-20_to_2026-11-26.xlsx");
 check("attachment = the downloaded workbook (every sheet identical)", XLSX.read(Buffer.from(dl.content, "base64"), { type: "buffer" }).SheetNames.every((n) => {
   const a = sheet(sent[0].attachments[0].content, n), b = sheet(dl.content, n);
   return JSON.stringify(a.filter((r) => !String(r[0]).startsWith("Data through"))) === JSON.stringify(b.filter((r) => !String(r[0]).startsWith("Data through")));
@@ -104,11 +109,11 @@ check("attachment = the downloaded workbook (every sheet identical)", XLSX.read(
 check("mail carries the channel badge 'flipkart'", sent[0]?.data?.channel === "flipkart");
 
 // 4. Duplicate prevention.
-const s2 = await call({ channel: "flipkart", ...W, action: "send" });
+const s2 = await call({ channel: "flipkart", ...W, action: "send", sendIncomplete: true });
 check("second send of the same report is refused (409) and nothing is sent", s2.status === 409 && s2.duplicate && sent.length === 1, `${s2.status} ${sent.length}`);
-const s3 = await call({ channel: "flipkart", ...W, action: "send", resend: true });
+const s3 = await call({ channel: "flipkart", ...W, action: "send", resend: true, sendIncomplete: true });
 check("an explicit 'send again' goes through once", s3.status === 200 && sent.length === 2);
-const s4 = await call({ channel: "meesho", ...W, action: "send" });
+const s4 = await call({ channel: "meesho", ...W, action: "send", sendIncomplete: true });
 check("a different marketplace's report is not a duplicate", s4.status === 200 && sent.length === 3);
 
 // 5. Team recipients come from saved Settings, not the request.
@@ -117,7 +122,7 @@ check("final (non-test) weekly/monthly mail = Dhanush only, NOT the saved Settin
 
 // 6. Paused switch respected.
 process.env.EMAIL_SENDING_PAUSED = "true";
-const p = await call({ channel: "website", ...W, action: "send" });
+const p = await call({ channel: "website", ...W, action: "send", sendIncomplete: true });
 check("EMAIL_SENDING_PAUSED stops the send", p.status === 503 && sent.length === 3);
 delete process.env.EMAIL_SENDING_PAUSED;
 

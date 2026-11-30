@@ -12,7 +12,8 @@ import { CHANNEL_LABEL, TEST_RECIPIENTS, reportWindows, type ReportPeriod, type 
 
 type Summary = { units: number; orders: number; allReturns: number; netUnits: number; grossSales: number; netSales: number; aov: number | null };
 type ApiResult = {
-  error?: string; duplicate?: boolean; sentAt?: string; emailed?: boolean; paused?: boolean;
+  error?: string; duplicate?: boolean; incomplete?: boolean; sentAt?: string; emailed?: boolean; paused?: boolean;
+  completeness?: { complete: boolean; reasons: string[] };
   filename?: string; content?: string; subject?: string; to?: string[]; cc?: string[];
   windows?: { current: { label: string; start: string; end: string }; previous: { label: string }; partialCurrent: boolean };
   current?: Summary; previous?: Summary; skuCount?: number; warnings?: string[];
@@ -69,9 +70,9 @@ export function ChannelSalesReportCard({ channel }: { channel: SalesChannel }) {
     setPreview(j);
   });
 
-  const send = (resend = false) => run("send", async () => {
-    const j = await call("send", { resend });
-    if (j.status === 409 && j.duplicate) { setDup(j); return; }
+  const send = (resend = false, sendIncomplete = false) => run("send", async () => {
+    const j = await call("send", { resend, sendIncomplete });
+    if (j.status === 409 && (j.duplicate || j.incomplete)) { setDup(j); return; }
     if (j.status !== 200 || !j.emailed) throw new Error(j.error || `Send failed (HTTP ${j.status})`);
     setPreview(null); setDup(null);
     setMsg({ ok: true, text: `Sent "${j.subject}" to ${j.to?.join(", ")}.` });
@@ -81,8 +82,8 @@ export function ChannelSalesReportCard({ channel }: { channel: SalesChannel }) {
     <div className="glass rounded-2xl border border-border p-6 shadow-sm">
       <h3 className="font-bold text-sm mb-1">{label} Weekly &amp; Monthly Sales Report</h3>
       <p className="text-xs text-muted-foreground mb-4">
-        The same format for every marketplace: Summary (units, orders, returns, gross and net sales, AOV — this period vs the previous one),
-        SKU-wise, Department and Notes. Weekly = the 7 days ending {endDate || "yesterday"} (the date at the top of the dashboard) vs the 7 before;
+        The same format for every marketplace: Executive Dashboard, CEO Decision Center, Growth Summary, Category Breakdown, the
+        marketplace&apos;s Sales sheet (every SKU) and Notes. Weekly = the Friday–Thursday week ending the latest completed Thursday (on or before {endDate || "yesterday"}, the date at the top of the dashboard) vs the Friday–Thursday week before;
         Monthly = the chosen calendar month vs the month before. Download and Send use the same workbook.
       </p>
 
@@ -125,13 +126,15 @@ export function ChannelSalesReportCard({ channel }: { channel: SalesChannel }) {
             <p><b>{preview.windows?.current.label}:</b> {preview.current.units} units · {preview.current.orders} orders · {preview.current.allReturns} returns · gross {inr(preview.current.grossSales)} · net {inr(preview.current.netSales)} · AOV {preview.current.aov === null ? "n/a" : inr(preview.current.aov)}
               <span className="text-muted-foreground"> (previous: net {inr(preview.previous.netSales)})</span></p>
           )}
-          {preview.windows?.partialCurrent && <p className="text-amber-700 dark:text-amber-400 font-semibold">This period is not complete yet — it runs past yesterday.</p>}
+          {preview.completeness && (preview.completeness.complete
+            ? <p className="text-green-700 dark:text-green-400 font-semibold">✔ Data complete for this period — ready to send.</p>
+            : <p className="text-amber-700 dark:text-amber-400 font-semibold">⚠ Data not complete: {preview.completeness.reasons.join("; ")}. Sending needs a second confirmation.</p>)}
           {!!preview.warnings?.length && <ul className="list-disc pl-5 text-amber-800 dark:text-amber-300">{preview.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>}
           {dup ? (
             <div className="rounded-md bg-amber-50 dark:bg-amber-950 p-2 space-y-2">
               <p className="font-semibold text-amber-900 dark:text-amber-200">{dup.error}</p>
-              <button onClick={() => send(true)} disabled={!!busy} className={`${btn} border-amber-400 text-amber-900 dark:text-amber-200`}>
-                {busy === "send" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send size={14} />} Send again anyway
+              <button onClick={() => (dup.incomplete ? send(false, true) : send(true, preview.completeness?.complete === false))} disabled={!!busy} className={`${btn} border-amber-400 text-amber-900 dark:text-amber-200`}>
+                {busy === "send" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send size={14} />} {dup.incomplete ? "Send anyway with incomplete data" : "Send again anyway"}
               </button>
             </div>
           ) : (

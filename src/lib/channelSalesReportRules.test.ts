@@ -4,13 +4,21 @@ import {
   reportWindows, summarizePeriod, change, reportSubject, reportFilename, findDuplicateSend, normalizeRecipients, TEST_RECIPIENTS,
 } from "./channelSalesReportRules.ts";
 
-test("weekly windows: 7 days ending the end date vs the 7 before (default IST yesterday)", () => {
-  const w = reportWindows("weekly", { endDate: "2026-11-29", today: "2026-11-30" });
-  assert.deepEqual(w.current, { start: "2026-11-23", end: "2026-11-29", label: "23.11.2026-29.11.2026" });
-  assert.deepEqual(w.previous, { start: "2026-11-16", end: "2026-11-22", label: "16.11.2026-22.11.2026" });
+test("weekly windows: Friday–Thursday; latest COMPLETED week vs the week before", () => {
+  // Fri 4 Dec 2026 (the send day): the week Fri 27 Nov – Thu 3 Dec vs Fri 20 – Thu 26 Nov
+  const w = reportWindows("weekly", { today: "2026-12-04" });
+  assert.deepEqual(w.current, { start: "2026-11-27", end: "2026-12-03", label: "27.11.2026-03.12.2026" });
+  assert.deepEqual(w.previous, { start: "2026-11-20", end: "2026-11-26", label: "20.11.2026-26.11.2026" });
   assert.equal(w.partialCurrent, false);
-  assert.equal(reportWindows("weekly", { today: "2026-11-30" }).current.end, "2026-11-29");
-  assert.equal(reportWindows("weekly", { endDate: "2026-11-30", today: "2026-11-30" }).partialCurrent, true);
+  // Mon 30 Nov: latest completed week is Fri 20 – Thu 26 Nov
+  assert.equal(reportWindows("weekly", { today: "2026-11-30" }).current.start, "2026-11-20");
+  // on a Thursday the current week is not complete yet → the previous Thursday
+  assert.equal(reportWindows("weekly", { today: "2026-12-03" }).current.end, "2026-11-26");
+  // a chosen end date snaps back to its Thursday
+  assert.equal(reportWindows("weekly", { endDate: "2026-11-29", today: "2026-11-30" }).current.end, "2026-11-26");
+  assert.equal(reportWindows("weekly", { endDate: "2026-11-26", today: "2026-11-30" }).current.start, "2026-11-20");
+  // a week that has not finished yet is marked partial
+  assert.equal(reportWindows("weekly", { endDate: "2026-12-03", today: "2026-11-30" }).partialCurrent, true);
 });
 
 test("monthly windows: a calendar month vs the month before; default = last complete month", () => {
@@ -53,7 +61,7 @@ test("change is null with nothing to compare against", () => {
 
 test("subject and file name name the channel, period and dates; test mails are marked", () => {
   const w = reportWindows("weekly", { endDate: "2026-11-29", today: "2026-11-30" });
-  assert.equal(reportSubject("flipkart", w, "B-ARM", true), "[TEST] B-ARM Flipkart Weekly Sales Report — 23.11.2026 to 29.11.2026");
+  assert.equal(reportSubject("flipkart", w, "B-ARM", true), "[TEST] B-ARM Flipkart Weekly Sales Report — 20.11.2026 to 26.11.2026");
   const m = reportWindows("monthly", { month: "2026-10", today: "2026-11-30" });
   assert.equal(reportSubject("website", m, "B-ARM", false), "B-ARM Website Monthly Sales Report — Oct 2026");
   assert.equal(reportFilename("meesho", m), "Meesho_Monthly_Sales_Report_2026-10-01_to_2026-10-31.xlsx");
@@ -98,4 +106,16 @@ test("Flipkart totals: Gross Sales = listing price × units, AOV = gross ÷ dist
   assert.equal(s.netSales, 800);
   assert.equal(s.aov, 600);
   assert.equal("invoice" in s, false);
+});
+
+test("data completeness: complete only when the week has ended, data reaches Thursday and no days are missing", async () => {
+  const { reportDataCompleteness } = await import("./channelSalesReportRules.ts");
+  const w = reportWindows("weekly", { today: "2026-12-04" }); // Fri 27 Nov – Thu 3 Dec
+  assert.equal(reportDataCompleteness(w, "2026-12-03", []).complete, true);
+  const late = reportDataCompleteness(w, "2026-11-26", []);
+  assert.equal(late.complete, false);
+  assert.match(late.reasons[0], /only reaches 26\.11\.2026, the period ends 03\.12\.2026/);
+  assert.equal(reportDataCompleteness(w, "2026-12-03", ["⚠ DATA NOT AVAILABLE — fk_orders has no Flipkart orders for 30.11.2026"]).complete, false);
+  assert.equal(reportDataCompleteness(w, "2026-12-03", ["⚠ Flipkart returns only reach …"]).complete, true); // other notes don't block
+  assert.equal(reportDataCompleteness(reportWindows("weekly", { endDate: "2026-12-03", today: "2026-12-01" }), "2026-11-30", []).complete, false);
 });

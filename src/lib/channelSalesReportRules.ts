@@ -47,17 +47,29 @@ function monthWindow(y: number, m: number): ReportWindow {
   return { label: `${MONTHS[m - 1]} ${y}`, start: `${y}-${pad(m)}-01`, end };
 }
 
+/** The Thursday on or before `d` (the last day of B-ARM's Friday–Thursday reporting week). */
+export function thursdayOnOrBefore(d: string): string {
+  const dow = new Date(`${d}T00:00:00Z`).getUTCDay(); // 0 Sun … 4 Thu
+  return addDays(d, -((dow - 4 + 7) % 7));
+}
+/** The last COMPLETED Friday–Thursday week's Thursday: the Thursday before `today` (today itself is never
+ *  complete, so on a Thursday this is the previous Thursday; on Friday it is yesterday). */
+export function latestCompletedThursday(today: string): string {
+  return thursdayOnOrBefore(addDays(today, -1));
+}
+
 /**
  * The two windows a report compares.
- *  - weekly: the 7 days ending `endDate` (default IST yesterday) vs the 7 days before — the same
- *    windows as the existing Weekly Sales Reports.
+ *  - weekly: B-ARM's reporting week is Friday–Thursday (sent every Friday — user, 30 Nov 2026). The
+ *    current window is the Friday–Thursday week ending the latest completed Thursday (or the Thursday on
+ *    or before `endDate`), compared with the Friday–Thursday week before it. Same for every marketplace.
  *  - monthly: calendar month `month` ("YYYY-MM"; default the last complete month) vs the month before.
  */
 export function reportWindows(period: ReportPeriod, opts: { endDate?: string; month?: string; today?: string } = {}): ReportWindows {
   const today = opts.today || istToday();
   const yesterday = addDays(today, -1);
   if (period === "weekly") {
-    const end = opts.endDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.endDate) ? opts.endDate : yesterday;
+    const end = opts.endDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.endDate) ? thursdayOnOrBefore(opts.endDate) : latestCompletedThursday(today);
     const current = { start: addDays(end, -6), end, label: "" };
     const previous = { start: addDays(end, -13), end: addDays(end, -7), label: "" };
     current.label = `${dot(current.start)}-${dot(current.end)}`;
@@ -190,4 +202,15 @@ export function monthlyMailDecision(today: string, dataThrough: Partial<Record<S
   const incomplete = SALES_CHANNELS.filter((c) => !dataThrough[c] || String(dataThrough[c]) < w.current.end);
   if (incomplete.length && day < MONTHLY_MAIL_LAST_WAIT_DAY) return { month, action: "wait", incomplete };
   return { month, action: "send", incomplete };
+}
+
+/** Is the current period's data complete enough to send? Complete = the period has ended, the orders
+ *  data reaches its last day, and the loader reported no missing days ("⚠ DATA NOT AVAILABLE"). */
+export function reportDataCompleteness(w: ReportWindows, dataThrough: string | null, warnings: string[]): { complete: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  if (w.partialCurrent) reasons.push(`the period ${w.current.label} has not ended yet`);
+  if (!dataThrough) reasons.push("no orders data at all for this period");
+  else if (dataThrough < w.current.end) reasons.push(`orders data only reaches ${dot(dataThrough)}, the period ends ${dot(w.current.end)}`);
+  warnings.filter((x) => x.startsWith("⚠ DATA NOT AVAILABLE")).forEach((x) => reasons.push(x.replace(/^⚠ DATA NOT AVAILABLE — /, "")));
+  return { complete: reasons.length === 0, reasons };
 }

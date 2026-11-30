@@ -37,8 +37,8 @@ const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); c
     const card = page.locator("div.glass", { hasText: `${p.ch} Weekly & Monthly Sales Report` }).first();
     await card.waitFor({ timeout: 90000 });
     check(`${p.ch}: card shown on its Download page`, await card.isVisible());
-    const dated = await card.locator("text=ending 2026-11-29").first().waitFor({ timeout: 30000 }).then(() => true, () => false);
-    check(`${p.ch}: uses the dashboard date 2026-11-29`, dated);
+    const dated = await card.locator("text=/on or before 2026-11-29/").first().waitFor({ timeout: 30000 }).then(() => true, () => false);
+    check(`${p.ch}: weekly = Friday–Thursday week up to the dashboard date 2026-11-29`, dated);
     await card.screenshot({ path: `${OUT}/${p.ch}-card.png` });
 
     // Weekly download
@@ -48,7 +48,7 @@ const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); c
     const sum = XLSX.utils.sheet_to_json(wb.Sheets["Executive Dashboard"], { header: 1 });
     const units = sum.find((r) => r[0] === "Units ordered");
     check(`${p.ch}: weekly file ${dl.suggestedFilename()} has the six sheets`, wb.SheetNames.length === 6 && wb.SheetNames[0] === "Executive Dashboard" && wb.SheetNames[5] === "Notes", wb.SheetNames.join());
-    check(`${p.ch}: weekly file dates 23.11.2026–29.11.2026`, JSON.stringify(sum.slice(0, 3)).includes("23.11.2026") && JSON.stringify(sum.slice(0, 3)).includes("29.11.2026"));
+    check(`${p.ch}: weekly file is the Friday–Thursday week 20.11.2026–26.11.2026`, JSON.stringify(sum.slice(0, 3)).includes("20.11.2026") && JSON.stringify(sum.slice(0, 3)).includes("26.11.2026"));
     if (p.weeklyUnits !== undefined) check(`${p.ch}: weekly units this week = ${p.weeklyUnits}`, units && units[2] === p.weeklyUnits, JSON.stringify(units));
 
     // Monthly download
@@ -70,6 +70,12 @@ const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); c
     await card.screenshot({ path: `${OUT}/${p.ch}-preview.png` });
     await card.getByRole("button", { name: /Send now to test recipient/ }).click();
     await card.locator("text=/paused|nothing was sent/i").first().waitFor({ timeout: 120000 });
+    // Incomplete data needs a second, explicit confirmation before anything is sent.
+    if (/Data is not complete/i.test(await card.innerText())) {
+      check(`${p.ch}: incomplete data -> send refused first, confirmation offered`, (await card.getByRole("button", { name: /Send anyway with incomplete data/ }).count()) === 1);
+      await card.getByRole("button", { name: /Send anyway with incomplete data/ }).click();
+      await card.locator("text=/paused/i").first().waitFor({ timeout: 120000 });
+    }
     check(`${p.ch}: Send now with email paused -> refused, nothing sent`, (await card.innerText()).match(/paused/i) !== null);
   }
   check("no request reached /api/send-email from the browser", sentMail.length === 0, sentMail.join());

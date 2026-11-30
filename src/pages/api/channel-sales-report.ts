@@ -20,7 +20,7 @@ import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { emailSendingPaused, EMAIL_PAUSED_ERROR } from "@/lib/emailPause";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import {
-  SALES_CHANNELS, TEST_RECIPIENTS, WEEKLY_MONTHLY_RECIPIENTS, findDuplicateSend, reportSubject, reportWindows,
+  SALES_CHANNELS, TEST_RECIPIENTS, WEEKLY_MONTHLY_RECIPIENTS, reportDataCompleteness, findDuplicateSend, reportSubject, reportWindows,
   type ReportPeriod, type SalesChannel,
 } from "@/lib/channelSalesReportRules";
 import { buildChannelSalesWorkbook, channelReportMailHtml } from "@/lib/channelSalesReportExport";
@@ -46,7 +46,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const data = await loadChannelReportData(channel, windows);
     const built = buildChannelSalesWorkbook({ channel, windows, data, accountName: ACCOUNT });
     const content = (XLSX.write(built.wb, { type: "buffer", bookType: "xlsx", compression: true }) as Buffer).toString("base64");
-    const summary = { windows, current: built.current, previous: built.previous, skuCount: built.skuCount, dataThrough: data.dataThrough, warnings: data.returnCoverageWarnings };
+    const completeness = reportDataCompleteness(windows, data.dataThrough, data.returnCoverageWarnings);
+    const summary = { windows, current: built.current, previous: built.previous, skuCount: built.skuCount, dataThrough: data.dataThrough, warnings: data.returnCoverageWarnings, completeness };
     if (action === "download") return res.status(200).json({ filename: built.filename, content, ...summary });
 
     const test = body.recipients !== "team";
@@ -57,7 +58,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const html = channelReportMailHtml({ channel, windows, built, warnings: data.returnCoverageWarnings, accountName: ACCOUNT, test });
     if (action === "preview") return res.status(200).json({ subject, to, cc, html, filename: built.filename, ...summary });
 
-    // ── send ──
+    // ── send ── never with incomplete data unless the user confirms it explicitly
+    if (!completeness.complete && body.sendIncomplete !== true) {
+      return res.status(409).json({ incomplete: true, reasons: completeness.reasons, subject, to, error: `Data is not complete — nothing was sent: ${completeness.reasons.join("; ")}.` });
+    }
     const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
     const { data: log, error: logErr } = await supabasePublic.from("email_log")
       .select("subject,to_addr,cc_addr,status,created_at").eq("subject", subject).gte("created_at", since);

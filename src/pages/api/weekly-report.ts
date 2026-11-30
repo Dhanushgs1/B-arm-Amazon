@@ -15,8 +15,8 @@ import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
 import { readEmailSettings } from "@/lib/emailSettingsStore";
 import * as XLSX from "xlsx-js-style";
-import { istToday, addDaysIso } from "@/lib/amazonOrderTimeRules";
-import { WEEKLY_MONTHLY_RECIPIENTS } from "@/lib/channelSalesReportRules";
+import { istToday } from "@/lib/amazonOrderTimeRules";
+import { WEEKLY_MONTHLY_RECIPIENTS, latestCompletedThursday } from "@/lib/channelSalesReportRules";
 
 // See send-email.ts's own config comment — this route's Supabase fetches (MIS orders/returns
 // across two weeks, ad-spend tables, the attached workbook) can run long, so it needs the same
@@ -115,7 +115,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   // Default end = yesterday in IST (the server runs in UTC: before 05:30 IST its local "yesterday" was
   // the day before IST yesterday, so a manual run in the early morning reported a week a day stale).
   let end = endDate as string | undefined;
-  if (!end) end = addDaysIso(istToday(), -1);
+  // B-ARM's reporting week is Friday–Thursday (user, 30 Nov 2026): by default the latest COMPLETED
+  // Friday–Thursday week vs the one before. The schedule (cron) is unchanged.
+  if (!end) end = latestCompletedThursday(istToday());
   const endD = new Date(end + "T00:00:00");
   const thisStart = new Date(endD); thisStart.setDate(endD.getDate() - 6);
   const lastEnd = new Date(endD); lastEnd.setDate(endD.getDate() - 7);
