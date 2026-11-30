@@ -45,9 +45,9 @@ const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); c
     const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 120000 }), card.getByRole("button", { name: /Download Weekly Report/ }).click()]);
     const file = `${OUT}/${dl.suggestedFilename()}`; await dl.saveAs(file);
     const wb = XLSX.read(fs.readFileSync(file));
-    const sum = XLSX.utils.sheet_to_json(wb.Sheets.Summary, { header: 1 });
+    const sum = XLSX.utils.sheet_to_json(wb.Sheets["Executive Dashboard"], { header: 1 });
     const units = sum.find((r) => r[0] === "Units ordered");
-    check(`${p.ch}: weekly file ${dl.suggestedFilename()} has Summary/SKU-wise/Department/Notes`, wb.SheetNames.join() === "Summary,SKU-wise,Department,Notes", wb.SheetNames.join());
+    check(`${p.ch}: weekly file ${dl.suggestedFilename()} has the six sheets`, wb.SheetNames.length === 6 && wb.SheetNames[0] === "Executive Dashboard" && wb.SheetNames[5] === "Notes", wb.SheetNames.join());
     check(`${p.ch}: weekly file dates 23.11.2026–29.11.2026`, JSON.stringify(sum.slice(0, 3)).includes("23.11.2026") && JSON.stringify(sum.slice(0, 3)).includes("29.11.2026"));
     if (p.weeklyUnits !== undefined) check(`${p.ch}: weekly units this week = ${p.weeklyUnits}`, units && units[2] === p.weeklyUnits, JSON.stringify(units));
 
@@ -56,9 +56,9 @@ const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); c
     if (p.month) await card.locator('input[type="month"]').fill(p.month);
     const [dl2] = await Promise.all([page.waitForEvent("download", { timeout: 120000 }), card.getByRole("button", { name: /Download Monthly Report/ }).click()]);
     const file2 = `${OUT}/${dl2.suggestedFilename()}`; await dl2.saveAs(file2);
-    const sum2 = XLSX.utils.sheet_to_json(XLSX.read(fs.readFileSync(file2)).Sheets.Summary, { header: 1 });
+    const sum2 = XLSX.utils.sheet_to_json(XLSX.read(fs.readFileSync(file2)).Sheets["Executive Dashboard"], { header: 1 });
     check(`${p.ch}: monthly file ${dl2.suggestedFilename()} is a calendar month`, /_Monthly_Sales_Report_\d{4}-\d{2}-01_to_\d{4}-\d{2}-(28|29|30|31)\.xlsx$/.test(dl2.suggestedFilename()));
-    if (p.monthlyGross) { const g = sum2.find((r) => r[0] === "Gross sales (₹)"); check(`${p.ch}: monthly Oct gross = ₹${p.monthlyGross}`, g && Math.round(g[2]) === p.monthlyGross, JSON.stringify(g)); }
+    if (p.monthlyGross) { const g = sum2.find((r) => r[0] === "Gross sales (before returns)"); check(`${p.ch}: monthly Oct gross = ₹${p.monthlyGross}`, g && Math.round(g[2]) === p.monthlyGross, JSON.stringify(g)); }
 
     // Send: preview first, test recipients by default, then Send now -> paused (nothing sent)
     await card.getByRole("button", { name: /Send…/ }).click();
@@ -68,7 +68,7 @@ const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); c
     check(`${p.ch}: preview To = Dhanush only`, txt.includes("To: dhanush@stratai.io"));
     check(`${p.ch}: preview names the attachment`, /Attachment: .*_Monthly_Sales_Report_/.test(txt));
     await card.screenshot({ path: `${OUT}/${p.ch}-preview.png` });
-    await card.getByRole("button", { name: /Send now to test recipients/ }).click();
+    await card.getByRole("button", { name: /Send now to test recipient/ }).click();
     await card.locator("text=/paused|nothing was sent/i").first().waitFor({ timeout: 120000 });
     check(`${p.ch}: Send now with email paused -> refused, nothing sent`, (await card.innerText()).match(/paused/i) !== null);
   }

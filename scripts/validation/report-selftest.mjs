@@ -57,18 +57,24 @@ for (const [ch, want] of Object.entries(expect)) {
   for (const [k, v] of Object.entries(want)) check(`${ch} weekly ${k} = ${v}`, Math.round(r.current[k]) === v, `got ${r.current[k]}`);
   if (ch === "flipkart") {
     check("flipkart: no invoice figures (Sales = listing price × units)", r.current.invoice === undefined, JSON.stringify(r.current.invoice));
-    const sm = sheet(r.content, "Summary");
-    check("flipkart Summary sheet: Gross sales ₹6,000 and no invoice lines", sm.some((row) => row[0] === "Gross sales (₹)" && row[2] === 6000) && !sm.some((row) => /invoice/i.test(String(row[0]))));
+    const sm = sheet(r.content, "Executive Dashboard");
+    check("flipkart Executive Dashboard: Gross sales ₹6,000 and no invoice lines", sm.some((row) => row[0] === "Gross sales (before returns)" && row[2] === 6000) && !sm.some((row) => /invoice/i.test(String(row[0]))));
   }
-  // the workbook's own Summary and TOTAL row agree with the figures returned
-  const s = sheet(r.content, "Summary");
-  const net = s.find((row) => row[0] === "Net sales (₹)");
-  check(`${ch} Summary sheet net sales = returned figure`, net && Math.round(net[2]) === Math.round(r.current.netSales), JSON.stringify(net));
-  const k = sheet(r.content, "SKU-wise");
+  // the Executive Dashboard and the Sales sheet's TOTAL row agree with the figures returned
+  const label = { amazon: "Amazon", flipkart: "Flipkart", meesho: "Meesho", website: "Website" }[ch];
+  const s = sheet(r.content, "Executive Dashboard");
+  const net = s.find((row) => row[0] === "Net sales (after returns)");
+  check(`${ch} Executive Dashboard net sales = returned figure`, net && Math.round(net[2]) === Math.round(r.current.netSales), JSON.stringify(net));
+  const k = sheet(r.content, `${label} Sales`);
+  const ni = k[0].indexOf("Net sales");
   const total = k.find((row) => row[0] === "TOTAL");
-  const sumNet = k.slice(1).filter((row) => row[0] !== "TOTAL").reduce((a, row) => a + (Number(row[11]) || 0), 0);
-  check(`${ch} SKU-wise TOTAL = sum of SKU rows`, total && Math.abs(total[11] - sumNet) < 0.01 && Math.abs(total[11] - r.current.netSales) < 0.01, `${total?.[11]} vs ${sumNet}`);
-  check(`${ch} sheets: Summary, SKU-wise, Department, Notes`, JSON.stringify(XLSX.read(Buffer.from(r.content, "base64"), { type: "buffer" }).SheetNames) === '["Summary","SKU-wise","Department","Notes"]');
+  const sumNet = k.slice(1).filter((row) => row[0] !== "TOTAL").reduce((a, row) => a + (Number(row[ni]) || 0), 0);
+  check(`${ch} ${label} Sales TOTAL = sum of SKU rows = returned net sales (±₹1 rounding)`, total && Math.abs(total[ni] - Math.round(r.current.netSales)) <= 1 && Math.abs(sumNet - r.current.netSales) <= k.length, `${total?.[ni]} vs ${sumNet} vs ${r.current.netSales}`);
+  check(`${ch} six sheets in order`, JSON.stringify(XLSX.read(Buffer.from(r.content, "base64"), { type: "buffer" }).SheetNames) === JSON.stringify(["Executive Dashboard", "CEO Decision Center", "Growth Summary", "Category Breakdown", `${label} Sales`, "Notes"]));
+  // every product named on the CEO Decision Center is a real row on the Sales sheet
+  const names = new Set(k.slice(1).flatMap((row) => [row[1], `${row[1]} (${row[0]})`]));
+  const ceo = sheet(r.content, "CEO Decision Center").filter((row) => ["High", "Medium", "Low"].includes(row[0]));
+  check(`${ch} CEO Decision Center items are real products (${ceo.length} item(s))`, ceo.every((row) => names.has(row[1])), JSON.stringify(ceo.map((row) => row[1])));
 }
 const web = await call({ channel: "website", period: "monthly", month: "2026-10", action: "download" });
 check("website monthly Oct 2026 gross sales = ₹37,786 (Shopify live 23–29 Oct only; WooCommerce excluded)", Math.round(web.current.grossSales) === 37786, `got ${web.current.grossSales}`);
@@ -91,7 +97,7 @@ const dl = await call({ channel: "flipkart", ...W, action: "download" });
 check("send mails exactly once", s1.status === 200 && s1.emailed && sent.length === 1, JSON.stringify(s1).slice(0, 200));
 check("mail goes to Dhanush only", sent[0]?.to === "dhanush@stratai.io" && !sent[0]?.cc, sent[0]?.to);
 check("attachment file name", sent[0]?.attachments?.[0]?.filename === "Flipkart_Weekly_Sales_Report_2026-11-23_to_2026-11-29.xlsx");
-check("attachment = the downloaded workbook (every sheet identical)", ["Summary", "SKU-wise", "Department", "Notes"].every((n) => {
+check("attachment = the downloaded workbook (every sheet identical)", XLSX.read(Buffer.from(dl.content, "base64"), { type: "buffer" }).SheetNames.every((n) => {
   const a = sheet(sent[0].attachments[0].content, n), b = sheet(dl.content, n);
   return JSON.stringify(a.filter((r) => !String(r[0]).startsWith("Data through"))) === JSON.stringify(b.filter((r) => !String(r[0]).startsWith("Data through")));
 }));
