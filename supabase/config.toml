@@ -20,3 +20,6 @@ verify_jwt = false
 
 [functions.send-ad-spend-email]
 verify_jwt = false
+
+[functions.shopify-reconcile]
+verify_jwt = false

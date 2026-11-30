@@ -20,7 +20,7 @@ import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { emailSendingPaused, EMAIL_PAUSED_ERROR } from "@/lib/emailPause";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import {
-  SALES_CHANNELS, TEST_RECIPIENTS, WEEKLY_MONTHLY_RECIPIENTS, reportDataCompleteness, holdNotice, findDuplicateSend, reportSubject, reportWindows,
+  SALES_CHANNELS, TEST_RECIPIENTS, WEEKLY_MONTHLY_RECIPIENTS, reportDataCompleteness, holdNotice, RETURNS_LAG_ALLOWED_DAYS, findDuplicateSend, reportSubject, reportWindows,
   type ReportPeriod, type SalesChannel,
 } from "@/lib/channelSalesReportRules";
 import { buildChannelSalesWorkbook, channelReportMailHtml } from "@/lib/channelSalesReportExport";
@@ -46,7 +46,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const data = await loadChannelReportData(channel, windows);
     const built = buildChannelSalesWorkbook({ channel, windows, data, accountName: ACCOUNT });
     const content = (XLSX.write(built.wb, { type: "buffer", bookType: "xlsx", compression: true }) as Buffer).toString("base64");
-    const completeness = reportDataCompleteness(windows, data.dataThrough, data.returnCoverageWarnings, data.orderDays);
+    const completeness = reportDataCompleteness(windows, data.dataThrough, data.returnCoverageWarnings, data.orderDays, { returnsLagAllowedDays: RETURNS_LAG_ALLOWED_DAYS[channel] });
     const summary = { windows, current: built.current, previous: built.previous, skuCount: built.skuCount, dataThrough: data.dataThrough, warnings: data.returnCoverageWarnings, completeness };
     if (action === "download") return res.status(200).json({ filename: built.filename, content, ...summary });
 

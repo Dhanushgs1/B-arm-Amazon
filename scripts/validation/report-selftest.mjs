@@ -64,7 +64,7 @@ for (const [ch, want] of Object.entries(expect)) {
   // the Executive Dashboard and the Sales sheet's TOTAL row agree with the figures returned
   const label = { amazon: "Amazon", flipkart: "Flipkart", meesho: "Meesho", website: "Website" }[ch];
   const s = sheet(r.content, "Executive Dashboard");
-  const net = s.find((row) => row[0] === "Net sales (after returns)");
+  const net = s.find((row) => String(row[0]).startsWith("Net sales (after returns)"));
   check(`${ch} Executive Dashboard net sales = returned figure`, net && Math.round(net[2]) === Math.round(r.current.netSales), JSON.stringify(net));
   const k = sheet(r.content, `${label} Sales`);
   const ni = k[0].indexOf("Net sales");
@@ -142,6 +142,28 @@ delete process.env.EMAIL_SENDING_PAUSED;
   check("monthly: still incomplete on the 10th → HELD, report not sent, one notice to Dhanush", hold.held === true && hold.emailed === false && sent.length === before + 1 && sent[sent.length - 1].to === "dhanush@stratai.io" && sent[sent.length - 1].subject === "HELD — B-ARM Monthly Sales Report — Nov 2026 (data incomplete)", JSON.stringify(hold).slice(0, 200));
   const hold2 = await callM({ to: "someone@example.com", today: "2026-12-11" });
   check("monthly: next day → still held, no second notice", hold2.held === true && sent.length === before + 1);
+}
+
+// Amazon: returns one day behind with orders complete → PROVISIONAL (sendable), clearly labelled.
+{
+  const { buildChannelSalesWorkbook, channelReportMailHtml } = await import(`${ROOT}/src/lib/channelSalesReportExport.ts`);
+  const { reportWindows } = await import(`${ROOT}/src/lib/channelSalesReportRules.ts`);
+  const XLSX = (await import("xlsx-js-style")).default;
+  const w = reportWindows("weekly", { today: "2026-11-30" });
+  const p = (orders, ret) => ({ orders, allReturns: ret, returns: ret, totalOrders: orders - ret, price: 500, totalSales: 500 * (orders - ret), grossSales: 500 * orders });
+  const data = { dataPulledAt: "2026-11-30", dataThrough: "2026-11-26", catBySku: new Map([["A1", "Cat"]]), orderIdsBySkuPeriod: new Map(),
+    returnCoverageWarnings: ["⚠ READ THIS FIRST — AM returns (amazon_returns) only reaches 25.11.2026, but this report runs to 26.11.2026."],
+    visibleRows: [{ sku: "A1", name: "Alpha", periods: { [w.previous.key]: p(10, 1), [w.current.key]: p(12, 2) } }] };
+  const built = buildChannelSalesWorkbook({ channel: "amazon", windows: w, data, accountName: "B-ARM" });
+  const dash = XLSX.utils.sheet_to_json(built.wb.Sheets["Executive Dashboard"], { header: 1 }).map((r) => r.join(" | ")).join("\n");
+  check("amazon provisional: cutoff 25.11.2026 recorded", built.provisionalReturnsThrough === "2026-11-25");
+  check("amazon provisional: dashboard states the returns cutoff date", /PROVISIONAL — returns data cutoff 25\.11\.2026/.test(dash), dash.slice(0, 400));
+  check("amazon provisional: net sales and return metrics labelled PROVISIONAL", /Net sales \(after returns\) — PROVISIONAL/.test(dash) && /Returns \(units\) — PROVISIONAL/.test(dash) && /Return rate — PROVISIONAL/.test(dash));
+  check("amazon provisional: units / gross not marked provisional", !/Units ordered — PROVISIONAL|Gross sales[^\n]*PROVISIONAL/.test(dash));
+  const html = channelReportMailHtml({ channel: "amazon", windows: w, built, warnings: data.returnCoverageWarnings, accountName: "B-ARM", test: false });
+  check("amazon provisional: email banner with cutoff + provisional rows", html.includes("PROVISIONAL:") && html.includes("25.11.2026") && html.includes("Net sales (provisional)") && html.includes("All returns (provisional)"));
+  const full = buildChannelSalesWorkbook({ channel: "amazon", windows: w, data: { ...data, returnCoverageWarnings: [] }, accountName: "B-ARM" });
+  check("amazon complete returns: no PROVISIONAL marking", full.provisionalReturnsThrough === null && !JSON.stringify(XLSX.utils.sheet_to_json(full.wb.Sheets["Executive Dashboard"], { header: 1 })).includes("PROVISIONAL"));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

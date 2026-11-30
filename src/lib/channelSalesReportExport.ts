@@ -1,7 +1,7 @@
 import * as XLSX from "xlsx-js-style";
 import { skuMoves, buildInsights, bar, RETURN_RATE, type Insight, type SkuMove, type SkuRowIn } from "@/lib/salesInsightRules";
 import {
-  CHANNEL_LABEL, change, dot, grossOf, reportFilename, reportTitle, summarizePeriod,
+  CHANNEL_LABEL, change, dot, grossOf, reportFilename, reportTitle, summarizePeriod, returnsCutoff,
   type PeriodSummary, type ReportWindows, type SalesChannel, type SkuRowLike,
 } from "@/lib/channelSalesReportRules";
 
@@ -57,6 +57,8 @@ export interface BuiltChannelReport {
   previous: PeriodSummary;
   skuCount: number;
   insights: { issues: Insight[]; opportunities: Insight[]; risks: Insight[]; dropsSuppressed: boolean };
+  /** Returns data cutoff when it is before the period end: net sales and return metrics are PROVISIONAL. */
+  provisionalReturnsThrough: string | null;
 }
 
 // ── Look ──────────────────────────────────────────────────────────────────────────────────────────
@@ -129,6 +131,14 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
   const insights = buildInsights(moves, { returnsTracked, period: word, currentComplete });
   const incompleteNote = currentComplete ? null : `${This} is incomplete — data only reaches ${data.dataThrough ? dot(data.dataThrough) : "—"}, so it is NOT compared fairly with ${Last.toLowerCase()} and no sales-drop alerts are raised. Re-run once the data is complete.`;
   const alerts = data.returnCoverageWarnings.filter((x) => x.startsWith("⚠"));
+  // Returns that stop before the period ends: net sales and return metrics are PROVISIONAL (Amazon may be
+  // sent with up to one day of delay — user, 30 Nov 2026; any longer delay holds the report).
+  const cut = returnsCutoff(data.returnCoverageWarnings);
+  const provisionalReturnsThrough = cut && cut.through < w.current.end ? cut.through : null;
+  const prov = provisionalReturnsThrough ? " — PROVISIONAL" : "";
+  const provNote = provisionalReturnsThrough
+    ? `PROVISIONAL — returns data cutoff ${dot(provisionalReturnsThrough)} (${cut!.source}). Returns after it are not in yet, so Net sales, Returns and Return rate may still change; orders, units and gross sales are complete.`
+    : null;
   const title = `${accountName} ${reportTitle(channel, w.period)}`;
   const periodLine = `${This}: ${dot(w.current.start)} – ${dot(w.current.end)}   vs   ${Last}: ${dot(w.previous.start)} – ${dot(w.previous.end)}${w.partialCurrent ? "   (this period is not complete yet)" : ""}`;
   const throughLine = `Data through ${data.dataThrough ? dot(data.dataThrough) : "—"}`;
@@ -141,9 +151,10 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
     line(r, mg, periodLine, ST.sub, W);
     line(r, mg, throughLine, ST.sub, W);
     r.push([]);
-    if (incompleteNote || alerts.length) {
+    if (incompleteNote || provNote || alerts.length) {
       section(r, mg, "⚠ DATA ALERTS — read before using the numbers", W);
       if (incompleteNote) line(r, mg, incompleteNote, ST.warn, W);
+      if (provNote) line(r, mg, provNote, ST.warn, W);
       alerts.slice(0, 3).forEach((a) => line(r, mg, a.replace(/^⚠\s*/, ""), ST.alert, W));
       if (alerts.length > 3) line(r, mg, `${alerts.length - 3} more on the Notes sheet.`, ST.sub, W);
       r.push([]);
@@ -152,20 +163,20 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
     r.push([{ v: "Metric", s: ST.head }, { v: Last, s: ST.head }, { v: This, s: ST.head }, { v: "Change", s: ST.head }, { v: "", s: ST.head }, { v: "", s: ST.head }]);
     const kpi = (label: string, a: number, b: number, money: boolean, inverse = false) =>
       r.push([{ v: label, s: ST.bold }, money ? m(a) : n(a), { v: Math.round(b), s: ST.big, z: money ? MONEY : INT }, chg(change(a, b), inverse), null, null]);
-    kpi("Net sales (after returns)", prev.netSales, cur.netSales, true);
+    kpi(`Net sales (after returns)${prov}`, prev.netSales, cur.netSales, true);
     kpi("Gross sales (before returns)", prev.grossSales, cur.grossSales, true);
     kpi("Units ordered", prev.units, cur.units, false);
     kpi("Orders", prev.orders, cur.orders, false);
     if (returnsTracked) {
-      kpi("Returns (units)", prev.allReturns, cur.allReturns, false, true);
+      kpi(`Returns (units)${prov}`, prev.allReturns, cur.allReturns, false, true);
       const rr = (t: PeriodSummary) => (t.units > 0 ? t.allReturns / t.units : 0);
-      r.push([{ v: "Return rate", s: ST.bold }, { v: rr(prev), s: ST.cell, z: PCT }, { v: rr(cur), s: ST.big, z: PCT }, chg(rr(prev) ? (rr(cur) - rr(prev)) / rr(prev) : null, true), null, null]);
+      r.push([{ v: `Return rate${prov}`, s: ST.bold }, { v: rr(prev), s: ST.cell, z: PCT }, { v: rr(cur), s: ST.big, z: PCT }, chg(rr(prev) ? (rr(cur) - rr(prev)) / rr(prev) : null, true), null, null]);
     } else {
       r.push([{ v: "Returns", s: ST.bold }, { v: "Not tracked", s: ST.muted }, { v: "Not tracked", s: ST.muted }, { v: "", s: ST.muted }, null, null]);
     }
     if (prev.aov !== null && cur.aov !== null) kpi("Avg order value", prev.aov, cur.aov, true);
     r.push([]);
-    section(r, mg, `NET SALES — ${Last.toUpperCase()} vs ${This.toUpperCase()}`, W);
+    section(r, mg, `NET SALES — ${Last.toUpperCase()} vs ${This.toUpperCase()}${prov}`, W);
     const maxNet = Math.max(prev.netSales, cur.netSales);
     r.push([{ v: Last, s: ST.bold }, m(prev.netSales), { v: bar(prev.netSales, maxNet, 30), s: ST.barGrey }, null, null, null]);
     mg.push({ s: { r: r.length - 1, c: 2 }, e: { r: r.length - 1, c: 5 } });
@@ -216,6 +227,7 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
       r.push([]);
     };
     if (incompleteNote) { line(r, mg, `⚠ ${incompleteNote}`, ST.warn, W); r.push([]); }
+    if (provNote) { line(r, mg, `⚠ ${provNote}`, ST.warn, W); r.push([]); }
     table("FIX — sales lost or at risk", insights.issues, insights.dropsSuppressed ? "Sales drops not assessed — the period is incomplete." : `✔ Nothing to fix: no product lost a material amount of sales ${This.toLowerCase()}.`, 8);
     table("GROW — products gaining fast", insights.opportunities, "No product grew by a material amount.", 5);
     if (insights.risks.length) table("WATCH — risks", insights.risks, "", 3);
@@ -316,7 +328,7 @@ export function buildChannelSalesWorkbook(opts: { channel: SalesChannel; windows
     XLSX.utils.book_append_sheet(wb, ws, "Notes");
   }
 
-  return { wb, filename: reportFilename(channel, w), current: cur, previous: prev, skuCount: rows.length, insights };
+  return { wb, filename: reportFilename(channel, w), current: cur, previous: prev, skuCount: rows.length, insights, provisionalReturnsThrough };
 }
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
@@ -335,11 +347,12 @@ export function channelReportMailHtml(opts: { channel: SalesChannel; windows: Re
   return `<div style="font-family:Arial,sans-serif;font-size:13px;color:#111827">`
     + (test ? `<p style="background:#fef3c7;border:1px solid #f59e0b;padding:8px 10px;border-radius:6px;font-weight:700">TEST MAIL — for checking the report only. Not the scheduled report.</p>` : "")
     + `<p>Hi team,</p><p>${esc(accountName)} <b>${esc(CHANNEL_LABEL[channel])}</b> ${w.period} sales: <b>${esc(w.current.label)}</b> (${dot(w.current.start)} to ${dot(w.current.end)}) vs ${esc(w.previous.label)}.${w.partialCurrent ? " <b>This period is not complete yet.</b>" : ""} </p>`
+    + (b.provisionalReturnsThrough ? `<p style="background:#fef3c7;border:1px solid #f59e0b;padding:8px 10px;border-radius:6px;color:#92400e"><b>PROVISIONAL:</b> returns data cutoff <b>${dot(b.provisionalReturnsThrough)}</b>. Returns after it are not in yet, so Net sales and returns may still change; orders, units and gross sales are complete.</p>` : "")
     + `<table style="border-collapse:collapse;margin:10px 0"><tr style="background:#eef2ff"><th style="padding:6px 10px;border:1px solid #e5e7eb;text-align:left">Metric</th><th style="padding:6px 10px;border:1px solid #e5e7eb">${esc(w.previous.label)}</th><th style="padding:6px 10px;border:1px solid #e5e7eb">${esc(w.current.label)}</th><th style="padding:6px 10px;border:1px solid #e5e7eb">Change</th></tr>`
-    + row("Units ordered", P.units, C.units) + row("Orders", P.orders, C.orders) + row("All returns", P.allReturns, C.allReturns, false, true)
+    + row("Units ordered", P.units, C.units) + row("Orders", P.orders, C.orders) + row(`All returns${b.provisionalReturnsThrough ? " (provisional)" : ""}`, P.allReturns, C.allReturns, false, true)
     + row("Net units", P.netUnits, C.netUnits)
     + row("Gross sales", P.grossSales, C.grossSales, true)
-    + row("Net sales", P.netSales, C.netSales, true)
+    + row(`Net sales${b.provisionalReturnsThrough ? " (provisional)" : ""}`, P.netSales, C.netSales, true)
     + (P.aov === null || C.aov === null
       ? `<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:600">Avg order value</td><td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right">${P.aov === null ? "n/a" : money(P.aov)}</td><td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right;font-weight:700">${C.aov === null ? "n/a" : money(C.aov)}</td><td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right">—</td></tr>`
       : row("Avg order value", P.aov, C.aov, true)) + `</table>`

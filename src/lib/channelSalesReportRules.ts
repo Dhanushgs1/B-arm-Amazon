@@ -212,7 +212,33 @@ export function monthlyMailDecision(today: string, complete: Partial<Record<Sale
  *   - with `orderDays` (Amazon, Flipkart, Meesho): every day of the previous AND current period has orders
  *     — a day with none is a missing load, not a zero-sales day, for these marketplaces;
  *   - the loader reported no missing data ("⚠ DATA NOT AVAILABLE" — e.g. Flipkart days, Shopify order numbers). */
-export function reportDataCompleteness(w: ReportWindows, dataThrough: string | null, warnings: string[], orderDays?: string[]): { complete: boolean; reasons: string[] } {
+/** The earliest returns cutoff named in the loader's warnings ("… returns … only reach(es) dd.mm.yyyy"),
+ *  as an ISO date, with the source's own wording — or null when returns reach the report end. */
+export function returnsCutoff(warnings: string[]): { through: string; source: string } | null {
+  let best: { through: string; source: string } | null = null;
+  for (const x of warnings) {
+    const m = /((?:[A-Za-z]+ )*returns(?: \([^)]*\))?) only reach(?:es)? (\d{2})\.(\d{2})\.(\d{4})/i.exec(x.replace(/^⚠\s*(READ THIS FIRST — )?/, ""));
+    if (!m) continue;
+    const through = `${m[4]}-${m[3]}-${m[2]}`;
+    if (!best || through < best.through) best = { through, source: m[1] };
+  }
+  return best;
+}
+
+/** Days between two ISO dates (b − a). */
+const dayDiff = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / DAY);
+
+export interface Completeness {
+  complete: boolean;
+  reasons: string[];
+  /** Set when returns data stops before the period ends but within the allowed delay: the report may go,
+   *  with net sales and return metrics marked PROVISIONAL and this cutoff named. */
+  provisionalReturnsThrough: string | null;
+}
+
+/** `returnsLagAllowedDays`: how many days returns data may trail the period end when the orders data is
+ *  complete (Amazon: 1 — user, 30 Nov 2026). Longer delays, and any delay elsewhere, hold the report. */
+export function reportDataCompleteness(w: ReportWindows, dataThrough: string | null, warnings: string[], orderDays?: string[], opts: { returnsLagAllowedDays?: number } = {}): Completeness {
   const reasons: string[] = [];
   if (w.partialCurrent) reasons.push(`the period ${w.current.label} has not ended yet`);
   if (!dataThrough) reasons.push("no orders data at all for this period");
@@ -227,13 +253,20 @@ export function reportDataCompleteness(w: ReportWindows, dataThrough: string | n
     }
   }
   warnings.filter((x) => x.startsWith("⚠ DATA NOT AVAILABLE")).forEach((x) => reasons.push(x.replace(/^⚠ DATA NOT AVAILABLE — /, "")));
-  // Returns data that stops before the period ends leaves net sales overstated — not complete either.
-  for (const x of warnings) {
-    const m = /((?:[A-Za-z]+ )*returns(?: \([^)]*\))?) only reach(?:es)? (\d{2})\.(\d{2})\.(\d{4})/i.exec(x.replace(/^⚠\s*(READ THIS FIRST — )?/, ""));
-    if (m && `${m[4]}-${m[3]}-${m[2]}` < w.current.end) reasons.push(`${m[1]} data only reaches ${m[2]}.${m[3]}.${m[4]}, the period ends ${dot(w.current.end)} (net sales would read high)`);
+  // Returns data that stops before the period ends leaves net sales overstated. Within the allowed delay
+  // (and only when the orders data is complete) the report may go as PROVISIONAL; otherwise it is held.
+  let provisionalReturnsThrough: string | null = null;
+  const cut = returnsCutoff(warnings);
+  if (cut && cut.through < w.current.end) {
+    const lag = dayDiff(cut.through, w.current.end);
+    if (reasons.length === 0 && lag <= (opts.returnsLagAllowedDays ?? 0)) provisionalReturnsThrough = cut.through;
+    else reasons.push(`${cut.source} data only reaches ${dot(cut.through)}, the period ends ${dot(w.current.end)} (${lag} day(s) behind${opts.returnsLagAllowedDays ? `; at most ${opts.returnsLagAllowedDays} allowed` : ""}; net sales would read high)`);
   }
-  return { complete: reasons.length === 0, reasons };
+  return { complete: reasons.length === 0, reasons, provisionalReturnsThrough };
 }
+
+/** Days of returns delay each marketplace may report with (as PROVISIONAL) — Amazon only. */
+export const RETURNS_LAG_ALLOWED_DAYS: Partial<Record<SalesChannel, number>> = { amazon: 1 };
 
 /** The hold notice that goes to the weekly/monthly recipient instead of an incomplete report. */
 export function holdNotice(reportSubjectLine: string, reasons: Partial<Record<SalesChannel, string[]>> | string[]): { subject: string; html: string } {

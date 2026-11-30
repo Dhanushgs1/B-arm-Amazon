@@ -16,7 +16,7 @@ import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth"
 import { readEmailSettings } from "@/lib/emailSettingsStore";
 import * as XLSX from "xlsx-js-style";
 import { istToday } from "@/lib/amazonOrderTimeRules";
-import { WEEKLY_MONTHLY_RECIPIENTS, latestCompletedThursday, reportDataCompleteness, holdNotice, dot as dotIso } from "@/lib/channelSalesReportRules";
+import { WEEKLY_MONTHLY_RECIPIENTS, latestCompletedThursday, reportDataCompleteness, holdNotice, RETURNS_LAG_ALLOWED_DAYS, dot as dotIso } from "@/lib/channelSalesReportRules";
 import { loadChannelReportData } from "@/lib/channelSalesReportData";
 
 // See send-email.ts's own config comment — this route's Supabase fetches (MIS orders/returns
@@ -236,7 +236,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     if (send && to && barm) {
       const w = { period: "weekly" as const, current: { ...T, label: `${dotIso(T.start)}-${dotIso(T.end)}` }, previous: { ...L, label: `${dotIso(L.start)}-${dotIso(L.end)}` }, partialCurrent: T.end >= istToday() };
       const chk = await loadChannelReportData("amazon", w);
-      const completeness = reportDataCompleteness(w, chk.dataThrough, chk.returnCoverageWarnings, chk.orderDays);
+      const completeness = reportDataCompleteness(w, chk.dataThrough, chk.returnCoverageWarnings, chk.orderDays, { returnsLagAllowedDays: RETURNS_LAG_ALLOWED_DAYS.amazon });
       if (!completeness.complete) {
         const notice = holdNotice(`B-ARM Amazon Weekly Sales Report — ${dotIso(T.start)} to ${dotIso(T.end)}`, completeness.reasons);
         const r = await internalFetch(`${internalOrigin()}/api/send-email`, {

@@ -17,7 +17,7 @@ import { emailSendingPaused, EMAIL_PAUSED_ERROR } from "@/lib/emailPause";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import {
   CHANNEL_LABEL, SALES_CHANNELS, change, findDuplicateSend, istToday, monthlyMailDecision, reportWindows,
-  type SalesChannel, WEEKLY_MONTHLY_RECIPIENTS, reportDataCompleteness, holdNotice,
+  type SalesChannel, WEEKLY_MONTHLY_RECIPIENTS, reportDataCompleteness, holdNotice, RETURNS_LAG_ALLOWED_DAYS,
 } from "@/lib/channelSalesReportRules";
 import { buildChannelSalesWorkbook, type BuiltChannelReport } from "@/lib/channelSalesReportExport";
 import { loadChannelReportData } from "@/lib/channelSalesReportData";
@@ -46,7 +46,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       try {
         const data = await loadChannelReportData(ch, windows);
         built[ch] = { ...buildChannelSalesWorkbook({ channel: ch, windows, data, accountName: ACCOUNT }), warnings: data.returnCoverageWarnings, dataThrough: data.dataThrough,
-          completeness: reportDataCompleteness(windows, data.dataThrough, data.returnCoverageWarnings, data.orderDays) };
+          completeness: reportDataCompleteness(windows, data.dataThrough, data.returnCoverageWarnings, data.orderDays, { returnsLagAllowedDays: RETURNS_LAG_ALLOWED_DAYS[ch] }) };
       } catch (e) {
         errors.push(`${CHANNEL_LABEL[ch]}: ${e instanceof Error ? e.message : String(e)}`);
       }

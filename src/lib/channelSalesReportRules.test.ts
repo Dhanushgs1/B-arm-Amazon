@@ -154,3 +154,23 @@ test("data completeness: returns data that stops before the period ends is incom
   assert.equal(reportDataCompleteness(w, "2026-11-26", ["⚠ Flipkart returns (fk_returns) only reach 27.11.2026, but the report runs to 29.11.2026."]).complete, true); // reaches past the week
   assert.equal(reportDataCompleteness(w, "2026-11-26", ["⚠ Meesho returns (meesho_barm_return_* tables) only reach 24.11.2026, but …"]).complete, false);
 });
+
+test("Amazon: a returns delay of at most one day is allowed as PROVISIONAL when orders are complete; more is held", async () => {
+  const { reportDataCompleteness, RETURNS_LAG_ALLOWED_DAYS, returnsCutoff } = await import("./channelSalesReportRules.ts");
+  const w = reportWindows("weekly", { today: "2026-11-30" }); // 20 – 26 Nov
+  const opts = { returnsLagAllowedDays: RETURNS_LAG_ALLOWED_DAYS.amazon };
+  const oneDay = ["⚠ READ THIS FIRST — AM returns (amazon_returns) only reaches 25.11.2026, but this report runs to 26.11.2026."];
+  const ok = reportDataCompleteness(w, "2026-11-26", oneDay, undefined, opts);
+  assert.equal(ok.complete, true);
+  assert.equal(ok.provisionalReturnsThrough, "2026-11-25");
+  const twoDays = ["⚠ READ THIS FIRST — AM returns (amazon_returns) only reaches 24.11.2026, but this report runs to 26.11.2026."];
+  const held = reportDataCompleteness(w, "2026-11-26", twoDays, undefined, opts);
+  assert.equal(held.complete, false);
+  assert.match(held.reasons[0], /2 day\(s\) behind; at most 1 allowed/);
+  // orders incomplete → held even with a one-day returns delay
+  assert.equal(reportDataCompleteness(w, "2026-11-25", oneDay, undefined, opts).complete, false);
+  // other marketplaces: no delay allowed
+  assert.equal(reportDataCompleteness(w, "2026-11-26", oneDay).complete, false);
+  // the earliest cutoff wins when several returns sources lag
+  assert.equal(returnsCutoff([...oneDay, "⚠ FBA returns (amazon_fba_returns) only reaches 26.11.2026"])?.through, "2026-11-25");
+});
