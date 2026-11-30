@@ -1202,7 +1202,8 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
   }
 
   // Weekly rating drop (src/pages/api/rating-drop-alert.ts): listings that were 4★+ last snapshot and
-  // are below 4★ now. Each product name links to its Amazon / Flipkart page. Only sent when non-empty.
+  // are below 4★ now. Each product name links to its Amazon / Flipkart page. With no drops, a short
+  // "ratings updated — no listing dropped" body with the per-channel totals (user, 2026-11-30).
   if (type === "ratingDrop") {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const drops: any[] = data.drops || [];
@@ -1225,6 +1226,61 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
         <td style="${cell}">${d.prevReviews == null ? "" : `${d.prevReviews} &#8594; `}${d.reviews}${newReviews ? `<br><span style="color:#6b7280;font-size:11px;">${newReviews}</span>` : ""}</td>
       </tr>`;
     }).join("");
+    // Per-channel totals (rating-drop-alert.ts channelSummaries). Shown in every rating mail, and the
+    // main content of the "no listing dropped" mail (user, 2026-11-30).
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const channels: any[] = data.channels || [];
+    const fmtR = (v: unknown) => (v == null ? "&#8212;" : `${Number(v).toFixed(2)}&#9733;`);
+    const change = (cur: unknown, prev: unknown, digits: number, goodUp: boolean) => {
+      if (cur == null || prev == null) return "";
+      const diff = Number(cur) - Number(prev);
+      if (Math.abs(diff) < Math.pow(10, -digits) / 2) return `<br><span style="color:#6b7280;font-size:11px;">no change</span>`;
+      const good = goodUp ? diff > 0 : diff < 0;
+      return `<br><span style="color:${good ? "#059669" : "#b91c1c"};font-size:11px;font-weight:700;">${diff > 0 ? "+" : ""}${diff.toFixed(digits)}</span>`;
+    };
+    const channelRows = channels.map((c) => `<tr>
+        <td style="${cell}text-align:left;font-weight:700;color:${/flipkart/i.test(c.platform) ? "#1d4ed8" : /meesho/i.test(c.platform) ? "#be185d" : "#c2410c"};">${c.platform}<br><span style="color:#6b7280;font-weight:600;font-size:10px;">${dayLabel(c.snapshotDate)} vs ${dayLabel(c.previousDate)}</span></td>
+        <td style="${cell}">${c.rated ?? "&#8212;"}</td>
+        <td style="${cell}"><strong>${fmtR(c.avgRating)}</strong>${change(c.avgRating, c.prevAvgRating, 2, true)}</td>
+        <td style="${cell}">${c.below4 ?? "&#8212;"}${change(c.below4, c.prevBelow4, 0, false)}</td>
+      </tr>`).join("");
+    const channelTable = channels.length ? `
+        <tr><td style="padding-bottom:16px;overflow-x:auto;">
+          <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+            <tr>
+              <th style="${head}text-align:left;">Channel</th>
+              <th style="${head}">Rated listings</th>
+              <th style="${head}">Avg rating</th>
+              <th style="${head}">Below 4&#9733;</th>
+            </tr>
+            ${channelRows}
+          </table>
+        </td></tr>` : "";
+    if (!drops.length) {
+      return wrap(`
+      <table width="100%" cellpadding="0" cellspacing="0" border="0">
+        <tr><td style="padding-bottom:14px;">
+          <h2 style="margin:0;color:#111;font-size:20px;font-weight:800;">&#11088; Ratings updated &#8212; no listing dropped below 4&#9733;</h2>
+          <p style="margin:4px 0 0;color:#6b7280;font-size:12px;font-weight:600;">
+            ${data.accountName || "B-ARM"} &nbsp;&#183;&nbsp; snapshot ${dayLabel(data.snapshotDate)} compared with ${dayLabel(data.previousDate)}
+          </p>
+        </td></tr>
+        <tr><td style="padding-bottom:16px;">
+          <p style="margin:0;padding:12px 14px;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;color:#065f46;font-size:13px;font-weight:700;line-height:1.6;">
+            This week's ratings are in. No listing that was rated 4&#9733; or higher last week has fallen below 4&#9733;.
+          </p>
+        </td></tr>
+        ${channelTable}
+        <tr><td align="center" style="padding-top:8px;">
+          <a href="${SITE_URL}/dashboard/ratings-reviews" style="background:#6D5EF8;color:#ffffff;padding:13px 32px;border-radius:10px;text-decoration:none;font-size:14px;font-weight:800;display:inline-block;">Open Ratings &amp; Reviews &#8594;</a>
+        </td></tr>
+        <tr><td style="padding-top:16px;">
+          <p style="margin:0;color:#9ca3af;font-size:11px;line-height:1.6;">
+            "Below 4&#9733;" counts every rated listing under 4.0&#9733; in this snapshot, including ones that were already below 4&#9733; last week. Sent once per weekly ratings snapshot, after the ratings have finished loading.
+          </p>
+        </td></tr>
+      </table>`, null);
+    }
     return wrap(`
       <table width="100%" cellpadding="0" cellspacing="0" border="0">
         <tr><td style="padding-bottom:14px;">
@@ -1249,6 +1305,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
             ${rows}
           </table>
         </td></tr>
+        ${channelTable ? `<tr><td style="padding-top:16px;"></td></tr>${channelTable}` : ""}
         <tr><td align="center" style="padding-top:20px;">
           <a href="${SITE_URL}/dashboard/ratings-reviews" style="background:#6D5EF8;color:#ffffff;padding:13px 32px;border-radius:10px;text-decoration:none;font-size:14px;font-weight:800;display:inline-block;">Open Ratings &amp; Reviews &#8594;</a>
         </td></tr>

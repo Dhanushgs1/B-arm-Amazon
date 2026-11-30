@@ -1,6 +1,7 @@
 // Weekly "rating dropped below 4★" email (src/lib/ratingDropAlert.ts): listings that were 4★+ in
 // the previous ratings snapshot and are below 4★ in the latest, at any review count. Each product name
-// links to its Amazon (ASIN) or Flipkart (FSN) page. No mail when nothing crossed (user, 2026-10-12).
+// links to its Amazon (ASIN) or Flipkart (FSN) page. Since 2026-11-30 (user) a snapshot where nothing
+// crossed still gets a short "no listing dropped below 4★" mail with each channel's totals.
 //
 // Sent as soon as a new week's ratings are in Supabase and settled (user, 2026-11-13): the ratings
 // collector writes straight to Supabase — there is no dashboard upload — so a snapshot is ready once it
@@ -75,6 +76,29 @@ async function sentSnapshots(slot: string): Promise<string[]> {
   return (data || []).map((r) => String(r.entity_id));
 }
 
+/** Per-channel totals for each channel snapshot (product_rating_review_weekly view), shown in the
+ *  mail — the main content when nothing dropped. Best-effort: a failure only leaves the summary out. */
+async function channelSummaries(platformDates: { platform: string; current: string; previous: string }[]) {
+  const dates = [...new Set(platformDates.flatMap((x) => [x.current, x.previous]))];
+  if (!dates.length) return [];
+  const { data, error } = await supabasePublic
+    .from("product_rating_review_weekly").select("platform,snapshot_date,rated_count,avg_rating,below_4,below_3")
+    .in("snapshot_date", dates);
+  if (error) { console.error("[Marketplace360] rating summary read failed:", error.message); return []; }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const find = (p: string, d: string) => (data || []).find((r: any) => r.platform === p && r.snapshot_date === d);
+  const num = (v: unknown) => (v == null ? null : Number(v));
+  return platformDates.map((x) => {
+    const cur = find(x.platform, x.current);
+    const prev = find(x.platform, x.previous);
+    return {
+      platform: x.platform, snapshotDate: x.current, previousDate: x.previous,
+      rated: num(cur?.rated_count), avgRating: num(cur?.avg_rating), below4: num(cur?.below_4), below3: num(cur?.below_3),
+      prevRated: num(prev?.rated_count), prevAvgRating: num(prev?.avg_rating), prevBelow4: num(prev?.below_4),
+    };
+  });
+}
+
 /** When the newest row of one channel's snapshot was written (null if unknown). */
 async function lastWriteAt(platform: string, snapshotDate: string): Promise<string | null> {
   const { data, error } = await supabasePublic
@@ -143,22 +167,33 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let emailResult: any = null;
-    if (to && drops.length) {
+    // A mail goes out for every new snapshot, also when nothing dropped (user, 2026-11-30: a "no
+    // listing dropped" mail with each channel's totals, so the team knows the week's ratings landed).
+    if (to) {
+      const summaryOf = sending
+        ? pending
+        : Object.entries(m.platformDates)
+            .filter((e): e is [string, { current: string; previous: string }] => !!e[1].previous)
+            .map(([platform, d]) => ({ platform, current: d.current, previous: d.previous }));
+      const channels = await channelSummaries(summaryOf);
+      const dayLabel = new Date(snapshot + "T00:00:00Z").toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
+      const subject = drops.length
+        ? `⭐ Marketplace360 - ${drops.length} listing${drops.length === 1 ? "" : "s"} dropped below ${RATING_DROP_LIMIT}★ this week`
+        : `⭐ Marketplace360 - Ratings updated ${dayLabel}: no listing dropped below ${RATING_DROP_LIMIT}★`;
       const r = await internalFetch(`${internalOrigin()}/api/send-email`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          type: "ratingDrop", to, cc, preview: preview || undefined,
-          subject: `⭐ Marketplace360 - ${drops.length} listing${drops.length === 1 ? "" : "s"} dropped below ${RATING_DROP_LIMIT}★ this week`,
-          data: { drops, snapshotDate: snapshot, previousDate, minReviews: RATING_DROP_MIN_REVIEWS, accountName, channel: null },
+          type: "ratingDrop", to, cc, preview: preview || undefined, subject,
+          data: { drops, channels, snapshotDate: snapshot, previousDate, minReviews: RATING_DROP_MIN_REVIEWS, accountName, channel: null },
         }),
       });
       emailResult = await r.json().catch(() => ({}));
       if (!r.ok) emailResult = { error: emailResult?.error || "send-email failed" };
     }
-    const emailed = sending && !!(to && drops.length && emailResult && !emailResult.error);
-    // Mark each channel snapshot done once mailed, or once checked with nothing below 4★. A failed send is retried.
-    if (sending && (emailed || drops.length === 0)) {
+    const emailed = sending && !!(to && emailResult && !emailResult.error);
+    // Mark each channel snapshot done once mailed (or once checked, when no recipient is set). A failed send is retried.
+    if (sending && (emailed || !to)) {
       const { error: upErr } = await supabasePublic.from(STATE_TABLE).upsert(
         pending.map((x) => ({ key_slot: slot, alert_type: ALERT_TYPE, entity_id: platformSnapshotKey(x.platform, x.current), severity: 1, last_sent_at: new Date().toISOString(),
           details: { title: `Rating drop ${x.platform} ${x.current} vs ${x.previous}`, drops: drops.filter((d) => d.platform === x.platform).length, emailed } })),
