@@ -23,19 +23,29 @@ test("a day missing from MIS is filled from the verified daily upload", () => {
   assert.equal(r.rows.find((x) => x.source === "daily_upload")!.purchase_date, "2026-10-06");
 });
 
-test("a day MIS already covers is never topped up — no double counting", () => {
+test("a partly missing day is completed per order; an order MIS has is never added again", () => {
   const r = fillMissingMisDays(
     [mis("111-0000001-0000001", "2026-10-05")],
     [
       daily("111-0000001-0000001", "2026-10-05T04:00:00+00:00", "2026-10-05"), // same order as MIS
-      daily("111-0000001-0000009", "2026-10-05T05:00:00+00:00", "2026-10-05"), // MIS lacks it, but MIS covers the day
+      daily("111-0000001-0000009", "2026-10-05T05:00:00+00:00", "2026-10-05"), // MIS lacks it
     ],
     "2026-10-05", "2026-10-05"
   );
-  assert.deepEqual(r.filledDays, []);
-  assert.equal(r.rows.length, 1);
+  assert.equal(r.rows.length, 2);
   assert.equal(r.duplicatesDropped, 1);
-  assert.deepEqual(r.thinDays, [{ date: "2026-10-05", misOrders: 1, dailyOrders: 2 }]);
+  assert.deepEqual(r.filledByDay, [{ date: "2026-10-05", orders: 1, misOrders: 1 }]);
+});
+
+test("reconciliation: once MIS receives the order, the upload copy stops counting (no duplicate)", () => {
+  const up = [daily("111-0000001-0000002", "2026-10-06T04:00:00+00:00", "2026-10-06")];
+  const before = fillMissingMisDays([], up, "2026-10-06", "2026-10-06");
+  assert.equal(before.rows.length, 1);
+  assert.equal(before.rows[0].source, "daily_upload");
+  const after = fillMissingMisDays([mis("111-0000001-0000002", "2026-10-06")], up, "2026-10-06", "2026-10-06");
+  assert.equal(after.rows.length, 1);
+  assert.equal(after.rows[0].source, "mis");
+  assert.equal(after.duplicatesDropped, 1);
 });
 
 test("an order MIS holds on another day is still not added again", () => {

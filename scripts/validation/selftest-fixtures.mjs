@@ -42,11 +42,21 @@ for (let i = 0; i < 2; i++) { fk(`C${i}`, `CO${i}`, "2026-11-25", "APPROVED", 1,
 fk("P1", "PO1", "2026-11-23", "SHIPPED", 3, "2026-11-24 12:00:00+00");
 fk("P1", "PO1", "2026-11-23", "RETURNED", 2, "2026-11-29 12:00:00+00");
 fk("P1", "PO1", "2026-11-23", "DELIVERED", 1, "2026-11-29 12:00:00+00");
-// 28 Nov is missing from fk_orders: the daily upload's two lines fill it. Its 24 Nov line is ignored
-// (fk_orders covers 24 Nov).
+// 28 Nov is missing from fk_orders: the daily upload's two lines fill it. 24 Nov is PARTLY missing:
+// the upload's line D3 (5 units) is not in fk_orders, so it is added; the upload's copy of T0, which
+// fk_orders already has, must NOT be added again.
 add("barm_daily_fk_orders", { order_item_id: "OI:D1", order_id: "OD:DO1", report_date: "2026-11-28", order_status: "DELIVERED", sku: "SKU:SCG-B-1", quantity: 1, created_at: "2026-11-29T05:00:00+00:00" });
 add("barm_daily_fk_orders", { order_item_id: "OI:D2", order_id: "OD:DO2", report_date: "2026-11-28", order_status: "SHIPPED", sku: "SKU:SCG-B-1", quantity: 1, created_at: "2026-11-29T05:00:00+00:00" });
+add("barm_daily_fk_orders", { order_item_id: "OI:T0", order_id: "OD:TO0", report_date: "2026-11-24", order_status: "DELIVERED", sku: "SKU:SCG-B-1", quantity: 1, created_at: "2026-11-29T05:00:00+00:00" });
 add("barm_daily_fk_orders", { order_item_id: "OI:D3", order_id: "OD:DO3", report_date: "2026-11-24", order_status: "DELIVERED", sku: "SKU:SCG-B-1", quantity: 5, created_at: "2026-11-29T05:00:00+00:00" });
+// ERP MIS invoices (flipkart_monthly_mis_input): the 10 "T" lines (orders TO0–TO5) and the partial-return
+// order PO1 are invoiced at ₹280 a unit; the cancelled lines and the daily-upload lines are not invoiced yet.
+for (let o = 0; o < 6; o++) {
+  const units = [...Array(10).keys()].filter((i) => i % 6 === o).length;
+  add("flipkart_monthly_mis_input", { "Order ID": `TO${o}`, SKU: "SKU:SCG-B-1", "Event Type": "Sale", "Event Sub Type": "Sale", "Item Quantity": units, "Buyer Invoice Amount": String(280 * units), "Buyer Invoice Date": "2026-11-25 00:00:00", mis_month: "2026-11-01" });
+}
+add("flipkart_monthly_mis_input", { "Order ID": "PO1", SKU: "SCG-B-1", "Event Type": "Sale", "Event Sub Type": "Sale", "Item Quantity": 3, "Buyer Invoice Amount": "840", "Buyer Invoice Date": "2026-11-24 00:00:00", mis_month: "2026-11-01" });
+add("flipkart_monthly_mis_input", { "Order ID": "PO1", SKU: "SCG-B-1", "Event Type": "Return", "Event Sub Type": "Return", "Item Quantity": 2, "Buyer Invoice Amount": "560", "Buyer Invoice Date": "2026-11-29 00:00:00", mis_month: "2026-11-01" });
 add("barm_flipkart_listings", { seller_sku_id: "SCG-B-1", selling_price: 400, product_title: "Gluco spark", stock_count: 100 });
 // fk_returns: 3 returns this week in three date formats; one of them loaded twice.
 const fr = (rid, oi, date, created) => add("fk_returns", { "Return ID": rid, "Order Item ID": oi, "Order ID": "OD:X", SKU: "SCG-B-1", Quantity: "1", "Return Requested Date": date, "Return Type": "customer_return", created_at: created });

@@ -3,6 +3,7 @@ import { supabasePublic } from "@/lib/amazonReportUpload";
 import type { UploadReportType } from "@/lib/amazonReportUpload";
 import { parseFkReturnDate } from "@/lib/flipkartReturnRules";
 import { fillMissingFkDays } from "@/lib/flipkartOrderRules";
+import { fillMissingMisDays, type AmOrderRow } from "@/lib/amazonWeeklyFillRules";
 import { misPurchaseDateToUtcIso, istDateOf } from "@/lib/amazonOrderTimeRules";
 
 // Adapters for the 6 report tables the client moved from this app's own
@@ -456,7 +457,35 @@ async function fetchMisDateFiltered<T extends Record<string, any>>(
 export async function fetchMisAmazonOrders(apply: ApplyFn): Promise<ReturnType<typeof mapMisAmazonOrderRow>[]> {
   // purchase-date is IST wall-clock, purchase_datetime (what callers filter
   // on) is UTC — up to a day apart, hence the 1-day margin.
-  return fetchMisDateFiltered("amazon_orders", "purchase-date", "purchase_datetime", 1, apply, mapMisAmazonOrderRow);
+  const rows = await fetchMisDateFiltered("amazon_orders", "purchase-date", "purchase_datetime", 1, apply, mapMisAmazonOrderRow);
+  // Orders the ERP feed is missing (whole days, e.g. 27–29 Nov 2026, or single orders) are taken from
+  // the seller's verified daily "AM ord" upload — never an order amazon_orders already has, and the
+  // copy stops counting once the feed receives the order (fillMissingMisDays in
+  // amazonWeeklyFillRules.ts). Done HERE so the Weekly / Monthly / Historical / Analysis reports, the
+  // Overview and every email attachment read the same orders. Filled rows carry raw.source = "daily_upload".
+  const { start, end } = peekDateBound(apply, "purchase_datetime");
+  if (!start || !end) return rows;
+  const s = istDateOf(start), e = istDateOf(new Date(Date.parse(end) - 1).toISOString());
+  if (!s || !e) return rows;
+  const daily = await fetchAllRows("barm_daily_am_orders", (q) => q.gte("report_date", s).lte("report_date", e), ["report_date", "id"]).catch(() => []);
+  const fill = fillMissingMisDays(rows as unknown as AmOrderRow[], daily, s, e);
+  const added = fill.rows.filter((r) => r.source === "daily_upload").map((r) => ({
+    ...mapMisAmazonOrderRow({}),
+    amazon_order_id: r.amazon_order_id,
+    order_item_id: r.order_item_id || `daily:${r.amazon_order_id}|${r.sku}`,
+    purchase_date: r.purchase_date,
+    purchase_datetime: r.purchase_datetime,
+    order_status: r.order_status,
+    sku: r.sku,
+    product_name: r.product_name,
+    quantity: r.quantity,
+    item_price: r.item_price,
+    raw: {
+      source: "daily_upload", "amazon-order-id": r.amazon_order_id, "purchase-date": r.purchase_datetime, "order-status": r.order_status,
+      sku: r.sku, "product-name": r.product_name, quantity: r.quantity, "item-price": r.item_price,
+    },
+  }));
+  return added.length ? applyMemoryFilter([...rows, ...added], apply) : rows;
 }
 
 export async function fetchMisAmazonReturns(apply: ApplyFn): Promise<ReturnType<typeof mapMisAmReturnRow>[]> {

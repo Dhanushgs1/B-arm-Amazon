@@ -76,6 +76,7 @@ export function reportWindows(period: ReportPeriod, opts: { endDate?: string; mo
 /** Minimal per-SKU data every marketplace loader returns (WeeklySkuPeriodData's shape). */
 export interface PeriodStatLike {
   orders: number; allReturns: number; returns: number; totalOrders: number; price: number; totalSales: number; grossSales?: number;
+  invoicedSales?: number; invoicedUnits?: number; uninvoicedUnits?: number; uninvoicedValue?: number;
 }
 export interface SkuRowLike { sku: string; name: string; periods: Record<string, PeriodStatLike | undefined> }
 
@@ -91,6 +92,8 @@ export interface PeriodSummary {
    *  has no order numbers (Website days from Shopify) — dividing those sales by the other days' orders
    *  would overstate it. */
   aov: number | null;
+  /** Flipkart only: actual invoiced sales of the period's order lines, and the lines with no invoice yet. */
+  invoice?: { sales: number; units: number; missingUnits: number; missingValue: number };
 }
 
 /** Gross sales of one SKU-period: the loader's own gross figure, else Price × units ordered. */
@@ -114,6 +117,11 @@ export function summarizePeriod(rows: SkuRowLike[], orderIdsBySkuPeriod: Map<str
     t.netUnits += s.totalOrders;
     t.grossSales += grossOf(s);
     t.netSales += s.totalSales;
+    if (typeof s.invoicedSales === "number") {
+      const i = (t.invoice ||= { sales: 0, units: 0, missingUnits: 0, missingValue: 0 });
+      i.sales += s.invoicedSales; i.units += s.invoicedUnits || 0;
+      i.missingUnits += s.uninvoicedUnits || 0; i.missingValue += s.uninvoicedValue || 0;
+    }
   }
   t.orders = ids.size;
   t.aov = salesWithoutOrderNumbers ? null : t.orders > 0 ? t.grossSales / t.orders : 0;

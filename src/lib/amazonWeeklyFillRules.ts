@@ -6,9 +6,11 @@
 // weekly email showed a fake drop. The daily upload is the seller's own Amazon "Last 7 days" order
 // export, stored per order with its IST business day.
 //
-// Rules — conservative on purpose, so nothing is ever counted twice:
-//   1. Only a day on which MIS has NO order rows at all is filled. A day MIS covers is never topped
-//      up, even if the daily upload has more orders on it (that is reported as a warning instead).
+// Rules — per ORDER, so a partly missing day is completed too and nothing is ever counted twice:
+//   1. A verified daily-upload order is added only when its order id is NOT in the MIS rows. Checked on
+//      production (Oct–Nov 2026): on every day MIS covers, all 18,013 daily-upload orders were already
+//      in MIS — the upload is a subset of the feed — so this adds only what MIS is missing.
+//      Reconciliation is automatic: the moment MIS receives an order, its upload copy stops counting.
 //   2. A daily-upload row is only used when it is verified: a standard Amazon order id
 //      (NNN-NNNNNNN-NNNNNNN), a purchase-date carrying its own UTC offset, and that timestamp's IST
 //      day equal to the row's stored report_date.
@@ -85,16 +87,16 @@ export interface FillResult {
   filledDays: string[];
   /** IST days in the range with no orders in either source. */
   emptyDays: string[];
-  /** Days MIS covers with fewer distinct orders than the daily upload (not filled — rule 1). */
-  thinDays: { date: string; misOrders: number; dailyOrders: number }[];
+  /** Orders taken from the daily upload, per IST day (whole missing days and partly missing ones). */
+  filledByDay: { date: string; orders: number; misOrders: number }[];
   /** Daily rows dropped because MIS already has that order (rule 3) or the line repeats (rule 4). */
   duplicatesDropped: number;
   /** Daily rows that failed verification (rule 2). */
   unverified: number;
 }
 
-/** Rows for [start, end] (IST days): MIS rows as they are, plus verified daily-upload rows for the
- *  days MIS has none. `misRows` must be every MIS row fetched for the range (any status). */
+/** Rows for [start, end] (IST days): MIS rows as they are, plus every verified daily-upload order MIS
+ *  does not have. `misRows` must be every MIS row fetched for the range (any status). */
 export function fillMissingMisDays(misRows: AmOrderRow[], dailyRows: unknown[], start: string, end: string): FillResult {
   const misOrderIds = new Set(misRows.map((r) => r.amazon_order_id).filter(Boolean));
   const misOrdersByDay = new Map<string, Set<string>>();
@@ -128,30 +130,15 @@ export function fillMissingMisDays(misRows: AmOrderRow[], dailyRows: unknown[], 
   const rows: AmOrderRow[] = misRows.map((r) => ({ ...r, source: r.source || "mis" }));
   const filledDays: string[] = [];
   const emptyDays: string[] = [];
-  const thinDays: FillResult["thinDays"] = [];
+  const filledByDay: FillResult["filledByDay"] = [];
   for (const day of eachDay(start, end)) {
     const misCount = misOrdersByDay.get(day)?.size || 0;
     const daily = dailyByDay.get(day) || [];
-    if (misCount === 0) {
-      if (daily.length) {
-        rows.push(...daily);
-        filledDays.push(day);
-      } else emptyDays.push(day);
-    }
+    if (daily.length) {
+      rows.push(...daily);
+      filledDays.push(day);
+      filledByDay.push({ date: day, orders: new Set(daily.map((r) => r.amazon_order_id)).size, misOrders: misCount });
+    } else if (misCount === 0) emptyDays.push(day);
   }
-  // Rule 1's warning: a covered day where the upload saw clearly more orders than MIS. Rows whose
-  // order id MIS already has were dropped above, so compare against every verified daily order id.
-  const dailyIdsByDay = new Map<string, Set<string>>();
-  for (const raw of dailyRows) {
-    const r = verifiedDailyAmOrder(raw);
-    if (!r?.purchase_date || r.purchase_date < start || r.purchase_date > end) continue;
-    let s = dailyIdsByDay.get(r.purchase_date);
-    if (!s) { s = new Set(); dailyIdsByDay.set(r.purchase_date, s); }
-    s.add(r.amazon_order_id);
-  }
-  for (const [day, ids] of [...dailyIdsByDay.entries()].sort()) {
-    const misCount = misOrdersByDay.get(day)?.size || 0;
-    if (misCount > 0 && misCount < ids.size * 0.9) thinDays.push({ date: day, misOrders: misCount, dailyOrders: ids.size });
-  }
-  return { rows, filledDays, emptyDays, thinDays, duplicatesDropped, unverified };
+  return { rows, filledDays, emptyDays, filledByDay, duplicatesDropped, unverified };
 }

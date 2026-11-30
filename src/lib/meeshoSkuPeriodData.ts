@@ -2,6 +2,8 @@ import { fetchAllRows } from "@/lib/amazonReportShared";
 import { EXCLUDED_CATEGORIES, type PeriodWindow, type ProductRow } from "@/lib/amazonSkuPeriodData";
 import { fetchMeeshoOrderRows, fetchMeeshoReturnRows } from "@/lib/meeshoBarmOrd";
 import { isMeeshoCancelled } from "@/lib/meeshoOrderRules";
+import { erpFeedLagWarning, expectedErpThrough } from "@/lib/erpFeedRules";
+import { istToday } from "@/lib/amazonOrderTimeRules";
 import { categorizeTitle, resolveProductName } from "@/lib/categoryMap";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver } from "@/lib/masterProductSkuid";
@@ -67,6 +69,13 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] })
           `⚠ Meesho returns (meesho_barm_return_* tables) only reach ${fmtDot(returnsThrough)}, but the report runs to ${fmtDot(rangeEnd)}. All Returns and Customer Returns are understated for those days, so Total Orders and Total Sales are overstated.`,
         ]
       : [];
+
+  {
+    const erpDays = orderRows.filter((r) => r.source === "erp").map((r) => r.order_date).filter((d): d is string => !!d).sort();
+    const today = istToday();
+    const lag = rangeEnd >= expectedErpThrough(today) ? erpFeedLagWarning("meesho_barm_ord", erpDays[erpDays.length - 1] ?? null, today) : null;
+    if (lag) returnCoverageWarnings.push(lag);
+  }
 
   const nameBySku = new Map<string, string>();
   const statsBySkuPeriod = new Map<string, Map<string, { orders: number; allReturns: number; returns: number; totalSales: number }>>();

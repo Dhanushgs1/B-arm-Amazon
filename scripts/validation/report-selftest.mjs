@@ -48,13 +48,18 @@ const W = { period: "weekly", endDate: "2026-11-29" };
 // 1. Report figures — the planted right answers (same as selftest.mjs).
 const expect = {
   amazon: { units: 15, netSales: 6500, allReturns: 2 },
-  flipkart: { units: 15, grossSales: 6000, orders: 9, allReturns: 3 },
+  flipkart: { units: 20, grossSales: 8000, orders: 10, allReturns: 3 },
   meesho: { units: 5, grossSales: 1750 },
 };
 for (const [ch, want] of Object.entries(expect)) {
   const r = await call({ channel: ch, ...W, action: "download" });
   check(`${ch} weekly download returns a workbook`, r.status === 200 && !!r.content, JSON.stringify(r).slice(0, 200));
   for (const [k, v] of Object.entries(want)) check(`${ch} weekly ${k} = ${v}`, Math.round(r.current[k]) === v, `got ${r.current[k]}`);
+  if (ch === "flipkart") {
+    check("flipkart invoiced sales = ₹3,640; 7 units without invoice (₹2,800 at listing) flagged", r.current.invoice?.sales === 3640 && r.current.invoice?.missingUnits === 7 && r.current.invoice?.missingValue === 2800, JSON.stringify(r.current.invoice));
+    const sm = sheet(r.content, "Summary");
+    check("flipkart Summary sheet has the invoiced revenue line and the listing line", sm.some((row) => row[0] === "Invoiced sales (₹) — revenue" && row[2] === 3640) && sm.some((row) => row[0] === "Order value at listing price (₹)" && row[2] === 8000));
+  }
   // the workbook's own Summary and TOTAL row agree with the figures returned
   const s = sheet(r.content, "Summary");
   const net = s.find((row) => row[0] === "Net sales (₹)");
@@ -76,7 +81,7 @@ const pv = await call({ channel: "flipkart", ...W, action: "preview" });
 check("preview sends no mail", sent.length === 0);
 check("test recipients = kaviyapriyabarm@gmail.com, akshaya.v@b-arm.com only", JSON.stringify(pv.to) === '["kaviyapriyabarm@gmail.com","akshaya.v@b-arm.com"]' && pv.cc.length === 0, JSON.stringify(pv.to));
 check("test subject is marked [TEST]", pv.subject === "[TEST] B-ARM Flipkart Weekly Sales Report — 23.11.2026 to 29.11.2026", pv.subject);
-check("mail body carries the TEST banner and the figures", pv.html.includes("TEST MAIL") && pv.html.includes("₹6,000") && pv.html.includes("23.11.2026"));
+check("mail body carries the TEST banner and the figures", pv.html.includes("TEST MAIL") && pv.html.includes("₹8,000") && pv.html.includes("23.11.2026"));
 const bodyTo = await call({ channel: "flipkart", ...W, action: "preview", to: "attacker@example.com" });
 check("a recipient passed in the request is ignored", !JSON.stringify(bodyTo.to).includes("attacker"));
 

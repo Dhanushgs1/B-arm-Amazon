@@ -171,10 +171,12 @@ export function averageOrderValue(sales: number, distinctOrders: number): number
 }
 
 // ── Days missing from the ERP feed (fk_orders), filled from the daily upload (barm_daily_fk_orders) ──
-// Same rule as Amazon (amazonWeeklyFillRules.ts): only a day on which fk_orders has NO order lines at
-// all is filled, and a daily-upload line whose order_item_id fk_orders already has (any day) is never
-// added. Production check (Oct–Nov 2026): fk_orders had no lines for 27–29 Nov while the daily upload
-// had 151 / 146 / 135 orders; on covered days the upload lacks mostly CANCELLED lines (614 of 690).
+// Same rule as Amazon (amazonWeeklyFillRules.ts), per ORDER LINE: a daily-upload line is added only
+// when fk_orders does not have its order_item_id, so whole missing days AND partly missing days are
+// completed, and the copy stops counting as soon as fk_orders receives the line. Production check
+// (Oct–Nov 2026): fk_orders had no lines for 27–29 Nov (upload: 151 / 146 / 135 orders); on covered
+// days only 5 of 9,310 upload lines were missing from fk_orders, and order dates agreed on all 12,148
+// lines found in both.
 
 const stripTag = (v: unknown) => String(v ?? "").trim().replace(/^(OI|OD|SKU):\s*/i, "").trim();
 
@@ -189,14 +191,13 @@ export function fillMissingFkDays<T extends { order_item_id?: unknown; order_dat
   end: string,
   toRow: (d: { order_item_id: string; order_id: string; order_date: string; order_item_status: string; sku: string; quantity: number; created_at: string }) => T
 ): FkFillResult<T> {
-  const fkDays = new Set(fkRows.map((r) => String(r.order_date ?? "").slice(0, 10)).filter(Boolean));
   const fkIds = new Set(fkRows.map((r) => stripTag(r.order_item_id)).filter(Boolean));
   const latest = new Map<string, Record<string, unknown>>();
   for (const d of dailyRows) {
     const id = stripTag(d.order_item_id);
     const day = String(d.report_date ?? "").slice(0, 10);
     if (!id || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < start || day > end) continue;
-    if (fkDays.has(day) || fkIds.has(id)) continue;
+    if (fkIds.has(id)) continue;
     const prev = latest.get(id);
     if (!prev || String(d.created_at ?? "") > String(prev.created_at ?? "")) latest.set(id, d);
   }
@@ -212,3 +213,34 @@ export function fillMissingFkDays<T extends { order_item_id?: unknown; order_dat
   const filledDays = [...new Set(added.map((r) => String(r.order_date).slice(0, 10)))].sort();
   return { rows: [...fkRows, ...added], filledDays };
 }
+
+// ── Actual invoiced sales (flipkart_monthly_mis_input) ──
+// The ERP MIS books Flipkart sales as each sale event's Buyer Invoice Amount. fk_orders carries no
+// money, so an order line's invoiced value is found by its Flipkart Order ID + SKU in the MIS input.
+// Checked on production for October 2026: 5,271 order-line pairs matched; listing value ₹26,93,166 vs
+// invoiced ₹20,22,209 for the same lines.
+
+const misSku = (v: unknown) => String(v ?? "").trim().replace(/^"+|"+$/g, "").trim().replace(/^SKU:\s*/i, "");
+const misOid = (v: unknown) => String(v ?? "").trim().replace(/^OD:\s*/i, "");
+const money = (v: unknown) => {
+  const n = Number(String(v ?? "").replace(/[^0-9.-]/g, ""));
+  return Number.isFinite(n) ? n : 0;
+};
+
+export interface FkInvoice { amount: number; units: number }
+
+/** Sale-event invoice amounts keyed by `${orderId}|${sku}` (Return events are not sales). */
+export function fkInvoiceIndex(misRows: Record<string, unknown>[]): Map<string, FkInvoice> {
+  const out = new Map<string, FkInvoice>();
+  for (const r of misRows) {
+    if (String(r["Event Type"] ?? "").trim().toLowerCase() !== "sale") continue;
+    const key = `${misOid(r["Order ID"])}|${misSku(r["SKU"])}`;
+    const cur = out.get(key) || { amount: 0, units: 0 };
+    cur.amount += money(r["Buyer Invoice Amount"]);
+    cur.units += money(r["Item Quantity"]);
+    out.set(key, cur);
+  }
+  return out;
+}
+
+export const fkInvoiceKey = (orderId: unknown, sku: unknown) => `${misOid(orderId)}|${misSku(sku)}`;

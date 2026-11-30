@@ -7,8 +7,9 @@ import { categorizeTitle, resolveProductName } from "@/lib/categoryMap";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, fetchMasterSkuidAmazonCatalog } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
-import { fillMissingMisDays, type AmOrderRow } from "@/lib/amazonWeeklyFillRules";
 import { returnsOnlyPrice, returnUnitValue, periodFigures } from "@/lib/amazonReturnRules";
+import { erpFeedLagWarning, expectedErpThrough } from "@/lib/erpFeedRules";
+import { istToday } from "@/lib/amazonOrderTimeRules";
 
 // Per-SKU, per-period Amazon sales figures from the app's synced MIS tables (orders, AM/FBA/
 // SellerFlex returns) — never live SellerMate. Shared by the Weekly Sales Report (two periods:
@@ -33,6 +34,13 @@ export interface PeriodStats {
   totalSales: number;
   /** Only for channels whose weekly report shows a separate gross column (Meesho). */
   grossSales?: number;
+  /** Flipkart only: actual Buyer Invoice Amount of this period's order lines that have been invoiced
+   *  (flipkart_monthly_mis_input), their units, and the units / listing-price value of lines with no
+   *  invoice data yet. */
+  invoicedSales?: number;
+  invoicedUnits?: number;
+  uninvoicedUnits?: number;
+  uninvoicedValue?: number;
 }
 
 export interface ProductRow {
@@ -88,13 +96,8 @@ export async function loadAmazonSkuPeriodData(opts: {
   const coveragePromise = fetchAllMisReportDataInfo();
   // Fetch every relevant row once across the whole span of the periods, split by date in memory
   // below — same "fetch once, filter per window" approach historicalAnalysisReportExport.ts uses for its 30/7-day windows.
-  let dailyUploadError: string | null = null;
-  const [misOrderRows, dailyOrderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
+  const [orderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
     fetchMisAmazonOrders((q) => q.gte("purchase_datetime", ordersWindow.gte).lt("purchase_datetime", ordersWindow.lt)),
-    // The seller's own daily "AM ord" uploads — only used to fill IST days the MIS feed has no orders
-    // for at all (see amazonWeeklyFillRules.ts). report_date is the IST business day.
-    fetchAllRows("barm_daily_am_orders", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd), ["report_date", "id"])
-      .catch((e: unknown) => { dailyUploadError = e instanceof Error ? e.message : String(e); return []; }),
     fetchMisAmazonReturns((q) => q.gte("return_request_date", rangeStart).lte("return_request_date", rangeEnd)),
     fetchMisFbaReturns((q) =>
       q.gte("return_date", fbaReturnsWindow.gte).lt("return_date", fbaReturnsWindow.lt)
@@ -138,10 +141,13 @@ export async function loadAmazonSkuPeriodData(opts: {
   // days than the one it's compared against, and every Growth % reads
   // catastrophically negative for no reason other than missing data — see
   // the identical check in flipkartWeeklySalesExport.ts, which this mirrors.
-  // MIS (ERP) orders, plus the verified daily upload's orders for any IST day MIS has none for —
-  // never both for the same day or the same order, so nothing is counted twice.
-  const fill = fillMissingMisDays(misOrderRows as unknown as AmOrderRow[], dailyOrderRows, rangeStart, rangeEnd);
-  const orderRows = fill.rows;
+  // fetchMisAmazonOrders already adds the verified daily-upload orders the ERP feed is missing
+  // (raw.source = "daily_upload"), so every Amazon report reads the same orders.
+  const filledByDay = new Map<string, number>();
+  orderRows.forEach((r) => {
+    if ((r.raw as Record<string, unknown> | undefined)?.source !== "daily_upload" || !r.purchase_date) return;
+    filledByDay.set(r.purchase_date, (filledByDay.get(r.purchase_date) || 0) + 1);
+  });
   const orderDates = orderRows.map((r) => r.purchase_date).filter((d): d is string => !!d).sort();
   const dataThrough = orderDates.length ? orderDates[orderDates.length - 1] : null;
   const staleDays = dataThrough
@@ -160,19 +166,18 @@ export async function loadAmazonSkuPeriodData(opts: {
     "All Returns and Customer Returns are understated for those days, so Total Orders and Total Sales are overstated.",
     fmtDot
   );
-  if (fill.filledDays.length) {
+  {
+    const erpDays = orderRows.filter((r) => (r.raw as Record<string, unknown> | undefined)?.source !== "daily_upload").map((r) => r.purchase_date).filter((d): d is string => !!d).sort();
+    const today = istToday();
+    const lag = rangeEnd >= expectedErpThrough(today) ? erpFeedLagWarning("amazon_orders", erpDays[erpDays.length - 1] ?? null, today) : null;
+    if (lag) returnCoverageWarnings.push(lag);
+  }
+  if (filledByDay.size) {
     returnCoverageWarnings.push(
-      `ℹ Orders for ${fill.filledDays.map(fmtDot).join(", ")} are missing from the MIS (ERP) amazon_orders feed, so they were taken from the verified daily "AM ord" upload (barm_daily_am_orders) instead. Only whole days MIS has no orders for are filled; an order already in MIS is never added again.`
+      `ℹ ${[...filledByDay.values()].reduce((t, n) => t + n, 0)} order line(s) missing from the MIS (ERP) amazon_orders feed were taken from the verified daily "AM ord" upload (barm_daily_am_orders): ${[...filledByDay.entries()].sort().map(([d, n]) => `${fmtDot(d)} ${n}`).join(", ")}. An order already in the ERP feed is never added again; once the ERP feed receives these orders the upload copies stop counting.`
     );
   }
-  if (fill.thinDays.length) {
-    returnCoverageWarnings.push(
-      `⚠ The MIS (ERP) feed has fewer orders than the daily upload on ${fill.thinDays.map((d) => `${fmtDot(d.date)} (${d.misOrders} vs ${d.dailyOrders})`).join(", ")}. Those days were NOT topped up (to avoid double counting), so their orders may be understated — re-sync MIS for them.`
-    );
-  }
-  if (dailyUploadError) {
-    returnCoverageWarnings.push(`⚠ The daily "AM ord" upload table could not be read (${dailyUploadError}), so days missing from the MIS feed were not filled.`);
-  }
+
 
   // Uploaded Price/Listing snapshot, keyed by SKU. Two uses: filling in a shelf price for a period
   // where a SKU had zero orders, and standing in for an order row whose own price came through as 0.

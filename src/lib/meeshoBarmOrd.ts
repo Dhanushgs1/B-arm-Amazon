@@ -61,6 +61,8 @@ export interface MeeshoOrderRow {
   supplier_discounted_price: number | null;
   packet_id: string;
   created_at: string;
+  /** "erp" = meesho_barm_ord (weekly load), "daily_upload" = barm_daily_ms_barm_orders. */
+  source?: "erp" | "daily_upload";
   /** The source row's own columns (minus id/created_at) — the report's raw-dump sheet reads this. */
   raw: Record<string, unknown>;
 }
@@ -96,6 +98,7 @@ function fromDailyUpload(r: any): MeeshoOrderRow {
     supplier_discounted_price: numOrNull(r.discounted_price),
     packet_id: String(r.packet_id ?? ""),
     created_at: String(r.created_at ?? ""),
+    source: "daily_upload",
     raw: (r.raw && typeof r.raw === "object" ? r.raw : {}) as Record<string, unknown>,
   };
 }
@@ -115,6 +118,7 @@ function fromMeeshoBarmOrd(r: any): MeeshoOrderRow {
     supplier_discounted_price: numOrNull(r["Supplier Discounted Price (Incl GST and Commision)"]),
     packet_id: String(r["Packet Id"] ?? ""),
     created_at: String(r.created_at ?? ""),
+    source: "erp",
     raw: Object.fromEntries(Object.entries(r).filter(([k]) => k !== "id" && k !== "created_at")),
   });
 }

@@ -3,9 +3,6 @@ import type { PeriodWindow } from "@/lib/amazonSkuPeriodData";
 import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
 import { loadMeeshoSkuPeriodData } from "@/lib/meeshoSkuPeriodData";
 import { loadBarmSkuPeriodData } from "@/lib/barmSkuPeriodData";
-import { fetchMisFkOrders, fetchMisFkReturns } from "@/lib/misAdapters";
-import { dedupeFkOrderLines, isFkCancelled, fkOrderIdOf } from "@/lib/flipkartOrderRules";
-import { dedupeFkReturns } from "@/lib/flipkartReturnRules";
 import { DEFAULT_GST_MULTIPLIER } from "@/lib/masterProductSkuid";
 
 // Short "this period vs the previous period" summary for the Meesho, BARM and Flipkart Overview
@@ -112,57 +109,29 @@ export async function fetchBarmSummary(start: string, end: string): Promise<Chan
   };
 }
 
-// Flipkart: same rules as the Flipkart Weekly Sales Report — units, cancelled and skeleton lines
-// excluded, returns from the Returns report by Return Requested Date, and Sales = the listing
-// price (barm_flipkart_listings) × units, a COMPUTED figure (the order report carries no prices).
+// Flipkart: the same loader as the Weekly / Monthly Sales Report (flipkartSkuPeriodData.ts) — one copy
+// per order line at its latest status, cancelled excluded, returns from the Returns report, missing
+// ERP lines filled from the daily upload — and Sales = actual INVOICED sales (ERP MIS input). Lines not
+// yet invoiced are not estimated; the note says how many there are.
 export async function fetchFlipkartOrderSummary(start: string, end: string): Promise<ChannelSummary> {
   const periods = periodsFor(start, end);
-  const [orderRowsAll, returnRowsAll, listingRows] = await Promise.all([
-    fetchMisFkOrders((q) => q.gte("order_date", periods[0].start).lte("order_date", end)),
-    fetchMisFkReturns((q) => q.gte("return_requested_date", periods[0].start).lte("return_requested_date", end)).catch(() => []),
-    fetchAllRows("barm_flipkart_listings", (q) => q).catch(() => []),
-  ]);
-  // One copy per order line / return, at its latest status (fk_orders / fk_returns hold every load).
-  const orderRows = dedupeFkOrderLines(orderRowsAll).rows;
-  const returnRows = dedupeFkReturns(returnRowsAll).rows;
-  const priceBySku = new Map<string, number>();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (listingRows as any[]).forEach((r) => {
-    const sku = String(r.seller_sku_id || "").trim();
-    const price = Number(r.selling_price) || 0;
-    if (sku && price > 0 && !priceBySku.has(sku)) priceBySku.set(sku, price);
-  });
-  const sum = (p: PeriodWindow): PeriodSummary => {
-    const inP = (d: string | null | undefined) => !!d && d.slice(0, 10) >= p.start && d.slice(0, 10) <= p.end;
-    const ids = new Set<string>();
-    let units = 0;
-    let sales = 0;
-    orderRows.forEach((r) => {
-      if (!inP(r.order_date)) return;
-      if (isFkCancelled(r.order_item_status)) return;
-      const qty = Number(r.quantity) || 0;
-      units += qty;
-      sales += qty * (priceBySku.get(String(r.sku || "").trim()) || 0);
-      ids.add(fkOrderIdOf(r));
-    });
-    let allReturns = 0;
-    let customerReturns = 0;
-    returnRows.forEach((r) => {
-      if (!inP(r.return_requested_date)) return;
-      const q = Number(r.quantity) || 0;
-      allReturns += q;
-      if (String(r.return_type || "").toLowerCase() === "customer_return") customerReturns += q;
-    });
-    return { sales: priceBySku.size ? sales : null, units, orders: ids.size, allReturns, customerReturns, netOrders: units - allReturns, adSpendTax: null };
+  const { loadFlipkartSkuPeriodData } = await import("@/lib/flipkartSkuPeriodData");
+  const data = await loadFlipkartSkuPeriodData({ periods });
+  const withInvoice = (label: string): PeriodSummary & { missingUnits: number } => {
+    const s = summarize(data, label);
+    let invoiced = 0, missingUnits = 0;
+    data.visibleRows.forEach((p) => { const st = p.periods[label]; invoiced += st?.invoicedSales || 0; missingUnits += st?.uninvoicedUnits || 0; });
+    return { ...s, sales: invoiced, missingUnits };
   };
-  const dates = orderRows.map((r) => r.order_date).filter((d): d is string => !!d).sort();
+  const cur = withInvoice("current"), prev = withInvoice("previous");
   return {
-    current: sum(periods[1]),
-    previous: sum(periods[0]),
+    current: cur,
+    previous: prev,
     currentRange: { start, end },
     previousRange: periods[0],
-    dataThrough: dates.length ? dates[dates.length - 1].slice(0, 10) : null,
-    note: "From the Flipkart order and returns reports. Sales = listing price × units (computed, like the Flipkart Weekly Sales Report — not settled revenue). Returns include courier returns; Customer Returns excludes them.",
+    dataThrough: data.dataThrough,
+    salesLabel: "Invoiced Sales",
+    note: `Invoiced Sales = actual Buyer Invoice Amount from the ERP MIS input for the period's order lines.${cur.missingUnits ? ` ${cur.missingUnits} unit(s) in this period have no invoice data yet and are not included.` : ""} Orders / units: one copy per order line at its latest status, cancelled excluded. Returns include courier returns; Customer Returns excludes them.`,
   };
 }
 
@@ -216,7 +185,7 @@ export async function fetchFlipkartAllSummary(start: string, end: string): Promi
     ...s,
     current: { ...s.current, adSpendTax: cur },
     previous: { ...s.previous, adSpendTax: before },
-    salesLabel: "Gross Sales",
-    note: "Flipkart: listing price × units (computed); returns from the returns report; FSN ad spend.",
+    salesLabel: "Invoiced Sales",
+    note: "Flipkart: actual invoiced sales (ERP MIS input; lines not yet invoiced are excluded); returns from the returns report; FSN ad spend.",
   };
 }

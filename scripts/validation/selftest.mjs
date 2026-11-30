@@ -31,9 +31,10 @@ got["Amazon GSB01 this week Total Sales (FBA return, no orders in either week)"]
 
 const cs = await L("channelSummary");
 const fk = await cs.fetchFlipkartOrderSummary(TW.start, TW.end);
-got["Flipkart this week units (lines loaded 3x; 2 cancelled later; partial return 2+1; 28 Nov filled from daily upload)"] = fk.current.units;
+got["Flipkart this week units (lines loaded 3x; 2 cancelled later; partial return 2+1; 28 Nov + one 24 Nov line from daily upload)"] = fk.current.units;
 got["Flipkart this week distinct orders"] = fk.current.orders;
-got["Flipkart this week sales (₹400 listing × units)"] = fk.current.sales;
+got["Flipkart this week INVOICED sales (ERP MIS input; return events not sales)"] = fk.current.sales;
+got["Flipkart this week units without invoice data (flagged, not estimated)"] = fk.current.missingUnits;
 got["Flipkart this week returns (3 returns, 3 date formats, 1 loaded twice)"] = fk.current.allReturns;
 got["Flipkart last week units (clean data — must not change)"] = fk.previous.units;
 const { buildFlipkartWeeklySalesWorkbook } = await L("flipkartWeeklySalesExport");
@@ -64,12 +65,13 @@ const want = {
   "Amazon SCG-B-2 this week units (order at 01:30 IST 23 Nov, stored with +00:00)": 1,
   "Amazon SCG-B-3 this week Total Sales (return, no orders this week)": -1000,
   "Amazon GSB01 this week Total Sales (FBA return, no orders in either week)": -300,
-  "Flipkart this week units (lines loaded 3x; 2 cancelled later; partial return 2+1; 28 Nov filled from daily upload)": 15,
-  "Flipkart this week distinct orders": 9,
-  "Flipkart this week sales (₹400 listing × units)": 6000,
+  "Flipkart this week units (lines loaded 3x; 2 cancelled later; partial return 2+1; 28 Nov + one 24 Nov line from daily upload)": 20,
+  "Flipkart this week distinct orders": 10,
+  "Flipkart this week INVOICED sales (ERP MIS input; return events not sales)": 3640,
+  "Flipkart this week units without invoice data (flagged, not estimated)": 7,
   "Flipkart this week returns (3 returns, 3 date formats, 1 loaded twice)": 3,
   "Flipkart last week units (clean data — must not change)": 5,
-  "Flipkart weekly AOV text": "₹667",
+  "Flipkart weekly AOV text": "₹800",
   "Meesho this week units (2 cancelled; stale copy loaded later)": 5,
   "Meesho this week gross sales": 1750,
   "Website 23-29 Oct units (Shopify live; cancelled/voided and uploaded files ignored)": 14,
