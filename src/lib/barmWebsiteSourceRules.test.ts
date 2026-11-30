@@ -1,42 +1,44 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { shopifyLinesFrom, shopifyCutover, wooBeforeCutover, skuIndexFromWoo } from "./barmWebsiteSourceRules.ts";
+import { shopifyLiveLines, skuIndexFromWoo } from "./barmWebsiteSourceRules.ts";
 
-const googleRows = [
-  { invoice: "SHOPIFY-2026-10-23-Postpartum Kit", order_date: "2026-10-23", product_name: "Postpartum Kit", quantity: 2, price: 2699 },
-  { invoice: "SHOPIFY-2026-10-24-Breast Pump", order_date: "2026-10-24", product_name: "Breast Pump", quantity: 1, price: 1500 },
-  { invoice: "ORDER-2026-10-20-10PICKIT-1", order_date: "2026-10-20", product_name: "10PICKIT", quantity: 1, price: 300 }, // hand-kept file, not Shopify
-  { invoice: "SHOPIFY-2026-10-24-Refund only", order_date: "2026-10-24", product_name: "Refund only", quantity: 0, price: null },
-];
-
-test("only Shopify rows with units are read from the website upload table", () => {
-  const lines = shopifyLinesFrom(googleRows);
-  assert.equal(lines.length, 2);
-  assert.deepEqual(lines[0], { order_date: "2026-10-23", title: "Postpartum Kit", quantity: 2, sales: 5398 });
+// Shaped like barm_shopify_order_lines_live rows.
+const row = (over: Record<string, unknown> = {}) => ({
+  order_gid: "gid://shopify/Order/1", order_created_at: "2026-10-12 06:00:00+00", is_test: false, cancelled_at: null,
+  financial_status: "paid", sku: "B-PPK", title: "Postpartum Kit", quantity: 2, refunded_quantity: 0, line_total: 5398, ...over,
 });
 
-test("cut-over is the first Shopify day; WooCommerce keeps every earlier day, none after", () => {
-  const cut = shopifyCutover(shopifyLinesFrom(googleRows));
-  assert.equal(cut, "2026-10-23");
-  const woo = [{ order_date: "2026-10-21" }, { order_date: "2026-10-22" }, { order_date: "2026-10-23" }, { order_date: "2026-10-25" }];
-  const { kept, droppedAfterCutover } = wooBeforeCutover(woo, cut);
-  assert.deepEqual(kept.map((o) => o.order_date), ["2026-10-21", "2026-10-22"]);
-  assert.equal(droppedAfterCutover, 2);
+test("a live Shopify line counts its units and line total, on its IST order day", () => {
+  assert.deepEqual(shopifyLiveLines([row()]), [{ order_id: "shopify:gid://shopify/Order/1", order_date: "2026-10-12", sku: "B-PPK", title: "Postpartum Kit", quantity: 2, sales: 5398 }]);
+  // 20:00 UTC on 11 Oct = 01:30 IST on 12 Oct
+  assert.equal(shopifyLiveLines([row({ order_created_at: "2026-10-11T20:00:00Z" })])[0].order_date, "2026-10-12");
 });
 
-test("with no Shopify data yet, WooCommerce history is unchanged", () => {
-  const woo = [{ order_date: "2026-10-21" }];
-  assert.equal(shopifyCutover([]), null);
-  assert.deepEqual(wooBeforeCutover(woo, null), { kept: woo, droppedAfterCutover: 0 });
+test("cancelled, voided and test orders do not count", () => {
+  assert.equal(shopifyLiveLines([row({ cancelled_at: "2026-10-13 10:00:00+00" })]).length, 0);
+  assert.equal(shopifyLiveLines([row({ financial_status: "voided" })]).length, 0);
+  assert.equal(shopifyLiveLines([row({ is_test: true })]).length, 0);
+});
+
+test("refunded units are taken off, with their share of the line total", () => {
+  const [l] = shopifyLiveLines([row({ quantity: 2, refunded_quantity: 1, line_total: 5398 })]);
+  assert.equal(l.quantity, 1);
+  assert.equal(l.sales, 2699);
+  assert.equal(shopifyLiveLines([row({ quantity: 1, refunded_quantity: 1 })]).length, 0);
+});
+
+test("invisible marks are stripped from Shopify SKUs (seen in production: '\\u200EB-VD-PLAS-TPE')", () => {
+  assert.equal(shopifyLiveLines([row({ sku: "‎B-VD-PLAS-TPE" })])[0].sku, "B-VD-PLAS-TPE");
+  assert.equal(shopifyLiveLines([row({ sku: null })])[0].sku, "");
 });
 
 test("a Shopify title maps to the WooCommerce SKU of the same product (spelling only)", () => {
   const find = skuIndexFromWoo([
     { sku: "B-PPK", name: "Postpartum Kit" },
     { sku: "B-PUMP-1", name: "Breast Pump" },
-    { sku: "B-PUMP-2", name: "Breast Pump" }, // two SKUs share the name: ambiguous
+    { sku: "B-PUMP-2", name: "Breast Pump" },
   ]);
   assert.equal(find("POSTPARTUM  kit"), "B-PPK");
   assert.equal(find("Breast Pump"), null);
-  assert.equal(find("Postpartum Kit 2"), null); // a different product is never merged
+  assert.equal(find("Postpartum Kit 2"), null);
 });

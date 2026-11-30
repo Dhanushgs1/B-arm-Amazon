@@ -144,3 +144,26 @@ test("without load stamps, one line's status history is NOT mistaken for split l
   assert.deepEqual(out.map((r) => r.order_item_status), ["RETURNED"]);
   assert.equal(units(out), 1);
 });
+
+import { fillMissingFkDays } from "./flipkartOrderRules.ts";
+
+test("Flipkart: a day missing from fk_orders is filled from the daily upload; covered days and known lines are not", () => {
+  const fk = [
+    { order_item_id: "100", order_date: "2026-11-26", order_item_status: "DELIVERED", quantity: 1 },
+  ];
+  const daily = [
+    { order_item_id: "OI:100", order_id: "OD:1", report_date: "2026-11-27", order_status: "DELIVERED", sku: "SKU:A", quantity: 1, created_at: "2026-11-28" }, // known line
+    { order_item_id: "OI:200", order_id: "OD:2", report_date: "2026-11-26", order_status: "DELIVERED", sku: "A", quantity: 1, created_at: "2026-11-27" },     // covered day
+    { order_item_id: "OI:300", order_id: "OD:3", report_date: "2026-11-27", order_status: "APPROVED", sku: "SKU:A", quantity: 2, created_at: "2026-11-27" },
+    { order_item_id: "OI:300", order_id: "OD:3", report_date: "2026-11-27", order_status: "SHIPPED", sku: "SKU:A", quantity: 2, created_at: "2026-11-29" },  // later load wins
+    { order_item_id: "OI:400", order_id: "OD:4", report_date: "2026-12-05", order_status: "DELIVERED", sku: "A", quantity: 1, created_at: "2026-12-06" },     // outside range
+  ];
+  const r = fillMissingFkDays(fk, daily, "2026-11-23", "2026-11-29", (d) => ({ ...d, raw: { created_at: d.created_at } }));
+  assert.deepEqual(r.filledDays, ["2026-11-27"]);
+  assert.equal(r.rows.length, 2);
+  const added = r.rows[1] as Record<string, unknown>;
+  assert.equal(added.order_item_id, "300");
+  assert.equal(added.order_item_status, "SHIPPED");
+  assert.equal(added.sku, "A");
+  assert.equal(added.quantity, 2);
+});

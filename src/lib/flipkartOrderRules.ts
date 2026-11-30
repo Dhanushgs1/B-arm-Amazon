@@ -169,3 +169,46 @@ export function fkOrderIdOf(r: { order_id?: unknown; order_item_id?: unknown }):
 export function averageOrderValue(sales: number, distinctOrders: number): number {
   return distinctOrders > 0 ? sales / distinctOrders : 0;
 }
+
+// ── Days missing from the ERP feed (fk_orders), filled from the daily upload (barm_daily_fk_orders) ──
+// Same rule as Amazon (amazonWeeklyFillRules.ts): only a day on which fk_orders has NO order lines at
+// all is filled, and a daily-upload line whose order_item_id fk_orders already has (any day) is never
+// added. Production check (Oct–Nov 2026): fk_orders had no lines for 27–29 Nov while the daily upload
+// had 151 / 146 / 135 orders; on covered days the upload lacks mostly CANCELLED lines (614 of 690).
+
+const stripTag = (v: unknown) => String(v ?? "").trim().replace(/^(OI|OD|SKU):\s*/i, "").trim();
+
+export interface FkFillResult<T> { rows: T[]; filledDays: string[] }
+
+/** fk_orders rows (already mapped: order_item_id, order_date, …) plus daily-upload lines for the days in
+ *  [start, end] that fk_orders has none for. `toRow` maps a barm_daily_fk_orders row to the same shape. */
+export function fillMissingFkDays<T extends { order_item_id?: unknown; order_date?: unknown }>(
+  fkRows: T[],
+  dailyRows: Record<string, unknown>[],
+  start: string,
+  end: string,
+  toRow: (d: { order_item_id: string; order_id: string; order_date: string; order_item_status: string; sku: string; quantity: number; created_at: string }) => T
+): FkFillResult<T> {
+  const fkDays = new Set(fkRows.map((r) => String(r.order_date ?? "").slice(0, 10)).filter(Boolean));
+  const fkIds = new Set(fkRows.map((r) => stripTag(r.order_item_id)).filter(Boolean));
+  const latest = new Map<string, Record<string, unknown>>();
+  for (const d of dailyRows) {
+    const id = stripTag(d.order_item_id);
+    const day = String(d.report_date ?? "").slice(0, 10);
+    if (!id || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < start || day > end) continue;
+    if (fkDays.has(day) || fkIds.has(id)) continue;
+    const prev = latest.get(id);
+    if (!prev || String(d.created_at ?? "") > String(prev.created_at ?? "")) latest.set(id, d);
+  }
+  const added = [...latest.values()].map((d) => toRow({
+    order_item_id: stripTag(d.order_item_id),
+    order_id: stripTag(d.order_id),
+    order_date: String(d.report_date).slice(0, 10),
+    order_item_status: String(d.order_status ?? "").trim(),
+    sku: stripTag(d.sku),
+    quantity: Math.round(Number(d.quantity) || 0),
+    created_at: String(d.created_at ?? ""),
+  }));
+  const filledDays = [...new Set(added.map((r) => String(r.order_date).slice(0, 10)))].sort();
+  return { rows: [...fkRows, ...added], filledDays };
+}

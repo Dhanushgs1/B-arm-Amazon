@@ -6,7 +6,7 @@ import { fetchMasterSkuidMap, buildMasterSkuidResolver } from "@/lib/masterProdu
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
 import { fetchAllRows } from "@/lib/amazonReportShared";
-import { shopifyLinesFrom, shopifyCutover, wooBeforeCutover, skuIndexFromWoo } from "@/lib/barmWebsiteSourceRules";
+import { shopifyLiveLines, skuIndexFromWoo } from "@/lib/barmWebsiteSourceRules";
 
 // BARM's counterpart of loadAmazonSkuPeriodData / loadMeeshoSkuPeriodData — the same per-SKU
 // per-period shape, so the BARM Weekly Sales Report runs through weeklySalesExport.ts's exact
@@ -27,10 +27,6 @@ import { shopifyLinesFrom, shopifyCutover, wooBeforeCutover, skuIndexFromWoo } f
 
 export const BARM_MULTI_SKU = "MULTI-PRODUCT";
 
-function fmtDot(iso: string): string {
-  const [y, m, d] = iso.split("-");
-  return `${d}.${m}.${y}`;
-}
 function addDays(iso: string, n: number): string {
   const d = new Date(`${iso}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + n);
@@ -49,10 +45,10 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
   let shopifyError: string | null = null;
   const [wooOrders, shopifyRows, productMaster, masterSkuid, productMarketing] = await Promise.all([
     fetchBarmOnlineOrders(),
-    // Shopify — the website's current source (daily "Total sales by product" files, saved by the
-    // Google/Website upload card as invoice "SHOPIFY-…"). Every Shopify row is read so the cut-over
-    // day is known even for a window that ends before it.
-    fetchAllRows("barm_daily_google_orders", (q) => q.like("invoice", "SHOPIFY-%"), ["order_date", "id"])
+    // Shopify — the website's current store, LIVE from Shopify's webhooks (barm_shopify_orders_v2,
+    // test orders removed by the view). One row per order line; filtered to the report's range with a
+    // day of margin either side for the IST shift (barmWebsiteSourceRules.ts decides the IST day).
+    fetchAllRows("barm_shopify_order_lines_live", (q) => q.gte("order_created_at", `${addDays(periods[0].start, -1)}T00:00:00Z`).lt("order_created_at", `${addDays(rangeEnd, 1)}T23:59:59Z`), ["order_created_at", "id"])
       .catch((e: unknown) => { shopifyError = e instanceof Error ? e.message : String(e); return []; }),
     fetchProductMasterMap(),
     fetchMasterSkuidMap(),
@@ -66,28 +62,21 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
   const resolveMasterCategory = (sku: string, fallback: string) =>
     resolveMarketingCategory(sku, resolveSkuidCategory(sku, resolveBarmCategory(sku, fallback)));
 
-  // WooCommerce (barm_online_orders) is history: it covers every day BEFORE the first Shopify day;
-  // Shopify covers that day onwards. A day is never taken from both (barmWebsiteSourceRules.ts).
-  const shopifyLines = shopifyLinesFrom(shopifyRows);
-  const cutover = shopifyCutover(shopifyLines);
-  const { kept: orders, droppedAfterCutover } = wooBeforeCutover(wooOrders, cutover);
+  // Every WooCommerce order (history, ends 21 Sep 2026) plus every live Shopify order (from 17 Sep 2026).
+  // The two stores never share an order number, so nothing is dropped or counted twice.
+  const orders = wooOrders;
+  const shopifyLines = shopifyLiveLines(shopifyRows);
   const orderDates = [...orders.map((o) => o.order_date), ...shopifyLines.map((l) => l.order_date)].sort();
   const dataThrough = orderDates.length ? orderDates[orderDates.length - 1] : null;
   const staleDays = dataThrough
     ? Math.max(0, Math.round((Date.parse(`${rangeEnd}T00:00:00Z`) - Date.parse(`${dataThrough}T00:00:00Z`)) / 86_400_000))
     : 0;
   const returnCoverageWarnings = [
-    "BARM: barm_online_orders carries no returns data, so All Returns and Customer Returns are 0 and Total Orders equals Orders.",
+    "Website returns are not tracked in the order data, so All Returns and Customer Returns are 0 and Total Orders equals Orders.",
+    "Website sources: WooCommerce (barm_online_orders, orders up to 21.09.2026) and Shopify live orders (barm_shopify_order_lines_live, from 17.09.2026; cancelled, voided and refunded units excluded). Shopify Sales = line total (tax-inclusive, after discounts, without shipping); WooCommerce Sales = Order Total Amount (includes shipping).",
   ];
-  if (cutover) {
-    returnCoverageWarnings.push(
-      `Website source: WooCommerce (barm_online_orders) up to ${fmtDot(addDays(cutover, -1))}, Shopify ("Total sales by product" uploads) from ${fmtDot(cutover)}.` +
-        (droppedAfterCutover ? ` ${droppedAfterCutover} WooCommerce order(s) dated on/after ${fmtDot(cutover)} were left out because Shopify covers those days.` : "") +
-        " Shopify days: Sales = Shopify 'Total sales' (tax-inclusive, after discounts, without shipping); WooCommerce days: Order Total Amount (includes shipping). Shopify's export is per product, so it has no order numbers — the distinct order count covers WooCommerce days only."
-    );
-  }
   if (shopifyError) {
-    returnCoverageWarnings.push(`⚠ Shopify orders (barm_daily_google_orders) could not be read (${shopifyError}) — website sales after the move to Shopify are missing.`);
+    returnCoverageWarnings.push(`⚠ Shopify live orders (barm_shopify_order_lines_live) could not be read (${shopifyError}) — website sales from Shopify are missing.`);
   }
 
   const nameBySku = new Map<string, string>();
@@ -119,20 +108,15 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
     if (!nameBySku.has(sku)) nameBySku.set(sku, line.name);
     add(sku, pd.label, units, o.total, o.order_number);
   });
-  // Shopify lines: one product per line, already summed per day. A title is booked under the SKU
-  // WooCommerce knew that product by (same name), so the product's row continues across the move.
+  // Shopify live lines: one row per order line with its own price, so each line is booked under its
+  // SKU (or, without one, the SKU WooCommerce knew that product by, else its title) with its order ID.
   const skuForTitle = skuIndexFromWoo(wooOrders.flatMap((o) => o.lines.map((l) => ({ sku: l.sku, name: l.name }))));
   shopifyLines.forEach((l) => {
     const pd = periodForDate(l.order_date);
     if (!pd) return;
-    const sku = skuForTitle(l.title) || l.title || "(no product name)";
+    const sku = l.sku || skuForTitle(l.title) || l.title || "(no product name)";
     if (!nameBySku.has(sku)) nameBySku.set(sku, l.title);
-    let m = stats.get(sku);
-    if (!m) { m = new Map(); stats.set(sku, m); }
-    const st = m.get(pd.label) || { orders: 0, totalSales: 0 };
-    st.orders += l.quantity;
-    st.totalSales += l.sales;
-    m.set(pd.label, st);
+    add(sku, pd.label, l.quantity, l.sales, l.order_id);
   });
   const orderCountOf = (sku: string, label: string) => orderIdsBySkuPeriod.get(`${sku}|${label}`)?.size || 0;
 

@@ -148,7 +148,9 @@ export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] 
   });
 
   const unpriced = visibleRows.filter((p) => !priceBySku.has(p.sku) && periods.some((pd) => (p.periods[pd.label]?.orders || 0) > 0));
+  const filledDays = [...new Set(orderRowsAll.filter((r) => (r.raw as Record<string, unknown> | undefined)?.source === "daily_upload").map((r) => String(r.order_date).slice(0, 10)))].sort();
   const returnCoverageWarnings = [
+    ...(filledDays.length ? [`ℹ Flipkart orders for ${filledDays.map(fmtDot).join(", ")} are missing from the ERP feed (fk_orders), so they were taken from the daily Flipkart upload (barm_daily_fk_orders). On days both sources cover, the upload has about 1% fewer non-cancelled lines than the ERP feed, so these days may read slightly low.`] : []),
     `Flipkart de-duplication: ${stats.input} order rows read, ${stats.output} order lines kept (${stats.olderSnapshots} older copies, ${stats.exactRepeats} repeats, ${stats.skeletons} rows without an order item ID); ${returnDuplicates} repeated return rows dropped.`,
     ...(unpriced.length
       ? [`⚠ ${unpriced.length} Flipkart SKU(s) with orders have no listing price in barm_flipkart_listings, so their sales read ₹0: ${unpriced.slice(0, 15).map((p) => p.sku).join(", ")}${unpriced.length > 15 ? " …" : ""}.`]

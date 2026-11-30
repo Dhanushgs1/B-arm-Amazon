@@ -48,7 +48,7 @@ const W = { period: "weekly", endDate: "2026-11-29" };
 // 1. Report figures — the planted right answers (same as selftest.mjs).
 const expect = {
   amazon: { units: 15, netSales: 6500, allReturns: 2 },
-  flipkart: { units: 13, grossSales: 5200, orders: 7, allReturns: 3 },
+  flipkart: { units: 15, grossSales: 6000, orders: 9, allReturns: 3 },
   meesho: { units: 5, grossSales: 1750 },
 };
 for (const [ch, want] of Object.entries(expect)) {
@@ -66,16 +66,17 @@ for (const [ch, want] of Object.entries(expect)) {
   check(`${ch} sheets: Summary, SKU-wise, Department, Notes`, JSON.stringify(XLSX.read(Buffer.from(r.content, "base64"), { type: "buffer" }).SheetNames) === '["Summary","SKU-wise","Department","Notes"]');
 }
 const web = await call({ channel: "website", period: "monthly", month: "2026-10", action: "download" });
-check("website monthly Oct 2026 gross sales = ₹51,281 (Woo 16–20 Oct + Shopify 23–29 Oct)", Math.round(web.current.grossSales) === 51281, `got ${web.current.grossSales}`);
+check("website monthly Oct 2026 gross sales = ₹51,281 (Woo 16–20 Oct + Shopify live 23–29 Oct)", Math.round(web.current.grossSales) === 51281, `got ${web.current.grossSales}`);
 check("website monthly Oct 2026 units = 19", web.current.units === 19, `got ${web.current.units}`);
 check("monthly report compares with the previous month (Sep 2026)", web.windows.previous.label === "Sep 2026");
+check("website monthly Oct orders = 12 (5 Woo + 7 Shopify) and AOV is a number", web.current.orders === 12 && Math.round(web.current.aov) === Math.round(51281 / 12), JSON.stringify([web.current.orders, web.current.aov]));
 
 // 2. Preview sends nothing; recipients are the two test addresses only.
 const pv = await call({ channel: "flipkart", ...W, action: "preview" });
 check("preview sends no mail", sent.length === 0);
 check("test recipients = kaviyapriyabarm@gmail.com, akshaya.v@b-arm.com only", JSON.stringify(pv.to) === '["kaviyapriyabarm@gmail.com","akshaya.v@b-arm.com"]' && pv.cc.length === 0, JSON.stringify(pv.to));
 check("test subject is marked [TEST]", pv.subject === "[TEST] B-ARM Flipkart Weekly Sales Report — 23.11.2026 to 29.11.2026", pv.subject);
-check("mail body carries the TEST banner and the figures", pv.html.includes("TEST MAIL") && pv.html.includes("₹5,200") && pv.html.includes("23.11.2026"));
+check("mail body carries the TEST banner and the figures", pv.html.includes("TEST MAIL") && pv.html.includes("₹6,000") && pv.html.includes("23.11.2026"));
 const bodyTo = await call({ channel: "flipkart", ...W, action: "preview", to: "attacker@example.com" });
 check("a recipient passed in the request is ignored", !JSON.stringify(bodyTo.to).includes("attacker"));
 

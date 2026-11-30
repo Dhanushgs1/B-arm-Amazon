@@ -2,6 +2,7 @@ import { fetchAllRows } from "@/lib/amazonReportShared";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import type { UploadReportType } from "@/lib/amazonReportUpload";
 import { parseFkReturnDate } from "@/lib/flipkartReturnRules";
+import { fillMissingFkDays } from "@/lib/flipkartOrderRules";
 import { misPurchaseDateToUtcIso, istDateOf } from "@/lib/amazonOrderTimeRules";
 
 // Adapters for the 6 report tables the client moved from this app's own
@@ -478,7 +479,25 @@ export async function fetchMisFkOrders(apply: ApplyFn): Promise<ReturnType<typeo
   // order_date is the same field name and timeline raw and mapped — still a
   // 1-day margin since callers may pass a bare date while the raw column
   // carries a full timestamp.
-  return fetchMisDateFiltered("fk_orders", "order_date", "order_date", 1, apply, mapMisFkOrderRow);
+  const rows = await fetchMisDateFiltered("fk_orders", "order_date", "order_date", 1, apply, mapMisFkOrderRow);
+  // Days the ERP feed has no order lines for at all (27–29 Nov 2026 when checked) are filled from the
+  // seller's daily Flipkart upload — never a day or an order line fk_orders already has
+  // (fillMissingFkDays in flipkartOrderRules.ts). Filled rows carry raw.source = "daily_upload".
+  const { start, end } = peekDateBound(apply, "order_date");
+  if (!start || !end) return rows;
+  const s = start.slice(0, 10), e = end.slice(0, 10);
+  const daily = await fetchAllRows("barm_daily_fk_orders", (q) => q.gte("report_date", s).lte("report_date", e), ["report_date", "id"]).catch(() => []);
+  return fillMissingFkDays(rows, daily as RawRow[], s, e, (d) => ({
+    ...mapMisFkOrderRow({}),
+    order_item_id: d.order_item_id,
+    order_id: d.order_id,
+    order_date: d.order_date,
+    order_datetime: null,
+    order_item_status: d.order_item_status,
+    sku: d.sku,
+    quantity: d.quantity,
+    raw: { created_at: d.created_at, source: "daily_upload" },
+  })).rows;
 }
 
 export async function fetchMisFkReturns(apply: ApplyFn): Promise<ReturnType<typeof mapMisFkReturnRow>[]> {

@@ -31,7 +31,7 @@ got["Amazon GSB01 this week Total Sales (FBA return, no orders in either week)"]
 
 const cs = await L("channelSummary");
 const fk = await cs.fetchFlipkartOrderSummary(TW.start, TW.end);
-got["Flipkart this week units (lines loaded 3x; 2 cancelled later; partial return 2+1)"] = fk.current.units;
+got["Flipkart this week units (lines loaded 3x; 2 cancelled later; partial return 2+1; 28 Nov filled from daily upload)"] = fk.current.units;
 got["Flipkart this week distinct orders"] = fk.current.orders;
 got["Flipkart this week sales (₹400 listing × units)"] = fk.current.sales;
 got["Flipkart this week returns (3 returns, 3 date formats, 1 loaded twice)"] = fk.current.allReturns;
@@ -46,7 +46,8 @@ got["Meesho this week units (2 cancelled; stale copy loaded later)"] = ms.curren
 got["Meesho this week gross sales"] = ms.current.sales;
 
 const web = await cs.fetchBarmSummary("2026-10-23", "2026-10-29");
-got["Website 23-29 Oct units (Shopify from 23 Oct)"] = web.current.units;
+got["Website 23-29 Oct units (Shopify live; cancelled/voided and uploaded files ignored)"] = web.current.units;
+got["Website 23-29 Oct orders (Shopify order numbers)"] = web.current.orders;
 got["Website 23-29 Oct sales"] = web.current.sales;
 got["Website 16-22 Oct sales (WooCommerce history — must not change)"] = web.previous.sales;
 
@@ -63,16 +64,17 @@ const want = {
   "Amazon SCG-B-2 this week units (order at 01:30 IST 23 Nov, stored with +00:00)": 1,
   "Amazon SCG-B-3 this week Total Sales (return, no orders this week)": -1000,
   "Amazon GSB01 this week Total Sales (FBA return, no orders in either week)": -300,
-  "Flipkart this week units (lines loaded 3x; 2 cancelled later; partial return 2+1)": 13,
-  "Flipkart this week distinct orders": 7,
-  "Flipkart this week sales (₹400 listing × units)": 5200,
+  "Flipkart this week units (lines loaded 3x; 2 cancelled later; partial return 2+1; 28 Nov filled from daily upload)": 15,
+  "Flipkart this week distinct orders": 9,
+  "Flipkart this week sales (₹400 listing × units)": 6000,
   "Flipkart this week returns (3 returns, 3 date formats, 1 loaded twice)": 3,
   "Flipkart last week units (clean data — must not change)": 5,
-  "Flipkart weekly AOV text": "₹743",
+  "Flipkart weekly AOV text": "₹667",
   "Meesho this week units (2 cancelled; stale copy loaded later)": 5,
   "Meesho this week gross sales": 1750,
-  "Website 23-29 Oct units (Shopify from 23 Oct)": 14,
+  "Website 23-29 Oct units (Shopify live; cancelled/voided and uploaded files ignored)": 14,
   "Website 23-29 Oct sales": 37786,
+  "Website 23-29 Oct orders (Shopify order numbers)": 7,
   "Website 16-22 Oct sales (WooCommerce history — must not change)": 13495,
   "Search Term mail on 31 Oct (month not over)": "Sep 2026",
   "Search Term mail on 3 Nov": "Oct 2026",

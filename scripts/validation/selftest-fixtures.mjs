@@ -42,6 +42,11 @@ for (let i = 0; i < 2; i++) { fk(`C${i}`, `CO${i}`, "2026-11-25", "APPROVED", 1,
 fk("P1", "PO1", "2026-11-23", "SHIPPED", 3, "2026-11-24 12:00:00+00");
 fk("P1", "PO1", "2026-11-23", "RETURNED", 2, "2026-11-29 12:00:00+00");
 fk("P1", "PO1", "2026-11-23", "DELIVERED", 1, "2026-11-29 12:00:00+00");
+// 28 Nov is missing from fk_orders: the daily upload's two lines fill it. Its 24 Nov line is ignored
+// (fk_orders covers 24 Nov).
+add("barm_daily_fk_orders", { order_item_id: "OI:D1", order_id: "OD:DO1", report_date: "2026-11-28", order_status: "DELIVERED", sku: "SKU:SCG-B-1", quantity: 1, created_at: "2026-11-29T05:00:00+00:00" });
+add("barm_daily_fk_orders", { order_item_id: "OI:D2", order_id: "OD:DO2", report_date: "2026-11-28", order_status: "SHIPPED", sku: "SKU:SCG-B-1", quantity: 1, created_at: "2026-11-29T05:00:00+00:00" });
+add("barm_daily_fk_orders", { order_item_id: "OI:D3", order_id: "OD:DO3", report_date: "2026-11-24", order_status: "DELIVERED", sku: "SKU:SCG-B-1", quantity: 5, created_at: "2026-11-29T05:00:00+00:00" });
 add("barm_flipkart_listings", { seller_sku_id: "SCG-B-1", selling_price: 400, product_title: "Gluco spark", stock_count: 100 });
 // fk_returns: 3 returns this week in three date formats; one of them loaded twice.
 const fr = (rid, oi, date, created) => add("fk_returns", { "Return ID": rid, "Order Item ID": oi, "Order ID": "OD:X", SKU: "SCG-B-1", Quantity: "1", "Return Requested Date": date, "Return Type": "customer_return", created_at: created });
@@ -58,10 +63,18 @@ for (let i = 0; i < 5; i++) ms("DELIVERED", `M${i}_1`, "2026-11-24", "2026-11-28
 // cancellation) is loaded on 28 Nov and still says READY_TO_SHIP.
 for (let i = 0; i < 2; i++) { md("CANCELLED", `X${i}_1`, "2026-11-25", "2026-11-27T05:00:00.000+00:00"); ms("READY_TO_SHIP", `X${i}_1`, "2026-11-25", "2026-11-28 09:00:00+00"); }
 
-// ── WEBSITE: WooCommerce until 22 Oct, Shopify from 23 Oct ──
+// ── WEBSITE: WooCommerce (history) + Shopify live orders (barm_shopify_order_lines_live) ──
 const woo = (num, ddmmyyyy, sku, name, qty, total) => add("barm_online_orders", { "Order Number": num, "Order Date": `${ddmmyyyy} 11:00:00`, "Order Status": "Received", SKU: sku, "Item Name": name, Quantity: String(qty), "Order Total Amount": String(total), "created at": "2026-10-30T00:00:00Z" });
 ["16", "17", "18", "19", "20"].forEach((d, i) => woo(`W${i}`, `${d}-10-2026`, "SCG-B-1", "Postpartum Kit", 1, 2699));
-woo("W9", "24-10-2026", "SCG-B-1", "Postpartum Kit", 1, 2699); // straggler on the old site after the move
-for (const d of days("2026-10-23", "2026-10-29")) add("barm_daily_google_orders", { invoice: `SHOPIFY-${d}-Postpartum kit`, order_date: d, product_name: "Postpartum kit", quantity: 2, price: 2699 });
+let shop = 0;
+const shopify = (day, over = {}) => add("barm_shopify_order_lines_live", {
+  order_gid: `gid://shopify/Order/${++shop}`, order_created_at: `${day} 06:00:00+00`, is_test: false, cancelled_at: null, financial_status: "paid",
+  sku: "", title: "Postpartum kit", quantity: 2, refunded_quantity: 0, line_total: 5398, ...over,
+});
+for (const d of days("2026-10-23", "2026-10-29")) shopify(d); // one 2-unit order a day, no SKU → mapped to SCG-B-1 by name
+shopify("2026-10-25", { cancelled_at: "2026-10-26 10:00:00+00" }); // cancelled — must not count
+shopify("2026-10-26", { financial_status: "voided", cancelled_at: "2026-10-26 12:00:00+00", line_total: 0 }); // voided — must not count
+// Uploaded Shopify file rows are NOT a source any more — must be ignored.
+add("barm_daily_google_orders", { invoice: "SHOPIFY-2026-10-23-Postpartum kit", order_date: "2026-10-23", product_name: "Postpartum kit", quantity: 99, price: 2699 });
 
 export const tables = T;

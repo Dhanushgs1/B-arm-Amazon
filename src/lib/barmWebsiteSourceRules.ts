@@ -1,62 +1,69 @@
-// Pure rules for which source the BARM website's sales come from — dependency-free so node --test
-// can run them.
+// Pure rules for the BARM website's sales sources — dependency-free so node --test can run them.
 //
-// The website moved from WooCommerce to Shopify. WooCommerce orders are in barm_online_orders (filled
-// outside this app); since 24 Oct 2026 the seller uploads Shopify's daily "Total sales by product"
-// export instead, which the Google/Website upload card saves into barm_daily_google_orders with
-// invoice keys "SHOPIFY-<date>-<product title>" (barmOfflineOrderRules.ts). The BARM Overview and
-// BARM Weekly Sales Report still read only barm_online_orders, so every day after the move read 0.
+// The website moved from WooCommerce to Shopify. WooCommerce orders are in barm_online_orders (they
+// stop on 21 Sep 2026). Shopify orders arrive LIVE through Shopify's webhooks into
+// barm_shopify_orders_v2, read through the view barm_shopify_order_lines_live (test orders removed):
+// one row per order line, from 17 Sep 2026, updated on every create / update / cancel event.
 //
-// Rule: the cut-over day is the first day any Shopify file covers. Before it, WooCommerce (history,
-// unchanged); from it on, Shopify only — so a day is never counted from both sources.
+// Rule (user, 30 Nov 2026: "use the live table only"): every WooCommerce order (history) plus every
+// live Shopify order. The two stores never share an order number (Woo 29xxx, Shopify #10xx), and both
+// took orders on 17–21 Sep, so nothing is dropped and nothing is counted twice. The uploaded Shopify
+// "Total sales by product" files (barm_daily_google_orders, invoice SHOPIFY-…) are NOT used.
 
 import { productMatchKey } from "./productNameMatch.ts";
 
 export interface ShopifyLine {
-  order_date: string;
+  order_id: string;
+  order_date: string; // IST calendar day the order was placed
+  sku: string;        // cleaned; "" when Shopify has none
   title: string;
-  quantity: number;
-  /** Shopify "Total sales" for the line (tax-inclusive, after discounts) — price × quantity. */
-  sales: number;
+  quantity: number;   // units still sold: quantity − refunded quantity
+  sales: number;      // Shopify line total (tax-inclusive, after line discounts, without shipping)
 }
 
 const num = (v: unknown) => {
   const n = Number(String(v ?? "").replace(/[^0-9.-]/g, ""));
   return Number.isFinite(n) ? n : 0;
 };
+// Shopify SKUs sometimes carry invisible marks (a left-to-right mark was seen on "‎B-VD-PLAS-TPE").
+const cleanSku = (v: unknown) => String(v ?? "").replace(/[​-‏‪-‮⁠﻿]/g, "").trim();
 
-/** barm_daily_google_orders rows that came from a Shopify file, as lines. */
+/** IST calendar day of a timestamp ("2026-10-12 18:45:00+00" or ISO). */
+function istDay(ts: unknown): string | null {
+  const s = String(ts ?? "").trim().replace(" ", "T").replace(/([+-]\d{2})$/, "$1:00");
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? new Date(ms + 330 * 60_000).toISOString().slice(0, 10) : null;
+}
+
+/** Live Shopify order lines that count as sales: not test, not cancelled, not voided, with units left
+ *  after refunds. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function shopifyLinesFrom(rows: any[]): ShopifyLine[] {
+export function shopifyLiveLines(rows: any[]): ShopifyLine[] {
   const out: ShopifyLine[] = [];
   for (const r of rows) {
-    if (!String(r?.invoice ?? "").startsWith("SHOPIFY-")) continue;
-    const order_date = String(r.order_date ?? "").slice(0, 10);
-    const quantity = Math.round(num(r.quantity));
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(order_date) || quantity <= 0) continue;
-    out.push({ order_date, title: String(r.product_name ?? "").trim(), quantity, sales: quantity * num(r.price) });
+    if (r?.is_test === true) continue;
+    if (r?.cancelled_at) continue;
+    if (String(r?.financial_status ?? "").toLowerCase() === "voided") continue;
+    const order_date = istDay(r?.order_created_at);
+    const quantity = Math.max(0, Math.round(num(r?.quantity) - num(r?.refunded_quantity)));
+    if (!order_date || quantity <= 0) continue;
+    const fullQty = Math.max(1, num(r?.quantity));
+    out.push({
+      order_id: `shopify:${String(r?.order_gid ?? r?.shopify_order_id ?? "")}`,
+      order_date,
+      sku: cleanSku(r?.sku),
+      title: String(r?.title ?? "").trim(),
+      quantity,
+      // line_total covers the full quantity; a partly refunded line keeps the share still sold.
+      sales: (num(r?.line_total) * quantity) / fullQty,
+    });
   }
   return out;
 }
 
-/** First day a Shopify file covers, or null when there is none yet. */
-export function shopifyCutover(lines: ShopifyLine[]): string | null {
-  let min: string | null = null;
-  for (const l of lines) if (!min || l.order_date < min) min = l.order_date;
-  return min;
-}
-
-/** WooCommerce orders before the cut-over (all of them when there is no Shopify data); the count of
- *  WooCommerce orders on/after it, which are left out because Shopify covers those days. */
-export function wooBeforeCutover<T extends { order_date: string }>(orders: T[], cutover: string | null): { kept: T[]; droppedAfterCutover: number } {
-  if (!cutover) return { kept: orders, droppedAfterCutover: 0 };
-  const kept = orders.filter((o) => o.order_date < cutover);
-  return { kept, droppedAfterCutover: orders.length - kept.length };
-}
-
 /** Shopify product title → the SKU WooCommerce history knew it by (by name, ignoring case/spacing/
- *  punctuation only), so a product's row continues across the cut-over and week-on-week growth
- *  compares like with like. A title matching two different SKUs, or none, keeps the title. */
+ *  punctuation only), for a Shopify line that has no SKU. A title matching two different SKUs, or
+ *  none, keeps the title. */
 export function skuIndexFromWoo(lines: { sku: string; name: string }[]): (title: string) => string | null {
   const byKey = new Map<string, Set<string>>();
   for (const l of lines) {

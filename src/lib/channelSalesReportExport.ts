@@ -39,8 +39,8 @@ export const METHOD_NOTES: Record<SalesChannel, string[]> = {
     "Units = quantity, cancelled excluded. Gross Sales = Quantity × Supplier Listed Price (incl. GST + commission). Net Units = Units − All Returns (floored at 0 per product); Net Sales = Price × Net Units.",
   ],
   website: [
-    "Source: Shopify 'Total sales by product' uploads from the first Shopify day on; WooCommerce (barm_online_orders) for the days before. A day is never read from both.",
-    "Shopify days: Sales = Shopify 'Total sales' (tax-inclusive, after discounts, without shipping), and the export has no order numbers, so Orders and AOV cover WooCommerce days only. WooCommerce days: Sales = Order Total Amount once per order (includes shipping).",
+    "Source: WooCommerce orders (barm_online_orders — history, up to 21 Sep 2026) plus Shopify orders LIVE from Shopify's webhooks (barm_shopify_order_lines_live, from 17 Sep 2026). The two stores never share an order, so both are counted in full. Uploaded Shopify files are not used.",
+    "Shopify: Units = quantity minus refunded units; cancelled, voided and test orders excluded; Sales = line total (tax-inclusive, after discounts, without shipping). WooCommerce: only 'Received' orders; Sales = Order Total Amount once per order (includes shipping).",
     "Returns are not tracked for the website, so Net = Gross.",
   ],
 };
