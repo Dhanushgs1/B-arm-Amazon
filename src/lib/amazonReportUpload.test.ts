@@ -324,3 +324,60 @@ test("price listing: an export with no price column at all stores every price em
   assert.equal(fake.rowsOf(PRICE)[0].price, null);
   assert.equal(fake.rowsOf(PRICE)[0].mrp, 500);
 });
+
+// ── Slow-database retries for every upload card (30 Nov 2026) ───────────────────────────────────────
+// The weekly SP upload (22,838 rows ≈ 77 saves) stopped on the first save that hit the statement timeout.
+// Upserts are idempotent, so any failed save is retried; a plain insert is retried only after a statement
+// timeout (Postgres rolled it back), never after a lost response that may have stored the rows.
+
+test("SP upload: a save that times out twice is retried and the upload succeeds", async () => {
+  let failures = 2;
+  fake.faults.push((c) => (c.op === "upsert" && c.table === SP && failures-- > 0 ? TIMEOUT : null));
+  await upSp([line("2026-11-20", "A", 1), line("2026-11-21", "B", 2)]);
+  assert.equal(fake.rowsOf(SP).length, 2);
+});
+
+test("SP upload: a timeout on a later chunk is retried, earlier chunks are not re-sent", async () => {
+  const lines: SpLine[] = [];
+  for (let i = 0; i < 650; i++) lines.push(line("2026-11-20", `S${i}`, 1));
+  let n = 0;
+  let failedOnce = false;
+  fake.faults.push((c) => {
+    if (c.op !== "upsert" || c.table !== SP) return null;
+    n++;
+    if (n === 2 && !failedOnce) { failedOnce = true; return TIMEOUT; }
+    return null;
+  });
+  await upSp(lines);
+  assert.equal(fake.rowsOf(SP).length, 650);
+  assert.equal(n, 4, "3 chunks + 1 retry");
+});
+
+test("SP upload: a save that keeps timing out says how far it got and that re-uploading is safe", async () => {
+  const lines: SpLine[] = [];
+  for (let i = 0; i < 650; i++) lines.push(line("2026-11-20", `S${i}`, 1));
+  let n = 0;
+  fake.faults.push((c) => (c.op === "upsert" && c.table === SP && ++n > 1 ? TIMEOUT : null));
+  await assert.rejects(upSp(lines), /300 of 650 rows saved.*Upload the same file again/);
+});
+
+test("SP upload: a lost response is retried without duplicates", async () => {
+  let lost = 1;
+  fake.faults.push((c) => (c.op === "upsert" && c.table === SP && lost-- > 0 ? "LOST: Failed to fetch" : null));
+  await upSp([line("2026-11-20", "A", 1)]);
+  assert.equal(fake.rowsOf(SP).length, 1);
+});
+
+test("price snapshot: an insert that hits the statement timeout is retried", async () => {
+  let failures = 1;
+  fake.faults.push((c) => (c.op === "insert" && c.table === PRICE && failures-- > 0 ? TIMEOUT : null));
+  await upload.uploadParsedRows("price_listing", [listingRow("A", "100", "200"), listingRow("B", "150", "250")], "listing.txt");
+  assert.equal(fake.rowsOf(PRICE).length, 2);
+});
+
+test("price snapshot: an insert whose response was lost is NOT retried (it may already be stored)", async () => {
+  let lost = 1;
+  fake.faults.push((c) => (c.op === "insert" && c.table === PRICE && lost-- > 0 ? "LOST: Failed to fetch" : null));
+  await assert.rejects(upload.uploadParsedRows("price_listing", [listingRow("A", "100", "200")], "listing.txt"));
+  assert.equal(fake.rowsOf(PRICE).length, 1, "stored once, not twice");
+});

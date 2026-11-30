@@ -626,10 +626,16 @@ export async function upsertInChunks(
   onConflict: string,
   chunkSize = 300
 ): Promise<void> {
+  // Each chunk is retried with backoff (an upsert on the key is idempotent, so a retry after a lost
+  // response stores nothing twice). On final failure the message says how far it got.
   for (let i = 0; i < rows.length; i += chunkSize) {
     const chunk = rows.slice(i, i + chunkSize);
-    const { error } = await supabasePublic.from(table).upsert(chunk, { onConflict });
-    if (error) throw new Error(`Upsert into ${table} failed: ${error.message}`);
+    try {
+      await runWithRetry(`Upsert into ${table}`, () => supabasePublic.from(table).upsert(chunk, { onConflict }));
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      throw new Error(`${why}. ${i} of ${rows.length} rows saved. Upload the same file again to finish — nothing will be duplicated.`);
+    }
   }
 }
 
@@ -639,32 +645,49 @@ async function insertInChunks(
   rows: any[],
   chunkSize = 300
 ): Promise<void> {
+  // A plain insert is retried only after a statement timeout: Postgres rolled that statement back, so
+  // nothing was stored. Any other error (e.g. a lost response) may already have stored the rows.
   for (let i = 0; i < rows.length; i += chunkSize) {
     const chunk = rows.slice(i, i + chunkSize);
-    const { error } = await supabasePublic.from(table).insert(chunk);
-    if (error) throw new Error(`Insert into ${table} failed: ${error.message}`);
+    await runWithRetry(`Insert into ${table}`, () => supabasePublic.from(table).insert(chunk), isStatementTimeout);
   }
 }
 
-/** Retry pause for replaceDaysWriteFirst; tests set it to 0. */
-export const dayWriteOptions = { retryDelayMs: 1000, attempts: 3 };
+/**
+ * Retry policy for every upload write. Backoff doubles each try (1s, 2s, 4s, 8s), so 5 attempts ride out
+ * ~15 s of a slow database (the anon role's statement timeout is 10 s). Tests set retryDelayMs to 0.
+ */
+export const dayWriteOptions = { retryDelayMs: 1000, attempts: 5 };
 
-type DbResult = { data?: unknown; error: { message: string } | null };
+type DbResult = { data?: unknown; error: { message: string; code?: string } | null };
 
-// One statement, retried on any error. Safe because every statement replaceDaysWriteFirst sends is
-// idempotent: an id select, an upsert on the natural key, a delete by id list.
-async function runWithRetry(what: string, run: () => PromiseLike<DbResult>): Promise<unknown> {
+/** Postgres "canceling statement due to statement timeout" (SQLSTATE 57014): the statement was rolled back. */
+export function isStatementTimeout(message: string, code?: string): boolean {
+  return code === "57014" || /statement timeout/i.test(message);
+}
+
+// One statement, retried with exponential backoff. By default any error is retried, which is safe for the
+// idempotent statements (id select, upsert on the natural key, delete by id list); pass `retryable` to
+// narrow it for statements that are not idempotent.
+async function runWithRetry(
+  what: string,
+  run: () => PromiseLike<DbResult>,
+  retryable: (message: string, code?: string) => boolean = () => true
+): Promise<unknown> {
   let last = "";
   for (let attempt = 1; attempt <= dayWriteOptions.attempts; attempt++) {
+    let code: string | undefined;
     try {
       const { data, error } = await run();
       if (!error) return data;
       last = error.message;
+      code = error.code;
     } catch (e) {
       last = e instanceof Error ? e.message : String(e);
     }
+    if (!retryable(last, code)) throw new Error(`${what} failed: ${last}`);
     if (attempt < dayWriteOptions.attempts && dayWriteOptions.retryDelayMs > 0) {
-      await new Promise((r) => setTimeout(r, dayWriteOptions.retryDelayMs * attempt));
+      await new Promise((r) => setTimeout(r, dayWriteOptions.retryDelayMs * 2 ** (attempt - 1)));
     }
   }
   throw new Error(`${what} failed after ${dayWriteOptions.attempts} tries: ${last}`);
