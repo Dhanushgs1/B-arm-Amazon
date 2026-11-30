@@ -28,6 +28,9 @@ const transporter = nodemailer.createTransport({
 const CHANNELS: { key: string; label: string }[] = [
   { key: "amazon", label: "Amazon" },
   { key: "flipkart", label: "Flipkart" },
+  // Only the Weekly / Monthly Sales Report (channel-sales-report.ts) passes these two.
+  { key: "meesho", label: "Meesho" },
+  { key: "website", label: "Website" },
 ];
 
 function channelBar(active = "amazon") {

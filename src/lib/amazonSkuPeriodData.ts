@@ -394,7 +394,8 @@ export async function loadAmazonSkuPeriodData(opts: {
         listingPrice: catalogPriceBySku.get(sku),
       });
       const { totalOrders, price, totalSales } = periodFigures(raw, fallbackPrice);
-      p.periods[pd.label] = { orders: raw.orders, allReturns: raw.allReturns, returns: raw.returns, totalOrders, price, totalSales };
+      // grossSales: the order value before returns (only the Weekly / Monthly Sales Report reads it).
+      p.periods[pd.label] = { orders: raw.orders, allReturns: raw.allReturns, returns: raw.returns, totalOrders, price, totalSales, grossSales: raw.totalSales };
       p.grandTotalSales += totalSales;
     });
   });

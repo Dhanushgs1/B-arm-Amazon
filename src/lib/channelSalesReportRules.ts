@@ -1,0 +1,159 @@
+// Pure rules for the Weekly / Monthly Sales Report that every marketplace's Download page offers
+// (Amazon, Flipkart, Meesho, Website) — one format for all four. Dependency-free so node --test can
+// run them. The workbook is built in channelSalesReportExport.ts, the data comes from each
+// marketplace's own per-SKU loader, and /api/channel-sales-report downloads or mails it.
+
+export type SalesChannel = "amazon" | "flipkart" | "meesho" | "website";
+export type ReportPeriod = "weekly" | "monthly";
+
+export const CHANNEL_LABEL: Record<SalesChannel, string> = {
+  amazon: "Amazon",
+  flipkart: "Flipkart",
+  meesho: "Meesho",
+  website: "Website",
+};
+
+export const SALES_CHANNELS: SalesChannel[] = ["amazon", "flipkart", "meesho", "website"];
+
+/** Proposed test recipients (the user's choice, 30 Nov 2026). "Send test mail" goes ONLY to these. */
+export const TEST_RECIPIENTS = ["kaviyapriyabarm@gmail.com", "akshaya.v@b-arm.com"];
+
+export interface ReportWindow { label: string; start: string; end: string }
+export interface ReportWindows {
+  period: ReportPeriod;
+  current: ReportWindow;
+  previous: ReportWindow;
+  /** The current window reaches past yesterday (IST) — its last days have no complete data yet. */
+  partialCurrent: boolean;
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const DAY = 86_400_000;
+const addDays = (d: string, n: number) => new Date(Date.parse(`${d}T00:00:00Z`) + n * DAY).toISOString().slice(0, 10);
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+export const dot = (iso: string) => `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}`;
+
+/** Today's date in IST. */
+export function istToday(now: Date = new Date()): string {
+  return new Date(now.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+}
+
+function monthWindow(y: number, m: number): ReportWindow {
+  const end = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10); // m is 1-based
+  return { label: `${MONTHS[m - 1]} ${y}`, start: `${y}-${pad(m)}-01`, end };
+}
+
+/**
+ * The two windows a report compares.
+ *  - weekly: the 7 days ending `endDate` (default IST yesterday) vs the 7 days before — the same
+ *    windows as the existing Weekly Sales Reports.
+ *  - monthly: calendar month `month` ("YYYY-MM"; default the last complete month) vs the month before.
+ */
+export function reportWindows(period: ReportPeriod, opts: { endDate?: string; month?: string; today?: string } = {}): ReportWindows {
+  const today = opts.today || istToday();
+  const yesterday = addDays(today, -1);
+  if (period === "weekly") {
+    const end = opts.endDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.endDate) ? opts.endDate : yesterday;
+    const current = { start: addDays(end, -6), end, label: "" };
+    const previous = { start: addDays(end, -13), end: addDays(end, -7), label: "" };
+    current.label = `${dot(current.start)}-${dot(current.end)}`;
+    previous.label = `${dot(previous.start)}-${dot(previous.end)}`;
+    return { period, current, previous, partialCurrent: end > yesterday };
+  }
+  let y: number, m: number;
+  const mm = /^(\d{4})-(\d{2})$/.exec(opts.month || "");
+  if (mm && Number(mm[2]) >= 1 && Number(mm[2]) <= 12) { y = Number(mm[1]); m = Number(mm[2]); }
+  else {
+    // Last complete month: the month before the one yesterday falls in, unless yesterday was its last day.
+    const ty = Number(today.slice(0, 4)), tm = Number(today.slice(5, 7));
+    y = tm === 1 ? ty - 1 : ty; m = tm === 1 ? 12 : tm - 1;
+  }
+  const current = monthWindow(y, m);
+  const previous = monthWindow(m === 1 ? y - 1 : y, m === 1 ? 12 : m - 1);
+  return { period, current, previous, partialCurrent: current.end > yesterday };
+}
+
+/** Minimal per-SKU data every marketplace loader returns (WeeklySkuPeriodData's shape). */
+export interface PeriodStatLike {
+  orders: number; allReturns: number; returns: number; totalOrders: number; price: number; totalSales: number; grossSales?: number;
+}
+export interface SkuRowLike { sku: string; name: string; periods: Record<string, PeriodStatLike | undefined> }
+
+export interface PeriodSummary {
+  units: number;
+  orders: number;
+  allReturns: number;
+  customerReturns: number;
+  netUnits: number;
+  grossSales: number;
+  netSales: number;
+  /** Gross sales ÷ distinct orders, both over the same rows (0 when no order numbers). */
+  aov: number;
+}
+
+/** Gross sales of one SKU-period: the loader's own gross figure, else Price × units ordered. */
+export const grossOf = (s: PeriodStatLike | undefined) => (s ? (typeof s.grossSales === "number" ? s.grossSales : s.price * s.orders) : 0);
+
+/** Totals for one window over the rows the report shows. Orders are DISTINCT order numbers across
+ *  all SKUs (an order holding two SKUs is one order). */
+export function summarizePeriod(rows: SkuRowLike[], orderIdsBySkuPeriod: Map<string, Set<string>>, label: string): PeriodSummary {
+  const ids = new Set<string>();
+  const t: PeriodSummary = { units: 0, orders: 0, allReturns: 0, customerReturns: 0, netUnits: 0, grossSales: 0, netSales: 0, aov: 0 };
+  for (const r of rows) {
+    const s = r.periods[label];
+    orderIdsBySkuPeriod.get(`${r.sku}|${label}`)?.forEach((id) => ids.add(id));
+    if (!s) continue;
+    t.units += s.orders;
+    t.allReturns += s.allReturns;
+    t.customerReturns += s.returns;
+    t.netUnits += s.totalOrders;
+    t.grossSales += grossOf(s);
+    t.netSales += s.totalSales;
+  }
+  t.orders = ids.size;
+  t.aov = t.orders > 0 ? t.grossSales / t.orders : 0;
+  return t;
+}
+
+/** Fractional change (0.25 = +25%), or null when there is nothing to compare against. */
+export function change(prev: number, cur: number): number | null {
+  if (!prev) return null;
+  return (cur - prev) / Math.abs(prev);
+}
+
+export function reportTitle(channel: SalesChannel, period: ReportPeriod): string {
+  return `${CHANNEL_LABEL[channel]} ${period === "weekly" ? "Weekly" : "Monthly"} Sales Report`;
+}
+
+/** Mail subject — also the duplicate-send key together with the recipients. */
+export function reportSubject(channel: SalesChannel, w: ReportWindows, accountName: string, test: boolean): string {
+  const span = w.period === "weekly" ? `${dot(w.current.start)} to ${dot(w.current.end)}` : w.current.label;
+  return `${test ? "[TEST] " : ""}${accountName} ${reportTitle(channel, w.period)} — ${span}${w.partialCurrent ? " (so far)" : ""}`;
+}
+
+export function reportFilename(channel: SalesChannel, w: ReportWindows): string {
+  return `${CHANNEL_LABEL[channel]}_${w.period === "weekly" ? "Weekly" : "Monthly"}_Sales_Report_${w.current.start}_to_${w.current.end}.xlsx`;
+}
+
+/** Recipient lists compared as sets, case and spacing ignored. */
+export function normalizeRecipients(v: string | string[] | undefined | null): string {
+  const list = (Array.isArray(v) ? v : String(v ?? "").split(/[,;]/)).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return [...new Set(list)].sort().join(",");
+}
+
+export interface MailLogRow { subject?: string | null; to_addr?: string | null; cc_addr?: string | null; status?: string | null; created_at?: string | null }
+
+/** An earlier send of the SAME report (same subject) to the SAME recipients within `hours`, that
+ *  went out or is still going out — the duplicate a second Send would repeat. */
+export function findDuplicateSend(log: MailLogRow[], send: { subject: string; to: string | string[]; cc?: string | string[] }, now: Date = new Date(), hours = 24): MailLogRow | null {
+  const to = normalizeRecipients(send.to), cc = normalizeRecipients(send.cc);
+  const since = now.getTime() - hours * 3_600_000;
+  for (const r of log) {
+    if (r.subject !== send.subject) continue;
+    if (!["sent", "queued"].includes(String(r.status))) continue;
+    if (normalizeRecipients(r.to_addr) !== to || normalizeRecipients(r.cc_addr) !== cc) continue;
+    const at = Date.parse(String(r.created_at ?? "").replace(" ", "T").replace(/(T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?[+-]\d{2})$/, "$1:00"));
+    if (Number.isFinite(at) && at >= since) return r;
+  }
+  return null;
+}

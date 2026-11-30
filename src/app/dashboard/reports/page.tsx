@@ -1,5 +1,6 @@
 "use client";
 
+import { ChannelSalesReportCard } from "@/components/ChannelSalesReportCard";
 import { useState, useEffect, useCallback } from "react";
 import { useDashboard } from "@/lib/DashboardContext";
 import { BarChart3, FileSpreadsheet, Download, FileText, CheckCircle2, Loader2, RotateCcw, Send } from "lucide-react";
@@ -511,6 +512,9 @@ export default function ReportsPage() {
           {account?.name} · Download and export analytics reports
         </p>
       </div>
+
+      {/* Weekly & Monthly Sales Report — B-ARM data only (the barm_* / MIS tables), so not on the Lkn account. */}
+      {keySlot === "B" && <ChannelSalesReportCard channel="amazon" />}
 
       <div className="glass rounded-2xl border border-border p-6 shadow-sm">
         <h3 className="font-bold text-sm mb-1 flex items-center gap-2">

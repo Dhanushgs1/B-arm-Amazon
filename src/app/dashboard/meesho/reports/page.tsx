@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import { Download, Loader2 } from "lucide-react";
 import { useDashboard } from "@/lib/DashboardContext";
+import { ChannelSalesReportCard } from "@/components/ChannelSalesReportCard";
 import {
   fetchAllMeeshoReportDataInfo,
   MS_REPORT_LABEL,
@@ -51,6 +52,8 @@ export default function MeeshoReportsPage() {
         <h1 className="text-2xl font-bold tracking-tight mb-0.5">Download</h1>
         <p className="text-muted-foreground text-sm">Meesho · Download and export analytics reports</p>
       </div>
+
+      <ChannelSalesReportCard channel="meesho" />
 
       <div className="glass rounded-2xl border border-border p-6 shadow-sm">
         <h3 className="font-bold text-sm mb-1">Meesho Weekly Sales Report (SKU-wise)</h3>

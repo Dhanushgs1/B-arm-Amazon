@@ -23,6 +23,19 @@ git worktree add ../before 95eec79 && ln -s $PWD/node_modules ../before/node_mod
 APP_ROOT=$PWD/../before node --no-warnings --import ./scripts/validation/register.mjs scripts/validation/selftest.mjs
 ```
 
+## 1b. Weekly / Monthly Sales Report self-test (synthetic data, no mail leaves the machine)
+
+Calls the real `/api/channel-sales-report` handler for all four marketplaces and checks the figures, the
+workbook sheets and TOTAL row, the mail preview, that test mails go only to the two test addresses, that
+the attachment equals the download, duplicate prevention, Settings recipients and the email pause switch.
+Every mail is captured by the script instead of being sent.
+
+```bash
+APP_ROOT=$PWD node --no-warnings --import ./scripts/validation/register.mjs scripts/validation/report-selftest.mjs
+```
+
+Expected: `39 passed, 0 failed`.
+
 ## 2. Real data, before vs after (Oct–Nov 2026)
 
 Needs the dashboard's own Supabase URL and anon key. Prints one CSV row per platform per week
@@ -55,5 +68,6 @@ SQL for the Supabase SQL editor.
 | --- | --- |
 | `register.mjs`, `loader-hooks.mjs`, `shim-*.mjs` | Let plain Node run the app's TypeScript with its `@/` imports |
 | `fake-db.mjs`, `selftest-fixtures.mjs`, `selftest.mjs` | The synthetic self-test |
+| `report-selftest.mjs` | The Weekly / Monthly Sales Report route self-test (mail captured, never sent) |
 | `report-figures.mjs` | Real data, read-only: weekly and monthly figures per platform |
 | `flipkart-gap-diagnostics.mjs`, `flipkart-gap-queries.sql` | Real data, read-only: the Flipkart ₹27.5L vs ₹21.3L breakdown |

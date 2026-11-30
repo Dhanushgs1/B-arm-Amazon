@@ -153,7 +153,7 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
       if (!raw) return;
       // A multi-product row's total isn't split, so it has no per-unit price (0).
       const price = !isMulti && raw.orders > 0 ? raw.totalSales / raw.orders : 0;
-      p.periods[pd.label] = { orders: raw.orders, allReturns: 0, returns: 0, totalOrders: raw.orders, price, totalSales: raw.totalSales };
+      p.periods[pd.label] = { orders: raw.orders, allReturns: 0, returns: 0, totalOrders: raw.orders, price, totalSales: raw.totalSales, grossSales: raw.totalSales };
       p.grandTotalSales += raw.totalSales;
     });
     // Display-only price backfill for a period with no orders, same as Amazon.

@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { useDashboard } from "@/lib/DashboardContext";
+import { ChannelSalesReportCard } from "@/components/ChannelSalesReportCard";
 import { Download, Loader2 } from "lucide-react";
 import { exportFlipkartHistoricalReport } from "@/lib/flipkartHistoricalReportExport";
 import { exportFlipkartWeeklySalesReport } from "@/lib/flipkartWeeklySalesExport";
@@ -86,6 +87,8 @@ export default function FlipkartReportsPage() {
         <h1 className="text-2xl font-bold tracking-tight mb-0.5">Download</h1>
         <p className="text-muted-foreground text-sm">Flipkart · Download and export analytics reports</p>
       </div>
+
+      <ChannelSalesReportCard channel="flipkart" />
 
       <div className="glass rounded-2xl border border-border p-6 shadow-sm">
         <h3 className="font-bold text-sm mb-1">Flipkart Weekly Sales Report (SKU-wise)</h3>
