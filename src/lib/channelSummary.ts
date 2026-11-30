@@ -112,7 +112,7 @@ export async function fetchBarmSummary(start: string, end: string): Promise<Chan
     previousRange: periods[0],
     dataThrough: data.dataThrough,
     returnsTracked: false,
-    note: "Website: WooCommerce orders (history, to 21 Sep 2026) plus Shopify orders live from Shopify (cancelled, voided and refunded units excluded). Shopify Sales = line total without shipping; WooCommerce Sales = Order Total Amount once per order (includes shipping). Returns are not tracked, so Net Orders = Orders.",
+    note: "Sales = Order Total Amount once per order (includes shipping). Returns are not tracked — barm_online_orders has no returns data, so Net Orders = Orders.",
   };
 }
 

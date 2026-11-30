@@ -1,7 +1,7 @@
 import * as XLSX from "xlsx-js-style";
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { fetchMisFkOrders, fetchMisFkReturns } from "@/lib/misAdapters";
-import { dedupeFkOrderLines, isFkCancelled, fkOrderIdOf, averageOrderValue } from "@/lib/flipkartOrderRules";
+import { dedupeFkOrderLines, isFkCancelled, fkOrderIdOf, averageOrderValue, fkInvoiceIndex, fkInvoiceKey } from "@/lib/flipkartOrderRules";
 import { dedupeFkReturns } from "@/lib/flipkartReturnRules";
 import { categorizeTitle, resolveProductName, CATEGORY_COLORS } from "@/lib/categoryMap";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, gstMultiplierFromTax } from "@/lib/masterProductSkuid";
@@ -9,25 +9,19 @@ import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/p
 
 // Flipkart's SKU-wise weekly report: last week vs this week, one row per SKU.
 //
-// Built from the FOUR Flipkart exports that are actually uploaded — Order
-// report, Returns report, Listings snapshot and FSN (ad) report — and
-// deliberately NOT from Earn More. That matters, because it changes what the
-// revenue column can honestly claim:
+// Built from the Flipkart Order report (ERP feed + daily-upload fill), Returns report, Listings
+// snapshot and FSN / daily ads report.
 //
-//   Flipkart's order export carries NO monetary columns at all. There is no
-//   per-order price, no line total, nothing. Only Earn More has real money on
-//   it. So "Sales (Price x Orders)" here is a COMPUTED figure: the listing
-//   price multiplied by units ordered. It is named that way in the header, on
-//   purpose — calling it "Total Sales" would read as realised revenue, and it
-//   isn't. It ignores per-order discounts, offers and settlement deductions,
-//   so it runs high against what actually landed in the bank.
+//   Sales = Flipkart's own INVOICED sales (flipkart_monthly_mis_input, Buyer Invoice Amount, Event
+//   Type "Sale"), matched to each week's non-cancelled order lines on Order ID + SKU — the same
+//   revenue figure as the Weekly/Monthly Sales Reports, the Historical report and the Overall page
+//   (user, 30 Nov 2026: Flipkart consistent with Amazon). The field keeps its old name,
+//   computedSales, so the sheets below need no change.
 //
-//   The same Price x units basis is what the Flipkart Analysis report already
-//   uses for acos, and what the seller's own workbook uses, so the two agree.
-//
-// Amazon's equivalent (weeklySalesExport.ts) CAN report true revenue because
-// Amazon's Orders export carries item_price. Don't copy this file's approach
-// there.
+//   Order lines with no invoice yet (invoices arrive monthly from the ERP) are counted in Orders
+//   but NOT valued — flagged on the Notes sheet with their listing-price value, never estimated.
+//   Price stays the listing price (used for the price-movement diagnosis), and the listing value
+//   (Price x Orders) is kept separately as listingValue.
 
 interface PeriodWindow {
   label: string;
@@ -40,7 +34,12 @@ interface PeriodStats {
   returns: number;
   totalOrders: number;
   price: number;
+  /** Invoiced sales (see header). */
   computedSales: number;
+  /** Listing price x units ordered — kept separately, not used as revenue. */
+  listingValue: number;
+  /** Units with no Flipkart invoice yet — not included in computedSales. */
+  uninvoicedUnits: number;
   adSpendTax: number;
 }
 
@@ -94,6 +93,15 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     fetchMasterSkuidMap(),
     fetchProductMarketingMap(),
   ]);
+  // Invoices can be raised in the month after the order, so the MIS input is read up to the month
+  // after the window ends.
+  const monthStart = (d: string) => `${d.slice(0, 7)}-01`;
+  const nextMonth = (d: string) => { const x = new Date(`${d.slice(0, 7)}-01T00:00:00Z`); x.setUTCMonth(x.getUTCMonth() + 1); return x.toISOString().slice(0, 10); };
+  let invoiceError: string | null = null;
+  const misInvoiceRows = await fetchAllRows("flipkart_monthly_mis_input", (q) => q.gte("mis_month", monthStart(lastWeek.start)).lte("mis_month", nextMonth(thisWeek.end)))
+    .catch((e: unknown) => { invoiceError = e instanceof Error ? e.message : String(e); return []; });
+  const invoices = fkInvoiceIndex(misInvoiceRows as Record<string, unknown>[]);
+  const invoiceMonths = [...new Set((misInvoiceRows as Record<string, unknown>[]).map((r) => String(r.mis_month ?? "").slice(0, 7)).filter(Boolean))].sort();
   const { resolveTax: resolveSkuidTax, resolveName: resolveSkuidNameRaw } = buildMasterSkuidResolver(masterSkuid);
   const { resolveName: resolveMarketingName } = buildProductMarketingResolver(productMarketing);
   // master_product_marketing is the marketing team's freshest, most current master — checked
@@ -149,6 +157,8 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   });
 
   const statsBySkuPeriod = new Map<string, Map<string, { orders: number; returns: number; adSpendTax: number }>>();
+  // Units per (order, SKU) per week — the grain the invoice data is keyed on.
+  const pairUnits = new Map<string, { sku: string; label: string; key: string; orderId: string; units: number }>();
   // Distinct Flipkart orders (order_id) per SKU per week — an order can hold several lines/units, so
   // Orders and Units are different numbers, as on the Amazon report.
   const orderIdsBySkuPeriod = new Map<string, Set<string>>();
@@ -179,6 +189,10 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     let ids = orderIdsBySkuPeriod.get(idKey);
     if (!ids) { ids = new Set(); orderIdsBySkuPeriod.set(idKey, ids); }
     ids.add(fkOrderIdOf(r));
+    const invKey = fkInvoiceKey(r.order_id, sku);
+    const pu = pairUnits.get(`${invKey}|${pd.label}`) || { sku, label: pd.label, key: invKey, orderId: fkOrderIdOf(r), units: 0 };
+    pu.units += num(r.quantity);
+    pairUnits.set(`${invKey}|${pd.label}`, pu);
     // Without a Returns report the order report's own RETURNED status is the
     // only return signal there is; with one, returns come from it instead so
     // the same physical return isn't counted twice.
@@ -227,6 +241,25 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   const clicksOf = (sku: string, label: string) => clicksBySkuPeriod.get(sku)?.get(label) || 0;
   const hasAdData = fsnRows.length > 0;
 
+  const invoiceBySkuPeriod = new Map<string, { sales: number; uninvoicedUnits: number }>();
+  // Invoiced orders / units per SKU per week — AOV and ASP divide invoiced sales by these, so an order
+  // still waiting for its invoice doesn't pull them down.
+  const invoicedOrderIds = new Map<string, Set<string>>();
+  const invoicedUnits = new Map<string, number>();
+  pairUnits.forEach((pu) => {
+    const k = `${pu.sku}|${pu.label}`;
+    const acc = invoiceBySkuPeriod.get(k) || { sales: 0, uninvoicedUnits: 0 };
+    const inv = invoices.get(pu.key);
+    if (inv) {
+      acc.sales += inv.amount;
+      const ids = invoicedOrderIds.get(k) ?? new Set<string>();
+      ids.add(pu.orderId);
+      invoicedOrderIds.set(k, ids);
+      invoicedUnits.set(k, (invoicedUnits.get(k) || 0) + pu.units);
+    } else acc.uninvoicedUnits += pu.units;
+    invoiceBySkuPeriod.set(k, acc);
+  });
+
   const products = new Map<string, ProductRow>();
   statsBySkuPeriod.forEach((periodMap, sku) => {
     const rawName = nameBySku.get(sku) || sku;
@@ -244,13 +277,16 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
       const raw = periodMap.get(pd.label);
       if (!raw) return;
       const totalOrders = Math.max(0, raw.orders - raw.returns);
-      const computedSales = price * raw.orders;
+      const inv = invoiceBySkuPeriod.get(`${sku}|${pd.label}`) || { sales: 0, uninvoicedUnits: 0 };
+      const computedSales = inv.sales;
       p.periods[pd.label] = {
         orders: raw.orders,
         returns: raw.returns,
         totalOrders,
         price,
         computedSales,
+        listingValue: price * raw.orders,
+        uninvoicedUnits: inv.uninvoicedUnits,
         adSpendTax: raw.adSpendTax,
       };
       p.grandComputedSales += computedSales;
@@ -533,9 +569,17 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   // AOV = this week's sales ÷ this week's distinct orders, both over the same non-cancelled,
   // de-duplicated order lines of the SKUs shown. It used to divide GROSS sales (every unit ordered)
   // by NET units after returns — two different bases, which inflated AOV in any week with returns.
-  const avgOrderValue = averageOrderValue(totalThisRev, totalThisOrders);
-  const aspThis = totalThisUnits > 0 ? totalThisRev / totalThisUnits : 0;
-  const aspLast = totalLastUnits > 0 ? totalLastRev / totalLastUnits : 0;
+  // Sales are INVOICED sales, so both divide by invoiced orders / units only (see invoicedOrderIds).
+  const invoicedOrderCount = (label: string) => {
+    const ids = new Set<string>();
+    deltas.forEach((d) => invoicedOrderIds.get(`${d.sku}|${label}`)?.forEach((id) => ids.add(id)));
+    return ids.size;
+  };
+  const invoicedUnitCount = (label: string) => deltas.reduce((a, d) => a + (invoicedUnits.get(`${d.sku}|${label}`) || 0), 0);
+  const avgOrderValue = averageOrderValue(totalThisRev, invoicedOrderCount(thisLabel));
+  const aspThisUnits = invoicedUnitCount(thisLabel), aspLastUnits = invoicedUnitCount(lastLabel);
+  const aspThis = aspThisUnits > 0 ? totalThisRev / aspThisUnits : 0;
+  const aspLast = aspLastUnits > 0 ? totalLastRev / aspLastUnits : 0;
   const aspChangePct = aspLast > 0 ? aspThis / aspLast - 1 : 0;
   const activeProducts = deltas.filter((d) => d.thisUnits > 0).length;
 
@@ -559,7 +603,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   const growthConsistency = scoredCats.length > 0 ? Math.max(growingCatsCount, decliningCatsCount) / scoredCats.length : 0;
   const growthConfidencePct = Math.round(30 + growthConsistency * 40);
   const SALES_CAVEAT =
-    "\"Sales\" below = current listing price × units ordered (computed), not settled revenue — see the Notes sheet for why.";
+    "\"Sales\" below = Flipkart invoiced sales (ERP MIS invoices); units not invoiced yet are not valued — see the Notes sheet.";
 
   // ═══════════════════════════════════════════════════════════════════════
   // "Flipkart Sales" sheet — Product / SKU / Category, then 7 columns per week.
@@ -572,7 +616,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   const headerRow2: any[] = ["", "", ""];
   periods.forEach(() => {
     headerRow1.push(...Array(COLS_PER_PERIOD).fill(""));
-    headerRow2.push("Orders", "Returns", "Total Orders", "Price", "Sales (Price x Orders)", "Ad Spend+Tax", "Growth %");
+    headerRow2.push("Orders", "Returns", "Total Orders", "Price", "Invoiced Sales", "Ad Spend+Tax", "Growth %");
   });
   periods.forEach((pd, i) => { headerRow1[LEAD_COLS + i * COLS_PER_PERIOD] = pd.label; });
 
@@ -657,7 +701,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
       } else {
         const pos = (c - LEAD_COLS) % COLS_PER_PERIOD;
         if (pos === 3 || pos === 5) style.numFmt = "#,##0.00";       // Price, Ad Spend+Tax
-        else if (pos === 4) {                                         // Sales (Price x Orders)
+        else if (pos === 4) {                                         // Invoiced Sales
           style.numFmt = "#,##0.00";
           style.font = { color: { rgb: "059669" }, bold: true };
         } else if (pos === 6 && typeof cell.v === "number") {         // Growth %
@@ -1750,22 +1794,34 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
       ? [[`⚠ READ THIS FIRST — the uploaded Order report only reaches ${fmtDot(dataThrough!)}, but "this week" runs to ${fmtDot(thisWeek.end)}. So this week is measured over ${Math.max(0, 7 - staleDays)} day(s) of data against a full 7 for last week, and EVERY Growth % below is therefore far more negative than reality. This is missing data, not falling demand. Either upload the newer Order report, or set the dashboard end date to ${fmtDot(dataThrough!)} and regenerate.`]]
       : []),
     ["Built entirely from uploaded Flipkart exports — the live API is never called. Sources: Order report (Orders), Returns report (Returns), Listings snapshot (Price), FSN report (Ad Spend+Tax)."],
-    ["'Sales (Price x Orders)' is COMPUTED, not realised revenue. Flipkart's order export carries no monetary columns at all, so there is no per-order price to sum — only the Earn More report has real money on it, and it is not used here. This column multiplies the CURRENT listing price by units ordered, so it ignores per-order discounts, offers and settlement deductions and will read HIGH against what actually landed in the bank. Use it for week-over-week direction, not for accounting."],
-    ["Growth % compares this week's 'Sales (Price x Orders)' against last week's. It is blank for the first week, which has nothing to compare against."],
+    [invoiceError
+      ? `⚠ Flipkart invoice data (flipkart_monthly_mis_input) could not be read (${invoiceError}) — Invoiced Sales is 0 throughout and NOT usable in this file.`
+      : `'Invoiced Sales' = Flipkart's own Buyer Invoice Amount (flipkart_monthly_mis_input, Event Type 'Sale', from the ERP MIS) for each non-cancelled order line, matched on Order ID + SKU and counted in the week the ORDER was placed — the same revenue figure as the Weekly/Monthly Sales Reports, the Historical report and the Overall page. Invoice months on file for this range: ${invoiceMonths.join(", ") || "none"}.`],
+    ...(() => {
+      const wk = periods.map((pd) => {
+        let u = 0, v = 0;
+        products.forEach((p) => { const st = p.periods[pd.label]; if (st) { u += st.uninvoicedUnits; v += st.uninvoicedUnits * st.price; } });
+        return { label: pd.label, u, v };
+      }).filter((x) => x.u > 0);
+      return wk.length
+        ? [[`⚠ Units with no Flipkart invoice yet (counted in Orders, NOT in Invoiced Sales, nothing estimated): ${wk.map((x) => `${x.label}: ${x.u} unit(s), ₹${Math.round(x.v).toLocaleString("en-IN")} at listing price`).join("; ")}. Invoices arrive monthly with the ERP MIS, so the latest weeks fill in after that load.`]]
+        : [];
+    })(),
+    ["Growth % compares this week's 'Invoiced Sales' against last week's. It is blank for the first week, which has nothing to compare against."],
     ["Orders = SUM OF UNITS ordered (quantity), not the number of order records. CANCELLED lines are excluded: they never sold, so counting them would inflate both Orders and the sales figure."],
     [`De-duplication: the order feed holds every load of the Order report, so each order line is counted once, at its latest status (latest load; without a load time, the most advanced status). This build read ${orderDedupe.input} order rows and kept ${orderDedupe.output} order lines (${orderDedupe.olderSnapshots} older copies, ${orderDedupe.exactRepeats} exact repeats and ${orderDedupe.skeletons} rows without an order item ID dropped${orderDedupe.unstampedConflicts ? `; ${orderDedupe.unstampedConflicts} lines had several statuses and no load time, so their most advanced status was used` : ""}). Each return is counted once too (${returnDuplicates} repeated return rows dropped).`],
-    ["Executive Dashboard 'Total Orders' and 'Avg Order Value' count DISTINCT Flipkart orders (order ID) — an order holding several units or SKUs is one order. Avg Order Value = this week's sales ÷ this week's distinct orders, both over the same non-cancelled lines."],
+    ["Executive Dashboard 'Total Orders' and 'Avg Order Value' count DISTINCT Flipkart orders (order ID) — an order holding several units or SKUs is one order. Avg Order Value = this week's invoiced sales ÷ this week's distinct INVOICED orders (orders still waiting for their invoice are left out of both)."],
     [hasReturnsReport
       ? "Returns come from the uploaded Returns report, by Return Requested Date — which is why a return can belong to an order placed before this window, and Returns can exceed Orders for a SKU."
       : "No Returns report uploaded for this window, so Returns fall back to the Order report's own RETURNED status. Upload the Returns report for a fuller picture (it tracks in-transit returns the order report still shows as pending)."],
     ["Total Orders = Orders - Returns."],
     [hasListings
-      ? "Price and the sales figure come from the uploaded Listings snapshot. It is a CURRENT snapshot with no date column, so it is the price as of the upload, not necessarily the price during these weeks."
-      : "⚠ NO Listings snapshot uploaded — Price reads 0 for every SKU, so 'Sales (Price x Orders)' and Growth % are 0 throughout and are NOT usable in this file. Upload the Listings export and regenerate."],
+      ? "Price comes from the uploaded Listings snapshot (used for the price-movement diagnosis and for valuing un-invoiced units only — not for Sales). It is a CURRENT snapshot with no date column, so it is the price as of the upload, not necessarily the price during these weeks."
+      : "⚠ NO Listings snapshot uploaded — Price reads 0 for every SKU (Sales are invoiced and unaffected). Upload the Listings export and regenerate for the price diagnosis."],
     ["Ad Spend+Tax = FSN report ad spend x (1 + that SKU's GST rate), from the product master's per-SKU Tax column (18% used when a SKU has none on file), the same basis the Flipkart Analysis report uses."],
     ["Discontinued and uncategorised SKUs are excluded from the sheet."],
     [""],
-    ["Growth Summary / Category Breakdown / Executive Dashboard / CEO Decision Center — added to match the Amazon Weekly Sales Report's format. Every 'Sales' figure in these sheets is the SAME computed price x orders basis as the 'Flipkart Sales' sheet above, not realised revenue — see the caveat restated at the top of each sheet. All scores, health bands and recommended actions compare only the two weeks shown, same as the Amazon report's equivalent sheets."],
+    ["Growth Summary / Category Breakdown / Executive Dashboard / CEO Decision Center — added to match the Amazon Weekly Sales Report's format. Every 'Sales' figure in these sheets is the SAME invoiced-sales basis as the 'Flipkart Sales' sheet above. All scores, health bands and recommended actions compare only the two weeks shown, same as the Amazon report's equivalent sheets."],
     ["'Campaign Performance' reasoning in Growth Summary / CEO Decision Center uses ad spend and clicks from the FSN report; it is skipped entirely (no fabricated numbers) for a window with no uploaded FSN report."],
   ];
   const wsNotes = XLSX.utils.aoa_to_sheet(notes);

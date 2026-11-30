@@ -19,8 +19,9 @@ export async function loadChannelReportData(channel: SalesChannel, w: ReportWind
       return loadMeeshoSkuPeriodData({ periods });
     }
     case "website": {
-      const { loadBarmSkuPeriodData } = await import("@/lib/barmSkuPeriodData");
-      return loadBarmSkuPeriodData({ periods });
+      // Website = Shopify only (user, 30 Nov 2026).
+      const { loadShopifySkuPeriodData } = await import("@/lib/shopifySkuPeriodData");
+      return loadShopifySkuPeriodData({ periods });
     }
   }
 }

@@ -30,6 +30,7 @@ got["Amazon SCG-B-3 this week Total Sales (return, no orders this week)"] = r0(s
 got["Amazon GSB01 this week Total Sales (FBA return, no orders in either week)"] = r0(sku("GSB01")?.totalSales ?? 0);
 
 const cs = await L("channelSummary");
+let expectedHist = null;
 const fk = await cs.fetchFlipkartOrderSummary(TW.start, TW.end);
 got["Flipkart this week units (lines loaded 3x; 2 cancelled later; partial return 2+1; 28 Nov + one 24 Nov line from daily upload)"] = fk.current.units;
 got["Flipkart this week distinct orders"] = fk.current.orders;
@@ -40,17 +41,32 @@ got["Flipkart last week units (clean data — must not change)"] = fk.previous.u
 const { buildFlipkartWeeklySalesWorkbook } = await L("flipkartWeeklySalesExport");
 const wb = (await buildFlipkartWeeklySalesWorkbook({ thisWeek: TW, lastWeek: LW })).wb;
 const text = Object.values(wb.Sheets["Executive Dashboard"]).map((c) => (c && typeof c === "object" && "v" in c ? String(c.v) : "")).join("\n");
-got["Flipkart weekly AOV text"] = (/average order value of (₹[\d,]+)/.exec(text) || [])[1] ?? "not found";
+got["Flipkart weekly AOV text (invoiced sales ÷ invoiced orders = 3,640 ÷ 7)"] = (/average order value of (₹[\d,]+)/.exec(text) || [])[1] ?? "not found";
 
 const ms = await cs.fetchMeeshoSummary(TW.start, TW.end);
 got["Meesho this week units (2 cancelled; stale copy loaded later)"] = ms.current.units;
 got["Meesho this week gross sales"] = ms.current.sales;
 
-const web = await cs.fetchBarmSummary("2026-10-23", "2026-10-29");
-got["Website 23-29 Oct units (Shopify live; cancelled/voided and uploaded files ignored)"] = web.current.units;
-got["Website 23-29 Oct orders (Shopify order numbers)"] = web.current.orders;
-got["Website 23-29 Oct sales"] = web.current.sales;
-got["Website 16-22 Oct sales (WooCommerce history — must not change)"] = web.previous.sales;
+// Flipkart Historical report: revenue = the same invoiced sales (30 days to 29 Nov covers both weeks).
+const { buildFlipkartHistoricalReportWorkbook } = await L("flipkartHistoricalReportExport");
+const fkh = (await buildFlipkartHistoricalReportWorkbook({ endDate: TW.end })).wb;
+const ki = Object.values(fkh.Sheets["Key Insights"]).filter((c) => c && typeof c === "object" && "v" in c).map((c) => c.v);
+const kiAt = ki.findIndex((v) => String(v).startsWith("Invoiced sales (₹)"));
+got["Flipkart Historical 30-day Invoiced sales (= weekly invoiced, both weeks)"] = kiAt >= 0 ? ki[kiAt + 1] : "label not found";
+const fkLast = await cs.fetchFlipkartOrderSummary(LW.start, LW.end);
+expectedHist = Math.round((fk.current.sales || 0) + (fkLast.current.sales || 0));
+
+// Website report = Shopify only (user, 30 Nov 2026) — the same live orders the Shopify tab reads.
+const { loadShopifySkuPeriodData } = await L("shopifySkuPeriodData");
+const webData = await loadShopifySkuPeriodData({ periods: [{ label: "W", start: "2026-10-23", end: "2026-10-29" }] });
+const webT = webData.periodTotals[0];
+got["Website 23-29 Oct units (Shopify live; cancelled/voided and uploaded files ignored)"] = webT.orders;
+got["Website 23-29 Oct orders (Shopify order numbers)"] = new Set([...webData.orderIdsBySkuPeriod.values()].flatMap((s) => [...s])).size;
+got["Website 23-29 Oct sales"] = Math.round(webT.totalSales);
+got["Website 16-20 Oct NOT in the Website report (WooCommerce excluded)"] = (await loadShopifySkuPeriodData({ periods: [{ label: "W", start: "2026-10-16", end: "2026-10-20" }] })).periodTotals[0].totalSales;
+// The old WooCommerce tab itself is production code and must not change.
+const woo = await cs.fetchBarmSummary("2026-10-23", "2026-10-29");
+got["WooCommerce tab 16-22 Oct sales (production, must not change)"] = woo.previous.sales;
 
 const sm = await L("searchTermMonthly");
 const mailOn = (d) => (sm.periodAwaitingMail ? sm.periodAwaitingMail(d)?.label : sm.periodDueOn(d)?.label) ?? "—";
@@ -58,6 +74,7 @@ got["Search Term mail on 31 Oct (month not over)"] = mailOn("2026-10-31");
 got["Search Term mail on 3 Nov"] = mailOn("2026-11-03");
 
 const want = {
+  "Flipkart Historical 30-day Invoiced sales (= weekly invoiced, both weeks)": expectedHist,
   "Amazon last week units": 16,
   "Amazon last week Total Sales": 9000,
   "Amazon this week units (26 Nov missing from MIS → filled from daily upload)": 15,
@@ -71,13 +88,14 @@ const want = {
   "Flipkart this week units without invoice data (flagged, not estimated)": 7,
   "Flipkart this week returns (3 returns, 3 date formats, 1 loaded twice)": 3,
   "Flipkart last week units (clean data — must not change)": 5,
-  "Flipkart weekly AOV text": "₹800",
+  "Flipkart weekly AOV text (invoiced sales ÷ invoiced orders = 3,640 ÷ 7)": "₹520",
   "Meesho this week units (2 cancelled; stale copy loaded later)": 5,
   "Meesho this week gross sales": 1750,
   "Website 23-29 Oct units (Shopify live; cancelled/voided and uploaded files ignored)": 14,
   "Website 23-29 Oct sales": 37786,
   "Website 23-29 Oct orders (Shopify order numbers)": 7,
-  "Website 16-22 Oct sales (WooCommerce history — must not change)": 13495,
+  "Website 16-20 Oct NOT in the Website report (WooCommerce excluded)": 0,
+  "WooCommerce tab 16-22 Oct sales (production, must not change)": 13495,
   "Search Term mail on 31 Oct (month not over)": "Sep 2026",
   "Search Term mail on 3 Nov": "Oct 2026",
 };

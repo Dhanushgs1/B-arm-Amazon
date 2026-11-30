@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { shopifyLinesFromOrders, skuIndexFromWoo } from "./barmWebsiteSourceRules.ts";
+import { shopifyLinesFromOrders } from "./barmWebsiteSourceRules.ts";
 
 // Shaped like shopifyOrderRules.ts' ShopifyOrder (from barm_shopify_orders_summary).
 const order = (over: Record<string, unknown> = {}) => ({
@@ -30,15 +30,4 @@ test("cancelled orders are left out; refunded units are taken off the units", ()
   assert.equal(shopifyLinesFromOrders([order({ is_cancelled: true })]).length, 0);
   const [l] = shopifyLinesFromOrders([order({ items: [{ title: "Kit", variant_title: null, sku: null, quantity: 2, refunded_quantity: 1, price: 100, line_total: 200 }] })]);
   assert.equal(l.quantity, 1);
-});
-
-test("a Shopify product name maps to the WooCommerce SKU of the same product (spelling only)", () => {
-  const find = skuIndexFromWoo([
-    { sku: "B-PPK", name: "Postpartum Kit" },
-    { sku: "B-PUMP-1", name: "Breast Pump" },
-    { sku: "B-PUMP-2", name: "Breast Pump" },
-  ]);
-  assert.equal(find("POSTPARTUM  kit"), "B-PPK");
-  assert.equal(find("Breast Pump"), null);
-  assert.equal(find("Postpartum Kit 2"), null);
 });

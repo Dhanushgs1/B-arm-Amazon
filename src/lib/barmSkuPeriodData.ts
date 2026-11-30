@@ -5,7 +5,6 @@ import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/product
 import { fetchMasterSkuidMap, buildMasterSkuidResolver } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
-import { shopifyLinesFromOrders, skuIndexFromWoo } from "@/lib/barmWebsiteSourceRules";
 
 // BARM's counterpart of loadAmazonSkuPeriodData / loadMeeshoSkuPeriodData — the same per-SKU
 // per-period shape, so the BARM Weekly Sales Report runs through weeklySalesExport.ts's exact
@@ -25,7 +24,6 @@ import { shopifyLinesFromOrders, skuIndexFromWoo } from "@/lib/barmWebsiteSource
 // report hides "Other"), so no BARM sale drops out of the totals. No stock or ad data exists here.
 
 export const BARM_MULTI_SKU = "MULTI-PRODUCT";
-
 const MULTI_NAME = "Multi-product orders (not split)";
 const MULTI_CATEGORY = "Multi-product orders";
 
@@ -36,13 +34,8 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
   const dataPulledAt = new Date().toISOString();
   const periodForDate = (dayIso: string): PeriodWindow | undefined => periods.find((p) => dayIso >= p.start && dayIso <= p.end);
 
-  let shopifyError: string | null = null;
-  const [wooOrders, shopifyRows, productMaster, masterSkuid, productMarketing] = await Promise.all([
+  const [orders, productMaster, masterSkuid, productMarketing] = await Promise.all([
     fetchBarmOnlineOrders(),
-    // Shopify — the website's current store, LIVE from Shopify's webhooks, read through the same
-    // read-only database function and rules as the Shopify tab and Overall page (shopifyOrders.ts).
-    import("@/lib/shopifyOrders").then((m) => m.fetchShopifyOrdersInRange(periods[0].start, rangeEnd))
-      .catch((e: unknown) => { shopifyError = e instanceof Error ? e.message : String(e); return []; }),
     fetchProductMasterMap(),
     fetchMasterSkuidMap(),
     fetchProductMarketingMap(),
@@ -55,22 +48,14 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
   const resolveMasterCategory = (sku: string, fallback: string) =>
     resolveMarketingCategory(sku, resolveSkuidCategory(sku, resolveBarmCategory(sku, fallback)));
 
-  // Every WooCommerce order (history, ends 21 Sep 2026) plus every live Shopify order (from 17 Sep 2026).
-  // The two stores never share an order number, so nothing is dropped or counted twice.
-  const orders = wooOrders;
-  const shopifyLines = shopifyLinesFromOrders(shopifyRows);
-  const orderDates = [...orders.map((o) => o.order_date), ...shopifyLines.map((l) => l.order_date)].sort();
+  const orderDates = orders.map((o) => o.order_date).sort();
   const dataThrough = orderDates.length ? orderDates[orderDates.length - 1] : null;
   const staleDays = dataThrough
     ? Math.max(0, Math.round((Date.parse(`${rangeEnd}T00:00:00Z`) - Date.parse(`${dataThrough}T00:00:00Z`)) / 86_400_000))
     : 0;
   const returnCoverageWarnings = [
-    "Website returns are not tracked in the order data, so All Returns and Customer Returns are 0 and Total Orders equals Orders.",
-    "Website sources: WooCommerce (barm_online_orders, orders up to 21.09.2026) and Shopify live orders (from 17.09.2026), read exactly as the Shopify tab reads them (barm_shopify_orders_summary; cancelled orders left out). Sales = order total incl. tax and shipping for both stores; a Shopify order's total is shared across its products by line value. Products are keyed by name, as on the Shopify tab.",
+    "BARM: barm_online_orders carries no returns data, so All Returns and Customer Returns are 0 and Total Orders equals Orders.",
   ];
-  if (shopifyError) {
-    returnCoverageWarnings.push(`⚠ Shopify orders (barm_shopify_orders_summary) could not be read (${shopifyError}) — website sales from Shopify are missing.`);
-  }
 
   const nameBySku = new Map<string, string>();
   const stats = new Map<string, Map<string, { orders: number; totalSales: number }>>();
@@ -101,16 +86,6 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
     if (!nameBySku.has(sku)) nameBySku.set(sku, line.name);
     add(sku, pd.label, units, o.total, o.order_number);
   });
-  // Shopify live lines: one row per order line with its own price, so each line is booked under its
-  // SKU (or, without one, the SKU WooCommerce knew that product by, else its title) with its order ID.
-  const skuForTitle = skuIndexFromWoo(wooOrders.flatMap((o) => o.lines.map((l) => ({ sku: l.sku, name: l.name }))));
-  shopifyLines.forEach((l) => {
-    const pd = periodForDate(l.order_date);
-    if (!pd) return;
-    const sku = skuForTitle(l.key) || l.key;
-    if (!nameBySku.has(sku)) nameBySku.set(sku, l.title);
-    add(sku, pd.label, l.quantity, l.sales, l.order_id);
-  });
   const orderCountOf = (sku: string, label: string) => orderIdsBySkuPeriod.get(`${sku}|${label}`)?.size || 0;
 
   const products: ProductRow[] = [];
@@ -130,7 +105,7 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
       if (!raw) return;
       // A multi-product row's total isn't split, so it has no per-unit price (0).
       const price = !isMulti && raw.orders > 0 ? raw.totalSales / raw.orders : 0;
-      p.periods[pd.label] = { orders: raw.orders, allReturns: 0, returns: 0, totalOrders: raw.orders, price, totalSales: raw.totalSales, grossSales: raw.totalSales };
+      p.periods[pd.label] = { orders: raw.orders, allReturns: 0, returns: 0, totalOrders: raw.orders, price, totalSales: raw.totalSales };
       p.grandTotalSales += raw.totalSales;
     });
     // Display-only price backfill for a period with no orders, same as Amazon.

@@ -30,8 +30,7 @@ const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); c
     { ch: "Amazon", path: "/dashboard/reports", weeklyUnits: 15 },
     { ch: "Flipkart", path: "/dashboard/flipkart/reports", weeklyUnits: 20 },
     { ch: "Meesho", path: "/dashboard/meesho/reports", weeklyUnits: 5 },
-    { ch: "Website", path: "/dashboard/barm/reports", month: "2026-10", monthlyGross: 51281 },
-    { ch: "Website", path: "/dashboard/shopify/reports", month: "2026-10", monthlyGross: 51281 },
+    { ch: "Website", path: "/dashboard/shopify/reports", month: "2026-10", monthlyGross: 37786 },
   ];
   for (const p of pages) {
     await page.goto(BASE + p.path, { waitUntil: "domcontentloaded" });

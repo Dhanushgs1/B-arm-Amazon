@@ -71,10 +71,10 @@ for (const [ch, want] of Object.entries(expect)) {
   check(`${ch} sheets: Summary, SKU-wise, Department, Notes`, JSON.stringify(XLSX.read(Buffer.from(r.content, "base64"), { type: "buffer" }).SheetNames) === '["Summary","SKU-wise","Department","Notes"]');
 }
 const web = await call({ channel: "website", period: "monthly", month: "2026-10", action: "download" });
-check("website monthly Oct 2026 gross sales = ₹51,281 (Woo 16–20 Oct + Shopify live 23–29 Oct)", Math.round(web.current.grossSales) === 51281, `got ${web.current.grossSales}`);
-check("website monthly Oct 2026 units = 19", web.current.units === 19, `got ${web.current.units}`);
+check("website monthly Oct 2026 gross sales = ₹37,786 (Shopify live 23–29 Oct only; WooCommerce excluded)", Math.round(web.current.grossSales) === 37786, `got ${web.current.grossSales}`);
+check("website monthly Oct 2026 units = 14", web.current.units === 14, `got ${web.current.units}`);
 check("monthly report compares with the previous month (Sep 2026)", web.windows.previous.label === "Sep 2026");
-check("website monthly Oct orders = 12 (5 Woo + 7 Shopify) and AOV is a number", web.current.orders === 12 && Math.round(web.current.aov) === Math.round(51281 / 12), JSON.stringify([web.current.orders, web.current.aov]));
+check("website monthly Oct orders = 7 Shopify orders and AOV is a number", web.current.orders === 7 && Math.round(web.current.aov) === Math.round(37786 / 7), JSON.stringify([web.current.orders, web.current.aov]));
 
 // 2. Preview sends nothing; recipients are the two test addresses only.
 const pv = await call({ channel: "flipkart", ...W, action: "preview" });

@@ -1,4 +1,4 @@
-// Pure rules for the BARM website's sales sources — dependency-free so node --test can run them.
+// Pure rules for the website (Shopify) sales lines — dependency-free so node --test can run them.
 //
 // The website moved from WooCommerce to Shopify. WooCommerce orders are in barm_online_orders (they
 // stop on 21 Sep 2026). Shopify orders arrive LIVE through Shopify's webhooks into
@@ -7,12 +7,8 @@
 // same source and rules as the Shopify tab and the Overall page (agreed with the seller, 24 Oct 2026):
 // order day in India time; cancelled orders left out; Sales = order total (incl. tax and shipping).
 //
-// Rule (user, 30 Nov 2026: "use the live table only"): every WooCommerce order (history) plus every
-// live Shopify order. The two stores never share an order number (Woo 29xxx, Shopify #10xx), and both
-// took orders on 17–21 Sep, so nothing is dropped and nothing is counted twice. The uploaded Shopify
-// "Total sales by product" files and the hand-kept order rows (barm_daily_google_orders) are NOT used.
-
-import { productMatchKey } from "./productNameMatch.ts";
+// Rule (user, 30 Nov 2026): the Website is Shopify ONLY — WooCommerce, the uploaded Shopify "Total
+// sales by product" files and the hand-kept order rows (barm_daily_google_orders) are not used.
 
 export interface ShopifyLine {
   order_id: string;
@@ -58,22 +54,4 @@ export function shopifyLinesFromOrders(orders: ShopifyOrderLike[]): ShopifyLine[
     });
   }
   return out;
-}
-
-/** Shopify product title → the SKU WooCommerce history knew it by (by name, ignoring case/spacing/
- *  punctuation only), for a Shopify line that has no SKU. A title matching two different SKUs, or
- *  none, keeps the title. */
-export function skuIndexFromWoo(lines: { sku: string; name: string }[]): (title: string) => string | null {
-  const byKey = new Map<string, Set<string>>();
-  for (const l of lines) {
-    const key = productMatchKey(l.name);
-    if (!key || !l.sku) continue;
-    const set = byKey.get(key) || new Set<string>();
-    set.add(l.sku);
-    byKey.set(key, set);
-  }
-  return (title: string) => {
-    const set = byKey.get(productMatchKey(title));
-    return set && set.size === 1 ? [...set][0] : null;
-  };
 }

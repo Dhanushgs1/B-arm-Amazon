@@ -7,6 +7,7 @@
 //   - Orders = distinct sub-orders, the trailing "_<n>" line suffix removed.
 // Returns are not deducted here (they are dated by Return Created Date, not Order Date).
 
+import { isMeeshoCancelled } from "./meeshoOrderRules.ts";
 export interface MeeshoBreakdownRow {
   order_status: string;
   sub_order_no: string;
@@ -18,7 +19,8 @@ export interface MeeshoBreakdownRow {
   supplier_listed_price: number | null;
 }
 
-const isCancelled = (r: MeeshoBreakdownRow) => r.order_status.toUpperCase().startsWith("CANCEL");
+// The shared Meesho cancellation rule (meeshoOrderRules.ts) — the same one every Meesho report uses.
+const isCancelled = (r: MeeshoBreakdownRow) => isMeeshoCancelled(r.order_status);
 const orderId = (r: MeeshoBreakdownRow) => r.sub_order_no.replace(/_\d+$/, "");
 
 /** Latest listed price per SKU (by order date), the weekly report's fallback for rows without a price. */

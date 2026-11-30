@@ -41,9 +41,9 @@ export const METHOD_NOTES: Record<SalesChannel, string[]> = {
     "Units = quantity, cancelled excluded. Gross Sales = Quantity × Supplier Listed Price (incl. GST + commission). Net Units = Units − All Returns (floored at 0 per product); Net Sales = Price × Net Units.",
   ],
   website: [
-    "Source: WooCommerce orders (barm_online_orders — history, up to 21 Sep 2026) plus Shopify orders LIVE from Shopify's webhooks (barm_shopify_order_lines_live, from 17 Sep 2026). The two stores never share an order, so both are counted in full. Uploaded Shopify files are not used.",
-    "Shopify: Units = quantity minus refunded units; cancelled, voided and test orders excluded; Sales = line total (tax-inclusive, after discounts, without shipping). WooCommerce: only 'Received' orders; Sales = Order Total Amount once per order (includes shipping).",
-    "Returns are not tracked for the website, so Net = Gross.",
+    "Source: Shopify only — live orders from Shopify's webhooks, read through the same function and rules as the Shopify tab (barm_shopify_orders_summary): order day in India time, test and cancelled orders left out. WooCommerce (the old site) is not included.",
+    "Units = quantity − refunded quantity per product (products keyed by name · variant, as on the Shopify tab). Sales = order total incl. tax and shipping, shared across an order's products by line value, so it equals the Shopify tab's Sales.",
+    "Returns are not in the Shopify feed, so Net = Gross.",
   ],
 };
 
