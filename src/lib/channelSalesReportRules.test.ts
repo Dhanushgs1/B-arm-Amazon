@@ -144,3 +144,13 @@ test("data completeness: complete only when the week has ended, data reaches Thu
   assert.equal(reportDataCompleteness(w, "2026-12-03", ["⚠ Flipkart returns only reach …"]).complete, true); // other notes don't block
   assert.equal(reportDataCompleteness(reportWindows("weekly", { endDate: "2026-12-03", today: "2026-12-01" }), "2026-11-30", []).complete, false);
 });
+
+test("data completeness: returns data that stops before the period ends is incomplete", async () => {
+  const { reportDataCompleteness } = await import("./channelSalesReportRules.ts");
+  const w = reportWindows("weekly", { today: "2026-11-30" }); // 20 – 26 Nov
+  const am = reportDataCompleteness(w, "2026-11-26", ["⚠ READ THIS FIRST — AM returns (amazon_returns) only reaches 25.11.2026, but this report runs to 26.11.2026."]);
+  assert.equal(am.complete, false);
+  assert.match(am.reasons[0], /AM returns \(amazon_returns\) data only reaches 25\.11\.2026/);
+  assert.equal(reportDataCompleteness(w, "2026-11-26", ["⚠ Flipkart returns (fk_returns) only reach 27.11.2026, but the report runs to 29.11.2026."]).complete, true); // reaches past the week
+  assert.equal(reportDataCompleteness(w, "2026-11-26", ["⚠ Meesho returns (meesho_barm_return_* tables) only reach 24.11.2026, but …"]).complete, false);
+});

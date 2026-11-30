@@ -227,6 +227,11 @@ export function reportDataCompleteness(w: ReportWindows, dataThrough: string | n
     }
   }
   warnings.filter((x) => x.startsWith("⚠ DATA NOT AVAILABLE")).forEach((x) => reasons.push(x.replace(/^⚠ DATA NOT AVAILABLE — /, "")));
+  // Returns data that stops before the period ends leaves net sales overstated — not complete either.
+  for (const x of warnings) {
+    const m = /((?:[A-Za-z]+ )*returns(?: \([^)]*\))?) only reach(?:es)? (\d{2})\.(\d{2})\.(\d{4})/i.exec(x.replace(/^⚠\s*(READ THIS FIRST — )?/, ""));
+    if (m && `${m[4]}-${m[3]}-${m[2]}` < w.current.end) reasons.push(`${m[1]} data only reaches ${m[2]}.${m[3]}.${m[4]}, the period ends ${dot(w.current.end)} (net sales would read high)`);
+  }
   return { complete: reasons.length === 0, reasons };
 }
 
