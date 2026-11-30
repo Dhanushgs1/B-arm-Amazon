@@ -5,7 +5,7 @@ export function installFakeDb(tables) {
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(typeof input === "string" ? input : input.url);
     const method = (init.method || "GET").toUpperCase();
-    const m = /\/rest\/v1\/([^/?]+)/.exec(url.pathname);
+    const m = /\/rest\/v1\/([^?]+)/.exec(url.pathname); // "rpc/<function>" for database functions
     if (!m) return new Response("{}", { status: 404 });
     const table = decodeURIComponent(m[1]);
     if (method !== "GET" && method !== "HEAD") {

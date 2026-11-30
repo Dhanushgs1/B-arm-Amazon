@@ -1,8 +1,8 @@
 import Papa from "papaparse";
-import { validateSkuWeightDraft } from "@/lib/campaignSkuWeights";
 import * as XLSX from "xlsx";
 import { createClient } from "@supabase/supabase-js";
 import { lazySupabase, SUPABASE_URL, SUPABASE_ANON_KEY } from "@/lib/supabaseLazy";
+import { orderStatusHistoryRows, ORDER_STATUS_HISTORY_KEY } from "@/lib/historicalReportRules";
 
 // The 20 barm_* tables (the ones in REPORT_TABLE below, plus barm_alert_state
 // and barm_amazon_campaign_sku_map) live in the default `public` schema —
@@ -57,7 +57,7 @@ export const REPORT_TABLE: Record<UploadReportType, string> = {
 
 // Ad-report tables (SP/SB/SD) have a clean natural key (date+campaign+[sku]) —
 // re-uploading an overlapping period is a plain per-row upsert.
-const ON_CONFLICT: Partial<Record<UploadReportType, string>> = {
+export const ON_CONFLICT: Partial<Record<UploadReportType, string>> = {
   sp_advertised_product: "report_date,campaign_name,ad_group_name,advertised_sku",
   sb_campaign: "report_date,campaign_name",
   sd_campaign: "report_date,campaign_name",
@@ -85,6 +85,13 @@ const REPLACE_DATE_FIELD: Partial<Record<UploadReportType, string>> = {
 const REPLACE_UPSERT_KEY: Partial<Record<UploadReportType, string>> = {
   inventory_ledger: "ledger_date,fnsku,msku,disposition,location",
 };
+// Types whose date-range replace runs one calendar day at a time, writing first and removing only what
+// the file no longer has (replaceDaysWriteFirst), instead of one delete over the whole range. A full
+// ledger file is ~100 days × ~1,300 rows; clearing it in one statement hit the 3-second statement
+// timeout, and on 26 Nov 2026 even single-day deletes timed out while the table was busy.
+const REPLACE_DAY_BY_DAY: Partial<Record<UploadReportType, true>> = {
+  inventory_ledger: true,
+};
 // fba_returns.return_date is a timestamptz; the others are plain dates.
 const REPLACE_IS_TIMESTAMP: Partial<Record<UploadReportType, boolean>> = {
   fba_returns: true,
@@ -99,15 +106,12 @@ const FULL_REPLACE_TYPES: Partial<Record<UploadReportType, true>> = {
   fba_inventory: true,
 };
 
-// These two report tables (plus Flipkart's fsn_report/order_report — see
-// PRUNE_TO_UPLOAD_RANGE in flipkartReportUpload.ts) are meant to hold only
-// the date range the seller's own export covers, not full history: the
-// seller's "Last N days" downloads are themselves the retention window, so
-// once a fresh file lands, any row outside that file's min/max date is from
-// an earlier upload's window and should be dropped rather than accumulate
-// forever.
-const PRUNE_TO_UPLOAD_RANGE: Partial<Record<UploadReportType, true>> = {
-  sp_advertised_product: true,
+// A type listed here deletes every stored row OUTSIDE the min/max date of the file just uploaded. That
+// destroys history whenever a file covers a shorter span than the data on file. Sponsored Products is
+// no longer listed: its 28 Oct 2026 upload (12–22 Oct) removed 10,910 rows of 23 Sep–11 Oct history
+// this way, and its upsert key already prevents duplicates. Amazon Orders stays listed unchanged
+// pending a separate decision; see the note in amazonReportUpload.test.ts.
+export const PRUNE_TO_UPLOAD_RANGE: Partial<Record<UploadReportType, true>> = {
   am_orders: true,
 };
 
@@ -147,7 +151,7 @@ const REQUIRED_FIELDS: Record<UploadReportType, string[]> = {
 
 // ── generic row/value parsing helpers ───────────────────────────────────────
 
-type RawRow = Record<string, string>;
+export type RawRow = Record<string, string>;
 
 // Amazon's own CSV headers are inconsistent about trailing spaces and the
 // currency symbol in parentheses often arrives mangled by export encoding
@@ -419,7 +423,11 @@ function mapPriceListingRow(row: RawRow) {
   return {
     seller_sku: pick(row, /^seller-sku$/i),
     item_name: pick(row, /^item-name$/i),
-    price: toNum(pick(row, /^price$/i)),
+    // Selling Price only. A listing with no price keeps price empty (reports show N/A) — the M.R.P. is
+    // never stored as the price (user, 26 Nov 2026; replaces the 26 Oct 2026 MRP fallback). The M.R.P.
+    // is kept in its own column.
+    price: pick(row, /^price$/i) ? toNum(pick(row, /^price$/i)) : null,
+    mrp: pick(row, /^maximum-retail-price$/i) ? toNum(pick(row, /^maximum-retail-price$/i)) : null,
     business_price: toNum(pick(row, /^Business Price$/i)),
     quantity: toInt(pick(row, /^quantity$/i)),
     fulfillment_channel: pick(row, /^fulfillment-channel$/i),
@@ -618,10 +626,16 @@ export async function upsertInChunks(
   onConflict: string,
   chunkSize = 300
 ): Promise<void> {
+  // Each chunk is retried with backoff (an upsert on the key is idempotent, so a retry after a lost
+  // response stores nothing twice). On final failure the message says how far it got.
   for (let i = 0; i < rows.length; i += chunkSize) {
     const chunk = rows.slice(i, i + chunkSize);
-    const { error } = await supabasePublic.from(table).upsert(chunk, { onConflict });
-    if (error) throw new Error(`Upsert into ${table} failed: ${error.message}`);
+    try {
+      await runWithRetry(`Upsert into ${table}`, () => supabasePublic.from(table).upsert(chunk, { onConflict }));
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      throw new Error(`${why}. ${i} of ${rows.length} rows saved. Upload the same file again to finish — nothing will be duplicated.`);
+    }
   }
 }
 
@@ -631,10 +645,115 @@ async function insertInChunks(
   rows: any[],
   chunkSize = 300
 ): Promise<void> {
+  // A plain insert is retried only after a statement timeout: Postgres rolled that statement back, so
+  // nothing was stored. Any other error (e.g. a lost response) may already have stored the rows.
   for (let i = 0; i < rows.length; i += chunkSize) {
     const chunk = rows.slice(i, i + chunkSize);
-    const { error } = await supabasePublic.from(table).insert(chunk);
-    if (error) throw new Error(`Insert into ${table} failed: ${error.message}`);
+    await runWithRetry(`Insert into ${table}`, () => supabasePublic.from(table).insert(chunk), isStatementTimeout);
+  }
+}
+
+/**
+ * Retry policy for every upload write. Backoff doubles each try (1s, 2s, 4s, 8s), so 5 attempts ride out
+ * ~15 s of a slow database (the anon role's statement timeout is 10 s). Tests set retryDelayMs to 0.
+ */
+export const dayWriteOptions = { retryDelayMs: 1000, attempts: 5 };
+
+type DbResult = { data?: unknown; error: { message: string; code?: string } | null };
+
+/** Postgres "canceling statement due to statement timeout" (SQLSTATE 57014): the statement was rolled back. */
+export function isStatementTimeout(message: string, code?: string): boolean {
+  return code === "57014" || /statement timeout/i.test(message);
+}
+
+// One statement, retried with exponential backoff. By default any error is retried, which is safe for the
+// idempotent statements (id select, upsert on the natural key, delete by id list); pass `retryable` to
+// narrow it for statements that are not idempotent.
+async function runWithRetry(
+  what: string,
+  run: () => PromiseLike<DbResult>,
+  retryable: (message: string, code?: string) => boolean = () => true
+): Promise<unknown> {
+  let last = "";
+  for (let attempt = 1; attempt <= dayWriteOptions.attempts; attempt++) {
+    let code: string | undefined;
+    try {
+      const { data, error } = await run();
+      if (!error) return data;
+      last = error.message;
+      code = error.code;
+    } catch (e) {
+      last = e instanceof Error ? e.message : String(e);
+    }
+    if (!retryable(last, code)) throw new Error(`${what} failed: ${last}`);
+    if (attempt < dayWriteOptions.attempts && dayWriteOptions.retryDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, dayWriteOptions.retryDelayMs * 2 ** (attempt - 1)));
+    }
+  }
+  throw new Error(`${what} failed after ${dayWriteOptions.attempts} tries: ${last}`);
+}
+
+async function idsOnDay(table: string, dateCol: string, day: string): Promise<number[]> {
+  const ids: number[] = [];
+  for (let from = 0; ; from += 1000) {
+    const page = (await runWithRetry(`Reading ${table} ids for ${day}`, () =>
+      supabasePublic.from(table).select("id").eq(dateCol, day).order("id", { ascending: true }).range(from, from + 999)
+    )) as { id: number }[] | null;
+    (page ?? []).forEach((r) => ids.push(Number(r.id)));
+    if (!page || page.length < 1000) return ids;
+  }
+}
+
+/**
+ * Replaces [minDate, maxDate] one calendar day at a time, so no statement is large: for each day, read
+ * the ids on file, upsert the file's rows for that day (on the natural key), then delete only the ids
+ * the file no longer has. End state is the same as "delete the range, insert the file" — including
+ * clearing a day inside the range the file has no rows for — but a row is never removed before the
+ * file's rows for its day are saved. If anything fails (after retries) the upload stops with:
+ *   - every earlier day fully replaced,
+ *   - the failing day keeping every row it had (some may already carry this file's values),
+ *   - every later day, and every date outside the range, untouched.
+ * Uploading the same file again finishes the job without duplicates.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function replaceDaysWriteFirst(table: string, dateCol: string, naturalKey: string, rows: any[], minDate: string, maxDate: string): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const byDay = new Map<string, any[]>();
+  for (const r of rows) {
+    const day = String(r[dateCol]).slice(0, 10);
+    const list = byDay.get(day);
+    if (list) list.push(r);
+    else byDay.set(day, [r]);
+  }
+  let lastDone: string | null = null;
+  for (let day = minDate; day <= maxDate; day = nextDayIso(day)) {
+    try {
+      const before = await idsOnDay(table, dateCol, day);
+      const kept = new Set<number>();
+      const dayRows = byDay.get(day) ?? [];
+      for (let i = 0; i < dayRows.length; i += 300) {
+        const chunk = dayRows.slice(i, i + 300);
+        const written = (await runWithRetry(`Saving ${table} rows for ${day}`, () =>
+          supabasePublic.from(table).upsert(chunk, { onConflict: naturalKey }).select("id")
+        )) as { id: number }[] | null;
+        (written ?? []).forEach((r) => kept.add(Number(r.id)));
+      }
+      const stale = before.filter((id) => !kept.has(id));
+      for (let i = 0; i < stale.length; i += 200) {
+        const ids = stale.slice(i, i + 200);
+        await runWithRetry(`Removing ${table} rows for ${day} that the file no longer has`, () =>
+          supabasePublic.from(table).delete().in("id", ids)
+        );
+      }
+      lastDone = day;
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      const saved = lastDone ? `${minDate} to ${lastDone} are fully saved` : "no day was fully saved yet";
+      throw new Error(
+        `Upload stopped on ${day}: ${why}. ${saved}; ${day} kept all its existing rows and later dates are unchanged. ` +
+          `Upload the same file again to finish — nothing will be duplicated.`
+      );
+    }
   }
 }
 
@@ -705,6 +824,31 @@ export interface UploadResult {
   // second round-trip to Supabase.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   rows?: any[];
+  /** Orders card only: status rows appended to barm_amazon_order_status_history (after duplicates
+   *  within the file collapse), or why that step was skipped. The upload itself never fails on it. */
+  statusHistory?: { rows: number } | { error: string };
+}
+
+// Orders card uploads also append each line's status to barm_amazon_order_status_history, which —
+// unlike barm_amazon_am_orders — is never pruned to the latest file's date range, so a cancellation
+// Amazon reported stays on record after an upload of another range. Insert-or-ignore on the
+// (order, SKU, last-updated-date, status) key, so re-uploading the same file adds nothing. Best-effort:
+// a failure (e.g. the table not created yet) is reported back but never fails the orders upload.
+async function appendOrderStatusHistory(rows: Parameters<typeof orderStatusHistoryRows>[0], sourceFile: string): Promise<{ rows: number } | { error: string }> {
+  const history = orderStatusHistoryRows(rows, sourceFile);
+  try {
+    for (let i = 0; i < history.length; i += 300) {
+      const { error } = await supabasePublic
+        .from("barm_amazon_order_status_history")
+        .upsert(history.slice(i, i + 300), { onConflict: ORDER_STATUS_HISTORY_KEY, ignoreDuplicates: true });
+      if (error) throw new Error(error.message);
+    }
+    return { rows: history.length };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    console.warn("[orders upload] status history not saved:", message);
+    return { error: message };
+  }
 }
 
 // Amazon's own orders/returns exports occasionally contain a literal
@@ -737,6 +881,11 @@ export function dedupeExactRows(rows: any[]): any[] {
 // overlaps previous data converges to the new data rather than duplicating it.
 export async function uploadReportFile(type: UploadReportType, file: File): Promise<UploadResult> {
   const rawRows = await parseReportFile(file);
+  return uploadParsedRows(type, rawRows, file.name);
+}
+
+/** The write half of uploadReportFile, on already-parsed rows. Exported so the tests can drive the real write path. */
+export async function uploadParsedRows(type: UploadReportType, rawRows: RawRow[], fileName: string): Promise<UploadResult> {
   const mapper = REPORT_MAPPER[type];
   const required = REQUIRED_FIELDS[type];
   const mapped = rawRows.map(mapper);
@@ -772,15 +921,20 @@ export async function uploadReportFile(type: UploadReportType, file: File): Prom
     const dates = deduped.map((r) => r[replaceDateField]).filter(Boolean).sort();
     const minDate = dates[0].slice(0, 10);
     const maxDate = dates[dates.length - 1].slice(0, 10);
-    await replaceDateRange(table, replaceDateField, !!REPLACE_IS_TIMESTAMP[type], minDate, maxDate);
     const naturalKey = REPLACE_UPSERT_KEY[type];
-    if (naturalKey) {
-      // last row wins per key (one upsert chunk may not touch the same key twice)
-      const byKey = new Map(deduped.map((r) => [naturalKey.split(",").map((f) => String(r[f] ?? "")).join("|"), r]));
-      await upsertInChunks(table, [...byKey.values()], naturalKey);
+    // last row wins per key (one upsert chunk may not touch the same key twice)
+    const toWrite = naturalKey
+      ? [...new Map(deduped.map((r) => [naturalKey.split(",").map((f) => String(r[f] ?? "")).join("|"), r])).values()]
+      : deduped;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const write = (rows: any[]) => (naturalKey ? upsertInChunks(table, rows, naturalKey) : insertInChunks(table, rows));
+    if (REPLACE_DAY_BY_DAY[type] && naturalKey) {
+      await replaceDaysWriteFirst(table, replaceDateField, naturalKey, toWrite, minDate, maxDate);
     } else {
-      await insertInChunks(table, deduped);
+      await replaceDateRange(table, replaceDateField, !!REPLACE_IS_TIMESTAMP[type], minDate, maxDate);
+      await write(toWrite);
     }
+    const statusHistory = type === "am_orders" ? await appendOrderStatusHistory(deduped, fileName) : undefined;
     if (PRUNE_TO_UPLOAD_RANGE[type]) {
       await pruneOutsideRange(table, replaceDateField, minDate, maxDate);
     }
@@ -788,6 +942,7 @@ export async function uploadReportFile(type: UploadReportType, file: File): Prom
       totalRows: rawRows.length,
       validRows: deduped.length,
       skippedRows: rawRows.length - deduped.length,
+      ...(statusHistory ? { statusHistory } : {}),
     };
   }
 
@@ -826,17 +981,38 @@ export interface ReportDataInfo {
   rowCount: number;
   minDate: string | null;
   maxDate: string | null;
+  /** Set when the summary could not be read (after retries) — the card must not show this as "No data". */
+  error?: string;
+}
+
+type InfoResult = { data?: unknown; count?: number | null; error: { message: string } | null };
+
+/** A read for the card summary, retried twice (0.5 s, 1 s) — these are cheap, so a busy moment usually clears. */
+async function readInfo(run: () => PromiseLike<InfoResult>): Promise<InfoResult> {
+  let last: InfoResult = { error: { message: "unknown error" } };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      last = await run();
+      if (!last.error) return last;
+    } catch (e) {
+      last = { error: { message: e instanceof Error ? e.message : String(e) } };
+    }
+    if (attempt < 3 && dayWriteOptions.retryDelayMs > 0) await new Promise((r) => setTimeout(r, 500 * attempt));
+  }
+  return last;
 }
 
 // Per-card "data on file" summary — a date range for date-scoped reports, or
-// just a row count for the two snapshot types (Price / FBA Inventory).
+// a plain row count for the snapshot types. A failed read returns `error`
+// instead of an empty summary, so a busy database never looks like lost data.
 export async function fetchReportDataInfo(type: UploadReportType): Promise<ReportDataInfo> {
   const table = REPORT_TABLE[type];
   const dateCol = DATE_COLUMN[type];
 
   if (!dateCol) {
-    const { count } = await supabasePublic.from(table).select("*", { count: "exact", head: true });
-    return { rowCount: count || 0, minDate: null, maxDate: null };
+    const res = await readInfo(() => supabasePublic.from(table).select("*", { count: "exact", head: true }) as PromiseLike<InfoResult>);
+    if (res.error) return { rowCount: 0, minDate: null, maxDate: null, error: res.error.message };
+    return { rowCount: res.count || 0, minDate: null, maxDate: null };
   }
 
   // Rows with no date yet (e.g. an SF/AM return not picked up, so its
@@ -844,13 +1020,15 @@ export async function fetchReportDataInfo(type: UploadReportType): Promise<Repor
   // Postgres sorts NULLs FIRST on a descending order by default, so without
   // this filter the "max date" query returns one of those blank rows instead
   // of the latest real date, showing an empty end date in the upload card.
-  const [{ data: minRows, count }, { data: maxRows }] = await Promise.all([
-    supabasePublic.from(table).select(dateCol, { count: "exact" }).not(dateCol, "is", null).order(dateCol, { ascending: true }).limit(1),
-    supabasePublic.from(table).select(dateCol).not(dateCol, "is", null).order(dateCol, { ascending: false }).limit(1),
+  const [minRes, maxRes] = await Promise.all([
+    readInfo(() => supabasePublic.from(table).select(dateCol, { count: "exact" }).not(dateCol, "is", null).order(dateCol, { ascending: true }).limit(1) as PromiseLike<InfoResult>),
+    readInfo(() => supabasePublic.from(table).select(dateCol).not(dateCol, "is", null).order(dateCol, { ascending: false }).limit(1) as PromiseLike<InfoResult>),
   ]);
-  const minDate = (minRows?.[0] as Record<string, string> | undefined)?.[dateCol] ?? null;
-  const maxDate = (maxRows?.[0] as Record<string, string> | undefined)?.[dateCol] ?? null;
-  return { rowCount: count || 0, minDate: minDate ? minDate.slice(0, 10) : null, maxDate: maxDate ? maxDate.slice(0, 10) : null };
+  const failed = minRes.error ?? maxRes.error;
+  if (failed) return { rowCount: 0, minDate: null, maxDate: null, error: failed.message };
+  const minDate = (minRes.data as Record<string, string>[] | null)?.[0]?.[dateCol] ?? null;
+  const maxDate = (maxRes.data as Record<string, string>[] | null)?.[0]?.[dateCol] ?? null;
+  return { rowCount: minRes.count || 0, minDate: minDate ? minDate.slice(0, 10) : null, maxDate: maxDate ? maxDate.slice(0, 10) : null };
 }
 
 export async function fetchAllReportDataInfo(): Promise<Record<UploadReportType, ReportDataInfo>> {
@@ -891,11 +1069,9 @@ export interface CampaignSkuWeight {
  * the map, which is what makes this safe to call straight from the editor UI.
  */
 export async function setCampaignSkus(campaignName: string, entries: CampaignSkuWeight[]): Promise<void> {
-  // Refuse bad input before the delete below: dropping an invalid weight here would
-  // remove the campaign's existing mapping and save nothing in its place.
-  const check = validateSkuWeightDraft(entries.map((e) => ({ sku: e.sku, weight: String(e.weight) })));
-  if (!check.ok) throw new Error(check.error);
-  const clean = check.entries;
+  const clean = entries
+    .map((e) => ({ sku: e.sku.trim(), weight: Number(e.weight) }))
+    .filter((e) => e.sku && Number.isFinite(e.weight) && e.weight > 0);
 
   const { error: delErr } = await supabasePublic
     .from("barm_amazon_campaign_sku_map")

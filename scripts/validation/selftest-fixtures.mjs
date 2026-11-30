@@ -77,13 +77,15 @@ for (let i = 0; i < 2; i++) { md("CANCELLED", `X${i}_1`, "2026-11-25", "2026-11-
 const woo = (num, ddmmyyyy, sku, name, qty, total) => add("barm_online_orders", { "Order Number": num, "Order Date": `${ddmmyyyy} 11:00:00`, "Order Status": "Received", SKU: sku, "Item Name": name, Quantity: String(qty), "Order Total Amount": String(total), "created at": "2026-10-30T00:00:00Z" });
 ["16", "17", "18", "19", "20"].forEach((d, i) => woo(`W${i}`, `${d}-10-2026`, "SCG-B-1", "Postpartum Kit", 1, 2699));
 let shop = 0;
-const shopify = (day, over = {}) => add("barm_shopify_order_lines_live", {
-  order_gid: `gid://shopify/Order/${++shop}`, order_created_at: `${day} 06:00:00+00`, is_test: false, cancelled_at: null, financial_status: "paid",
-  sku: "", title: "Postpartum kit", quantity: 2, refunded_quantity: 0, line_total: 5398, ...over,
+// Shopify through barm_shopify_orders_summary (one row per real order), as the Shopify tab reads it.
+const shopify = (day, over = {}) => add("rpc/barm_shopify_orders_summary", {
+  order_gid: `gid://shopify/Order/${++shop}`, order_name: `#${1000 + shop}`, order_number: 1000 + shop, order_date: day,
+  order_created_at: `${day}T06:00:00+00:00`, is_cancelled: false, order_total_price: 5398, order_subtotal_price: 5398, order_total_tax: 0,
+  order_total_shipping: 0, order_total_discounts: 0, item_quantity: 2,
+  items: [{ title: "Postpartum kit", variant_title: null, sku: null, quantity: 2, refunded_quantity: 0, price: 2699, line_total: 5398 }], ...over,
 });
-for (const d of days("2026-10-23", "2026-10-29")) shopify(d); // one 2-unit order a day, no SKU → mapped to SCG-B-1 by name
-shopify("2026-10-25", { cancelled_at: "2026-10-26 10:00:00+00" }); // cancelled — must not count
-shopify("2026-10-26", { financial_status: "voided", cancelled_at: "2026-10-26 12:00:00+00", line_total: 0 }); // voided — must not count
+for (const d of days("2026-10-23", "2026-10-29")) shopify(d); // one 2-unit order a day → mapped to SCG-B-1 by name
+shopify("2026-10-25", { is_cancelled: true }); // cancelled — must not count
 // Uploaded Shopify file rows are NOT a source any more — must be ignored.
 add("barm_daily_google_orders", { invoice: "SHOPIFY-2026-10-23-Postpartum kit", order_date: "2026-10-23", product_name: "Postpartum kit", quantity: 99, price: 2699 });
 

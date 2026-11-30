@@ -1,6 +1,7 @@
 import { fetchAllRows, isGenuineAmReturn, isGenuineFbaReturn } from "@/lib/historicalAnalysisReportExport";
 import { istDayWindowUtc, istDateOnly, isStandardOrderId } from "@/lib/amazonReportShared";
-import { dedupeSellerFlexReturns } from "@/lib/amazonSpendRules";
+import { dedupeSellerFlexReturns, spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
+import { isSpCardRow, isCampaignCardRow, allocateCampaignSpend } from "@/lib/amazonAdSourceRules";
 import { fetchMisAmazonOrders, fetchMisAmazonReturns, fetchMisFbaReturns, fetchMisSellerFlexReturns, fetchAllMisReportDataInfo } from "@/lib/misAdapters";
 import { staleSourceWarnings } from "@/lib/reportCoverage";
 import { categorizeTitle, resolveProductName } from "@/lib/categoryMap";
@@ -68,8 +69,16 @@ export async function loadAmazonSkuPeriodData(opts: {
   // Sponsored Products spend/clicks per SKU per period (adsOf/hasAdData) — only the weekly
   // report's insights use it, so callers that don't can skip the fetch.
   includeAds?: boolean;
+  // Stock on hand (the inventory ledger, ~73k rows) — only the reports' "Low stock" reason uses it,
+  // so the Overall summary skips it; stock then reads as unknown, never as 0.
+  includeStock?: boolean;
+  // Overall page only: days after the last MIS amazon_orders day are read from the daily "Last 7
+  // days" upload (barm_daily_am_orders) instead of showing ₹0 — see dailyOrderFallbackRules.ts.
+  /** @deprecated No effect: every report now gets the daily-upload fill per order, inside
+   *  fetchMisAmazonOrders (misAdapters.ts). Kept so existing callers still compile. */
+  fillFromDailyUpload?: boolean;
 }) {
-  const { periods, includeAds = true } = opts;
+  const { periods, includeAds = true, includeStock = true } = opts;
   if (periods.length === 0) throw new Error("loadAmazonSkuPeriodData: no periods");
   const rangeStart = periods[0].start;
   const rangeEnd = periods[periods.length - 1].end;
@@ -96,7 +105,7 @@ export async function loadAmazonSkuPeriodData(opts: {
   const coveragePromise = fetchAllMisReportDataInfo();
   // Fetch every relevant row once across the whole span of the periods, split by date in memory
   // below — same "fetch once, filter per window" approach historicalAnalysisReportExport.ts uses for its 30/7-day windows.
-  const [orderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
+  const [orderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, campaignAdRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
     fetchMisAmazonOrders((q) => q.gte("purchase_datetime", ordersWindow.gte).lt("purchase_datetime", ordersWindow.lt)),
     fetchMisAmazonReturns((q) => q.gte("return_request_date", rangeStart).lte("return_request_date", rangeEnd)),
     fetchMisFbaReturns((q) =>
@@ -112,15 +121,24 @@ export async function loadAmazonSkuPeriodData(opts: {
     // it to `ledger_date <= rangeEnd` matched nothing, so every FBA SKU read as 0 units and
     // every decliner was labelled "Low stock — check replenishment" (A019-14 was flagged at 0 units
     // while actually holding 277). Take the whole snapshot and pick its latest date below.
-    fetchAllRows("barm_amazon_inventory_ledger", (q) => q.eq("disposition", "SELLABLE")),
+    includeStock ? fetchAllRows("barm_amazon_inventory_ledger", (q) => q.eq("disposition", "SELLABLE")) : Promise.resolve([]),
     // Sponsored-Products performance per advertised SKU per day — lets the category insights below
     // attribute a decline to ad pull-back rather than guessing. Optional: an account with no ads
     // uploaded simply yields no rows, and the campaign reason never fires.
     includeAds
       ? fetchAllRows("barm_amazon_sp_advertised_product", (q) =>
           q.gte("report_date", rangeStart).lte("report_date", rangeEnd)
-        ).catch(() => [])
+        ).then((rows) => rows.filter(isSpCardRow)).catch(() => [])
       : Promise.resolve([]),
+    // Sponsored Brands / Display spend from their own cards plus the campaign-to-SKU mapping — the
+    // SKU attribution the SP card can't carry (it has no Brand/Display rows). Optional like the SP rows.
+    includeAds
+      ? Promise.all([
+          fetchAllRows("barm_amazon_sb_campaign", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd)),
+          fetchAllRows("barm_amazon_sd_campaign", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd)),
+          fetchAllRows("barm_amazon_campaign_sku_map", (q) => q, ["campaign_name", "sku"]),
+        ]).then(([sb, sd, map]) => ({ rows: [...sb, ...sd].filter(isCampaignCardRow), map })).catch(() => ({ rows: [], map: [] }))
+      : Promise.resolve({ rows: [], map: [] }),
     fetchProductMasterMap(),
     fetchMasterSkuidMap(),
     fetchMasterSkuidAmazonCatalog(),
@@ -211,6 +229,8 @@ export async function loadAmazonSkuPeriodData(opts: {
     set.add(orderId);
   };
   const orderCountOf = (sku: string, label: string) => orderIdsBySkuPeriod.get(`${sku}|${label}`)?.size || 0;
+  // Order ids with a cancelled line, per period (the Overall page counts the ones with no live line).
+  const cancelledOrdersByPeriod = new Map<string, Set<string>>();
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   orderRows.forEach((r: any) => {
@@ -224,7 +244,14 @@ export async function loadAmazonSkuPeriodData(opts: {
     if (r.product_name && !nameBySku.has(r.sku)) nameBySku.set(r.sku, r.product_name);
     // A cancelled order never became revenue. Amazon still exports a row for it, usually with no
     // quantity but occasionally carrying a price — counting those added phantom sales.
-    if (String(r.order_status || "").toLowerCase().startsWith("cancelled")) return;
+    if (String(r.order_status || "").toLowerCase().startsWith("cancelled")) {
+      if (r.amazon_order_id && isStandardOrderId(r.amazon_order_id)) {
+        const set = cancelledOrdersByPeriod.get(pd.label) ?? new Set<string>();
+        set.add(String(r.amazon_order_id));
+        cancelledOrdersByPeriod.set(pd.label, set);
+      }
+      return;
+    }
     // Non-standard order IDs ("S02-..." instead of "NNN-NNNNNNN-NNNNNNN") aren't
     // real sales — historicalAnalysisReportExport.ts already excludes these,
     // verified against the seller's own workbook (every S02- row is absent from
@@ -250,8 +277,9 @@ export async function loadAmazonSkuPeriodData(opts: {
 
   // ── Ad spend/clicks per SKU per period (Sponsored Products) ──
   const adsBySkuPeriod = new Map<string, { spend: number; adSales: number; clicks: number; impressions: number }>();
-  // Plain sum of every SP-table row's raw spend (no orphan-campaign divisor), including the seller's
-  // per-SKU split of Brand/Display spend — the SKU attribution the seller wants counted (24 Sep 2026).
+  // Plain sum of every SP-card row's raw spend (no orphan-campaign divisor). Rows the daily combined
+  // upload wrote (incl. its per-SKU Brand/Display split) are left out — that upload feeds the 7-Day
+  // Ad Spend Report alone (amazonAdSourceRules.ts, 27 Oct 2026).
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   adRows.forEach((r: any) => {
     const sku = r.advertised_sku;
@@ -266,8 +294,26 @@ export async function loadAmazonSkuPeriodData(opts: {
     cur.impressions += Number(r.impressions) || 0;
     adsBySkuPeriod.set(key, cur);
   });
+  // Brand/Display spend per SKU from the SB/SD cards, spread by the campaign-to-SKU mapping (spend
+  // only — those cards carry no per-SKU sales, clicks or impressions). A campaign-day already split per
+  // SKU in the SP rows is skipped so it never counts twice; unmapped spend reaches no SKU, as in the
+  // other reports. This replaces the per-SKU Brand/Display split the daily combined upload used to
+  // put in the SP table, which this loader no longer reads (27 Oct 2026).
+  const splitDays = spCampaignDays(adRows);
+  const { allocations: campaignAllocations } = allocateCampaignSpend(
+    campaignAdRows.rows.filter((r) => !isSplitCoveredCampaignRow(r, splitDays)),
+    campaignAdRows.map,
+  );
+  campaignAllocations.forEach((a) => {
+    const pd = periodForDate(a.report_date);
+    if (!pd) return;
+    const key = `${a.sku}|${pd.label}`;
+    const cur = adsBySkuPeriod.get(key) || { spend: 0, adSales: 0, clicks: 0, impressions: 0 };
+    cur.spend += a.spend;
+    adsBySkuPeriod.set(key, cur);
+  });
   const adsOf = (sku: string, label: string) => adsBySkuPeriod.get(`${sku}|${label}`);
-  const hasAdData = adRows.length > 0;
+  const hasAdData = adRows.length > 0 || campaignAllocations.length > 0;
   // Return rows name the product too — a SKU with returns but no orders in the window otherwise
   // showed as its raw SKU and could be filed under "Other", which the report hides (amazonReturnRules.ts).
   const returnNameBySku = new Map<string, string>();
@@ -496,6 +542,6 @@ export async function loadAmazonSkuPeriodData(opts: {
   return {
     dataPulledAt, dataThrough, staleDays, returnCoverageWarnings,
     products, rows, visibleRows, rowsByCategory, catBySku, categoryAgg, periodTotals,
-    stockOf, adsOf, hasAdData, orderCountOf, orderIdsBySkuPeriod,
+    stockOf, adsOf, hasAdData, orderCountOf, orderIdsBySkuPeriod, cancelledOrdersByPeriod,
   };
 }

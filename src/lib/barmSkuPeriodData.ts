@@ -5,8 +5,7 @@ import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/product
 import { fetchMasterSkuidMap, buildMasterSkuidResolver } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
-import { fetchAllRows } from "@/lib/amazonReportShared";
-import { shopifyLiveLines, skuIndexFromWoo } from "@/lib/barmWebsiteSourceRules";
+import { shopifyLinesFromOrders, skuIndexFromWoo } from "@/lib/barmWebsiteSourceRules";
 
 // BARM's counterpart of loadAmazonSkuPeriodData / loadMeeshoSkuPeriodData — the same per-SKU
 // per-period shape, so the BARM Weekly Sales Report runs through weeklySalesExport.ts's exact
@@ -27,11 +26,6 @@ import { shopifyLiveLines, skuIndexFromWoo } from "@/lib/barmWebsiteSourceRules"
 
 export const BARM_MULTI_SKU = "MULTI-PRODUCT";
 
-function addDays(iso: string, n: number): string {
-  const d = new Date(`${iso}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
-}
 const MULTI_NAME = "Multi-product orders (not split)";
 const MULTI_CATEGORY = "Multi-product orders";
 
@@ -45,10 +39,9 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
   let shopifyError: string | null = null;
   const [wooOrders, shopifyRows, productMaster, masterSkuid, productMarketing] = await Promise.all([
     fetchBarmOnlineOrders(),
-    // Shopify — the website's current store, LIVE from Shopify's webhooks (barm_shopify_orders_v2,
-    // test orders removed by the view). One row per order line; filtered to the report's range with a
-    // day of margin either side for the IST shift (barmWebsiteSourceRules.ts decides the IST day).
-    fetchAllRows("barm_shopify_order_lines_live", (q) => q.gte("order_created_at", `${addDays(periods[0].start, -1)}T00:00:00Z`).lt("order_created_at", `${addDays(rangeEnd, 1)}T23:59:59Z`), ["order_created_at", "id"])
+    // Shopify — the website's current store, LIVE from Shopify's webhooks, read through the same
+    // read-only database function and rules as the Shopify tab and Overall page (shopifyOrders.ts).
+    import("@/lib/shopifyOrders").then((m) => m.fetchShopifyOrdersInRange(periods[0].start, rangeEnd))
       .catch((e: unknown) => { shopifyError = e instanceof Error ? e.message : String(e); return []; }),
     fetchProductMasterMap(),
     fetchMasterSkuidMap(),
@@ -65,7 +58,7 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
   // Every WooCommerce order (history, ends 21 Sep 2026) plus every live Shopify order (from 17 Sep 2026).
   // The two stores never share an order number, so nothing is dropped or counted twice.
   const orders = wooOrders;
-  const shopifyLines = shopifyLiveLines(shopifyRows);
+  const shopifyLines = shopifyLinesFromOrders(shopifyRows);
   const orderDates = [...orders.map((o) => o.order_date), ...shopifyLines.map((l) => l.order_date)].sort();
   const dataThrough = orderDates.length ? orderDates[orderDates.length - 1] : null;
   const staleDays = dataThrough
@@ -73,10 +66,10 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
     : 0;
   const returnCoverageWarnings = [
     "Website returns are not tracked in the order data, so All Returns and Customer Returns are 0 and Total Orders equals Orders.",
-    "Website sources: WooCommerce (barm_online_orders, orders up to 21.09.2026) and Shopify live orders (barm_shopify_order_lines_live, from 17.09.2026; cancelled, voided and refunded units excluded). Shopify Sales = line total (tax-inclusive, after discounts, without shipping); WooCommerce Sales = Order Total Amount (includes shipping).",
+    "Website sources: WooCommerce (barm_online_orders, orders up to 21.09.2026) and Shopify live orders (from 17.09.2026), read exactly as the Shopify tab reads them (barm_shopify_orders_summary; cancelled orders left out). Sales = order total incl. tax and shipping for both stores; a Shopify order's total is shared across its products by line value. Products are keyed by name, as on the Shopify tab.",
   ];
   if (shopifyError) {
-    returnCoverageWarnings.push(`⚠ Shopify live orders (barm_shopify_order_lines_live) could not be read (${shopifyError}) — website sales from Shopify are missing.`);
+    returnCoverageWarnings.push(`⚠ Shopify orders (barm_shopify_orders_summary) could not be read (${shopifyError}) — website sales from Shopify are missing.`);
   }
 
   const nameBySku = new Map<string, string>();
@@ -114,7 +107,7 @@ export async function loadBarmSkuPeriodData(opts: { periods: PeriodWindow[] }): 
   shopifyLines.forEach((l) => {
     const pd = periodForDate(l.order_date);
     if (!pd) return;
-    const sku = l.sku || skuForTitle(l.title) || l.title || "(no product name)";
+    const sku = skuForTitle(l.key) || l.key;
     if (!nameBySku.has(sku)) nameBySku.set(sku, l.title);
     add(sku, pd.label, l.quantity, l.sales, l.order_id);
   });

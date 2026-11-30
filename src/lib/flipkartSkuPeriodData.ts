@@ -28,7 +28,7 @@ function fmtDot(iso: string): string {
   return `${d}.${m}.${y}`;
 }
 
-export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData> {
+export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>> }> {
   const { periods } = opts;
   if (periods.length === 0) throw new Error("loadFlipkartSkuPeriodData: no periods");
   const rangeStart = periods[0].start;
@@ -88,10 +88,19 @@ export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] 
   const orderIdsBySkuPeriod = new Map<string, Set<string>>();
   // Units per (order, SKU) per period — the grain the invoice data is keyed on.
   const pairUnits = new Map<string, { sku: string; label: string; key: string; units: number }>();
+  // Orders with a cancelled line, per period — the Overall page counts the ones with no live line
+  // (channelSummary.ts summarize), the same as Meesho.
+  const cancelledOrdersByPeriod = new Map<string, Set<string>>();
   orderRows.forEach((r) => {
     const sku = String(r.sku || "").trim();
     const pd = periodForDate(r.order_date);
-    if (!sku || !pd || isFkCancelled(r.order_item_status)) return;
+    if (!sku || !pd) return;
+    if (isFkCancelled(r.order_item_status)) {
+      const set = cancelledOrdersByPeriod.get(pd.label) ?? new Set<string>();
+      set.add(fkOrderIdOf(r));
+      cancelledOrdersByPeriod.set(pd.label, set);
+      return;
+    }
     if (r.product_title && !nameBySku.has(sku)) nameBySku.set(sku, String(r.product_title));
     ensure(sku, pd.label).orders += Number(r.quantity) || 0;
     const key = `${sku}|${pd.label}`;
@@ -208,5 +217,6 @@ export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] 
     stockOf: () => undefined, adsOf: () => undefined, hasAdData: false,
     orderCountOf: (sku: string, label: string) => orderIdsBySkuPeriod.get(`${sku}|${label}`)?.size || 0,
     orderIdsBySkuPeriod,
+    cancelledOrdersByPeriod,
   };
 }

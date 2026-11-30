@@ -4,6 +4,7 @@ import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
 import { loadMeeshoSkuPeriodData } from "@/lib/meeshoSkuPeriodData";
 import { loadBarmSkuPeriodData } from "@/lib/barmSkuPeriodData";
 import { DEFAULT_GST_MULTIPLIER } from "@/lib/masterProductSkuid";
+import { amazonSpendWithDailyFillIn } from "@/lib/amazonAdSourceRules";
 
 // Short "this period vs the previous period" summary for the Meesho, BARM and Flipkart Overview
 // pages, for the date range selected at the top of the dashboard. Meesho and BARM reuse the same
@@ -17,6 +18,8 @@ export interface PeriodSummary {
   customerReturns: number;
   netOrders: number; // units − all returns
   adSpendTax: number | null;
+  /** Orders cancelled before shipping (every line cancelled); undefined = not tracked for this channel. */
+  cancelledOrders?: number;
 }
 
 export interface ChannelSummary {
@@ -52,7 +55,7 @@ function periodsFor(start: string, end: string): PeriodWindow[] {
   ];
 }
 
-function summarize(data: WeeklySkuPeriodData, label: string, basis: "total" | "gross" = "total"): PeriodSummary {
+function summarize(data: WeeklySkuPeriodData & { cancelledOrdersByPeriod?: Map<string, Set<string>> }, label: string, basis: "total" | "gross" = "total"): PeriodSummary {
   const t = data.periodTotals.find((p) => p.label === label)!;
   // Distinct orders across all SKUs — an order holding two SKUs is one order, not two (same as the
   // weekly report's own order count).
@@ -70,6 +73,10 @@ function summarize(data: WeeklySkuPeriodData, label: string, basis: "total" | "g
     customerReturns: t.customerReturns,
     netOrders: t.totalOrders,
     adSpendTax: null,
+    // an order with any live line counts as an order, not a cancellation
+    cancelledOrders: data.cancelledOrdersByPeriod
+      ? [...(data.cancelledOrdersByPeriod.get(label) ?? [])].filter((id) => !orderIds.has(id)).length
+      : undefined,
   };
 }
 
@@ -146,14 +153,29 @@ async function spendTaxIn(table: string, col: string, start: string, end: string
   return (rows as any[]).reduce((t, r) => t + (Number(r[col]) || 0), 0) * DEFAULT_GST_MULTIPLIER;
 }
 
-/** Amazon, from the same MIS tables and rules as the Amazon Weekly Sales Report. */
+/** Amazon ad spend (with GST) the same way the Ad Spend Report counts it: every Sponsored Products
+ *  row (which already carries the seller's per-SKU split of Brand/Display spend) plus each Sponsored
+ *  Brands / Display campaign-day that has no such split, so nothing is counted twice — and, for days the
+ *  SP card has no rows (it stopped 29 Oct 2026), the daily upload (barm_daily_am_ads), as the page's
+ *  Advertising section counts it (amazonSpendRowsWithDailyFill). */
+async function amazonSpendTaxIn(start: string, end: string): Promise<number> {
+  const [sp, sb, sd, daily] = await Promise.all(
+    ["barm_amazon_sp_advertised_product", "barm_amazon_sb_campaign", "barm_amazon_sd_campaign", "barm_daily_am_ads"].map((t) =>
+      fetchAllRows(t, (q) => q.gte("report_date", start).lte("report_date", end)).catch(() => [])
+    )
+  );
+  return amazonSpendWithDailyFillIn(sp, sb, sd, daily, start, end).spend * DEFAULT_GST_MULTIPLIER;
+}
+
+/** Amazon, from the same MIS tables and rules as the Amazon Weekly Sales Report — plus the daily
+ *  upload for days the MIS orders table doesn't reach yet. */
 export async function fetchAmazonSummary(start: string, end: string): Promise<ChannelSummary> {
   const periods = periodsFor(start, end);
   const { loadAmazonSkuPeriodData } = await import("@/lib/amazonSkuPeriodData");
   const [data, spendCur, spendPrev] = await Promise.all([
-    loadAmazonSkuPeriodData({ periods, includeAds: false }),
-    spendTaxIn("barm_amazon_sp_advertised_product", "spend", start, end),
-    spendTaxIn("barm_amazon_sp_advertised_product", "spend", periods[0].start, periods[0].end),
+    loadAmazonSkuPeriodData({ periods, includeAds: false, includeStock: false, fillFromDailyUpload: true }),
+    amazonSpendTaxIn(start, end),
+    amazonSpendTaxIn(periods[0].start, periods[0].end),
   ]);
   const gross = (label: string) => data.visibleRows.reduce((t, p) => { const s = p.periods[label]; return t + (s ? s.price * s.orders : 0); }, 0);
   return {
@@ -163,7 +185,7 @@ export async function fetchAmazonSummary(start: string, end: string): Promise<Ch
     previousRange: periods[0],
     dataThrough: data.dataThrough,
     salesLabel: "Gross Sales",
-    note: "Amazon: order item prices before returns; returns = AM + FBA + SellerFlex; Sponsored Products spend.",
+    note: "Amazon: order item prices before returns; returns = AM + FBA + SellerFlex; ad spend = Sponsored Products + Brand/Display. Days the MIS orders table doesn't reach yet come from the daily \"Last 7 days\" upload.",
   };
 }
 
