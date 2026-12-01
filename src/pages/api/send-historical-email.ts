@@ -13,6 +13,7 @@ import * as XLSX from "xlsx-js-style";
 import { buildHistoricalAnalysisReportWorkbook, slimHistoricalWorkbookForEmail } from "@/lib/historicalAnalysisReportExport";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
+import { WEEKLY_MONTHLY_RECIPIENTS } from "@/lib/channelSalesReportRules";
 
 // See send-email.ts's own config comment — this route does the slow part (Supabase fetch across
 // 30/7-day windows) before even calling send-email, so it needs the same raised Vercel timeout.
@@ -68,8 +69,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   // Only a signed server call may choose recipients; a browser request always goes to the fixed
   // distribution list, whatever to/cc its body carries.
   const trusted = isInternalRequest(req.headers);
-  const toAddr = trusted && to !== undefined ? to : DEFAULT_TO;
-  const ccAddr = trusted && cc !== undefined ? cc : DEFAULT_CC;
+  // While the platform reports are being tested, the Reports page "Send" goes to Dhanush only
+  // (user, 1 Dec 2026) — no cc. DEFAULT_TO / DEFAULT_CC stay here for when the full list returns.
+  void DEFAULT_TO; void DEFAULT_CC;
+  const toAddr = trusted && to !== undefined ? to : WEEKLY_MONTHLY_RECIPIENTS.join(",");
+  const ccAddr = trusted && cc !== undefined ? cc : "";
 
   try {
     const result = await buildHistoricalAnalysisReportWorkbook({ endDate, accountName });

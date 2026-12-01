@@ -3,7 +3,9 @@
 import { useState, useEffect } from "react";
 import { Download, Loader2 } from "lucide-react";
 import { useDashboard } from "@/lib/DashboardContext";
-import { ChannelSalesReportCard } from "@/components/ChannelSalesReportCard";
+import { PlatformReportCard } from "@/components/PlatformReportCard";
+import { exportShopifyWeeklySalesReport } from "@/lib/shopifyWeeklySalesExport";
+import { exportChannelHistoricalReport } from "@/lib/channelHistoricalReportExport";
 import { exportToExcel } from "@/lib/excelExport";
 import { fetchShopifyOrdersDataInfo, fetchShopifyOrdersInRange, shopifyTotals } from "@/lib/shopifyOrders";
 
@@ -83,8 +85,45 @@ export default function ShopifyReportsPage() {
         <p className="text-muted-foreground text-sm">Shopify · Download and export order reports</p>
       </div>
 
-      {/* Website = WooCommerce history + live Shopify, the same report as on the B-ARM Website tab. */}
-      <ChannelSalesReportCard channel="website" />
+      {/* Same two reports as the Amazon Download page, from live Shopify orders. */}
+      <PlatformReportCard
+        title="Shopify Weekly Sales Report (SKU-wise)"
+        downloadLabel="Download Weekly Report"
+        onDownload={async () => {
+          const res = await exportShopifyWeeklySalesReport({ endDate: endDate || undefined });
+          return (
+            `Downloaded ${res.filename} (${res.lastWeek.start} to ${res.thisWeek.end}) — ${res.skuCount} products.` +
+            (res.staleDays > 0 && res.dataThrough ? ` ⚠ Shopify orders only reach ${res.dataThrough}.` : "")
+          );
+        }}
+        sendBody={{ channel: "shopify", report: "weekly", endDate: endDate || undefined }}
+        description={
+          <>
+            The Amazon Weekly Sales Report&apos;s sheets and formulas (Growth Summary, Category Breakdown, Shopify
+            Sales, Executive Dashboard, CEO Decision Center) from live Shopify orders, comparing last week vs this
+            week. Uses the date selected at the top of the dashboard ({endDate || "yesterday"}) as the end of
+            &quot;this week&quot;. Returns are not in the Shopify feed, so they read &quot;Not tracked&quot;.
+          </>
+        }
+      />
+
+      <PlatformReportCard
+        title="Generate Historical 7/30 Days Analysis Report"
+        downloadLabel="Generate & Download"
+        disabled={!endDate}
+        onDownload={async () => {
+          const res = await exportChannelHistoricalReport({ channel: "shopify", endDate });
+          return `Downloaded ${res.filename} — ${res.skuCount} products.` + (res.staleDays > 0 && res.dataThrough ? ` ⚠ Shopify orders only reach ${res.dataThrough}.` : "");
+        }}
+        sendBody={{ channel: "shopify", report: "historical", endDate }}
+        description={
+          <>
+            Price, Units, Orders, Returns, Final and Sales per product for a trailing 30-day window against a trailing
+            7-day one, both ending on the date selected at the top of the dashboard ({endDate || "yesterday"}). Google
+            / Meta ad spend is not split per product, so there are no per-product Spend, CPC, ACOS or TACOS columns.
+          </>
+        }
+      />
 
       <div className="glass rounded-2xl border border-border p-6 shadow-sm">
         <h3 className="font-bold text-sm mb-1">Shopify Orders (order-wise)</h3>

@@ -1,6 +1,5 @@
 "use client";
 
-import { ChannelSalesReportCard } from "@/components/ChannelSalesReportCard";
 import { useState, useEffect, useCallback } from "react";
 import { useDashboard } from "@/lib/DashboardContext";
 import { BarChart3, FileSpreadsheet, Download, FileText, CheckCircle2, Loader2, RotateCcw, Send } from "lucide-react";
@@ -513,9 +512,6 @@ export default function ReportsPage() {
         </p>
       </div>
 
-      {/* Weekly & Monthly Sales Report — B-ARM data only (the barm_* / MIS tables), so not on the Lkn account. */}
-      {keySlot === "B" && <ChannelSalesReportCard channel="amazon" />}
-
       <div className="glass rounded-2xl border border-border p-6 shadow-sm">
         <h3 className="font-bold text-sm mb-1 flex items-center gap-2">
           Amazon Weekly Sales Report (SKU-wise)
@@ -547,7 +543,7 @@ export default function ReportsPage() {
           <button
             onClick={handleSendWeeklyEmail}
             disabled={weeklySending}
-            title="Emails the same workbook to the usual distribution list instead of downloading it"
+            title="Emails the same workbook instead of downloading it"
             className="px-4 py-2 bg-white dark:bg-white/10 border border-border hover:border-primary/50 text-foreground text-xs font-bold rounded-lg transition-colors flex items-center gap-2 shadow-sm disabled:opacity-50"
           >
             {weeklySending ? (
@@ -597,7 +593,7 @@ export default function ReportsPage() {
           <button
             onClick={handleSendHistoricalEmail}
             disabled={histSending || !endDate}
-            title="Emails the same workbook to the usual distribution list instead of downloading it"
+            title="Emails the same workbook instead of downloading it"
             className="px-4 py-2 bg-white dark:bg-white/10 border border-border hover:border-primary/50 text-foreground text-xs font-bold rounded-lg transition-colors flex items-center gap-2 shadow-sm disabled:opacity-50"
           >
             {histSending ? (

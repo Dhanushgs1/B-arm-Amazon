@@ -75,7 +75,7 @@ async function runForSlot(req: NextApiRequest, slot: string, isMonday: boolean, 
         searchTermMonthly: !!(s.searchTermMonthly ?? slot === "B"),
         ratingDrop: isMonday && !!(s.ratingDropAlerts ?? slot === "B"),
         weekly: isMonday && !!s.weeklySummary,
-        monthly: !!s.monthlySummary && (slot === "B" ? "monthly-sales-report decides (from the 3rd, once per month)" : isFirstOfMonth),
+        monthly: isFirstOfMonth && !!s.monthlySummary,
       },
     };
   }
@@ -148,12 +148,9 @@ async function runForSlot(req: NextApiRequest, slot: string, isMonday: boolean, 
     results.weekly = await callReportEndpoint(req, "/api/weekly-report", acct, `[${slot}] Weekly report`);
   }
   // The Historical 7/30 Day Analysis Report and Daily Ad Spend Report stay manual-only — see handler() below.
-  // Monthly: B-ARM gets the real monthly sales email (monthly-sales-report.ts) — asked daily, it goes
-  // from the 3rd once every marketplace's data covers the month, at most once per month. Lkn (slot A)
-  // has none of that data, so it keeps the old placeholder on the 1st, unchanged.
-  if (s.monthlySummary && slot === "B") {
-    results.monthly = await callReportEndpoint(req, "/api/monthly-sales-report", { to: s.notifEmail, cc: s.ccEmail || undefined }, `[${slot}] Monthly sales report`);
-  } else if (isFirstOfMonth && s.monthlySummary) {
+  // The automatic "Weekly & Monthly Sales Report" monthly mail (monthly-sales-report.ts) was removed with
+  // that Download card (user, 1 Dec 2026) — back to the placeholder on the 1st, as before.
+  if (isFirstOfMonth && s.monthlySummary) {
     try {
       await sendMonthlyPlaceholder(req, s.notifEmail, s.ccEmail);
       results.monthly = { ok: true };

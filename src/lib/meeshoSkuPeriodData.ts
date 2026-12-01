@@ -133,17 +133,19 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] })
     if (r.type_of_return.trim().toLowerCase() === "customer return") s.returns += r.quantity;
   });
 
-  const adsBySkuPeriod = new Map<string, { spend: number; adSales: number; clicks: number; impressions: number }>();
+  const adsBySkuPeriod = new Map<string, { spend: number; adSales: number; clicks: number; impressions: number; adUnits: number }>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (adRows as any[]).forEach((r) => {
     const sku = String(r.sku || "").trim();
     const pd = periodForDate(r.report_date ? String(r.report_date).slice(0, 10) : null);
     if (!sku || !pd) return;
     const key = `${sku}|${pd.label}`;
-    const cur = adsBySkuPeriod.get(key) || { spend: 0, adSales: 0, clicks: 0, impressions: 0 };
+    const cur = adsBySkuPeriod.get(key) || { spend: 0, adSales: 0, clicks: 0, impressions: 0, adUnits: 0 };
     cur.spend += Number(r.spend) || 0;
     cur.clicks += Number(r.clicks) || 0;
     cur.impressions += Number(r.views) || 0;
+    // Orders the ad report credits to the ad (Historical 7/30 report's CPC/ACOS only).
+    cur.adUnits += Number(r.orders_by_ad) || 0;
     adsBySkuPeriod.set(key, cur);
   });
   const adsOf = (sku: string, label: string) => adsBySkuPeriod.get(`${sku}|${label}`);
