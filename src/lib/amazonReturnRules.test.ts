@@ -29,3 +29,14 @@ test("return unit value = Order Amount ÷ Order quantity over valid rows", () =>
   assert.equal(returnUnitValue([{ order_amount: 798, order_quantity: 2 }, { order_amount: 0, order_quantity: 1 }, { order_amount: 401, order_quantity: 1 }]), 1199 / 3);
   assert.equal(returnUnitValue([]), 0);
 });
+
+test("a genuine ₹0 shipment (e.g. a free replacement) adds units but no sales", () => {
+  // 3 units ordered, one of them a ₹0 line: gross is the two paid lines only.
+  const f = periodFigures({ orders: 3, allReturns: 0, totalSales: 798 }, 999);
+  assert.equal(f.totalSales, 798);
+  assert.equal(f.price, 266);
+  // a week whose only order was ₹0 stays ₹0 — the fallback price is for weeks with returns and NO orders
+  const z = periodFigures({ orders: 1, allReturns: 0, totalSales: 0 }, 999);
+  assert.equal(z.totalSales, 0);
+  assert.equal(z.price, 0);
+});

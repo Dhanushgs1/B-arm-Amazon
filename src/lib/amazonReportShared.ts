@@ -57,7 +57,10 @@ export async function fetchAllRows(table: string, apply: (q: any) => any, orderB
     if (rows.length < PAGE) break;
     from += PAGE;
   }
-  return all;
+  // Local test only: src/lib/devSourceOverlay.ts may install a hook that patches source rows in memory
+  // (never in production — setSourceOverlay refuses there). Absent hook = rows unchanged.
+  const hook = (globalThis as { __barmSourceOverlay?: (t: string, r: unknown[]) => unknown[] }).__barmSourceOverlay;
+  return hook ? (hook(table, all) as any[]) : all;
 }
 
 /**
@@ -75,7 +78,7 @@ export async function fetchAllRowsKeyset(table: string, columns: string, apply: 
     let rows: { id: number }[] = [];
     let error: { message: string } | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
-      let q = apply(supabasePublic.from(table).select(`id,${columns}`));
+      let q = apply(supabasePublic.from(table).select(columns === "*" ? "*" : `id,${columns}`));
       if (lastId !== null) q = q.gt("id", lastId);
       const res = await q.order("id", { ascending: true }).limit(PAGE);
       error = res.error;

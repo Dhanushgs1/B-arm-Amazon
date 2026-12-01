@@ -267,11 +267,10 @@ export async function loadAmazonSkuPeriodData(opts: {
     // a qty-2 line of a ₹399 product carries item_price 798, not 399. Multiplying by qty again
     // inflated every multi-unit order (verified against barm_amazon_am_orders: 0 of 282
     // multi-qty rows match a per-unit reading, 227 match line-total).
-    // Some despatched rows arrive with item_price 0 despite real units (whole SKUs, e.g.
-    // B-OVU-STRIPS-PK10-3's 30 shipped units, reported ₹0) — fall back to the listing price so
-    // that revenue isn't silently dropped.
-    const linePrice = Number(r.item_price) || 0;
-    s.totalSales += linePrice > 0 ? linePrice : qty * (catalogPriceBySku.get(r.sku) || 0);
+    // A line Amazon reports at ₹0 is a genuine zero-value shipment (e.g. a free replacement): of the
+    // 53 shipped ₹0 lines in Oct 2026, 48 were invoiced at ₹0 in Amazon's tax report (MTR). It adds its
+    // units but no sales — the listing price used to be substituted, overstating gross sales.
+    s.totalSales += Number(r.item_price) || 0;
     if (r.amazon_order_id) countOrder(r.sku, pd.label, String(r.amazon_order_id));
   });
 
@@ -453,13 +452,15 @@ export async function loadAmazonSkuPeriodData(opts: {
 
   // A period with zero orders computes price as 0 above — backfill it from whichever other
   // period actually sold this SKU, falling back to the uploaded catalog snapshot. Display-only:
-  // does not touch totalSales/growth, which correctly stay 0 for a period with no orders.
+  // does not touch totalSales/growth, which correctly stay 0 for a period with no orders. Only
+  // periods with NO orders: a period whose orders were all genuinely ₹0 keeps price 0, because the
+  // Overview's gross is price × units (channelSummary.ts) and must stay the real ₹0.
   products.forEach((p) => {
     const knownPrice = periods.map((pd) => p.periods[pd.label]?.price || 0).find((v) => v > 0) || catalogPriceBySku.get(p.sku) || 0;
     if (!knownPrice) return;
     periods.forEach((pd) => {
       const stat = p.periods[pd.label];
-      if (stat && stat.price === 0) stat.price = knownPrice;
+      if (stat && stat.price === 0 && stat.orders === 0) stat.price = knownPrice;
     });
   });
 

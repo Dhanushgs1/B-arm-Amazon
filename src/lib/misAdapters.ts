@@ -1,3 +1,4 @@
+import { parseDDMonYY } from "@/lib/ddMonDate";
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import type { UploadReportType } from "@/lib/amazonReportUpload";
@@ -67,23 +68,12 @@ function cleanTag(v: unknown): string {
   return s;
 }
 
-const MONTHS: Record<string, string> = {
-  jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06",
-  jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12",
-};
-
 // "08-May-26" -> "2026-05-08" — same DD-Mon-YY format amazonReportUpload.ts's
 // parseDDMonYY handles for AM returns/SF returns, and flipkartReportUpload.ts's
 // toDate() handles for the Returns report; the MIS tables carry the identical
 // format on amazon_returns, amazon_seller_flex_return and fk_returns.
-function parseDDMonYY(v: unknown): string | null {
-  const m = /^(\d{1,2})-([A-Za-z]{3})-(\d{2})$/.exec(str(v));
-  if (!m) return null;
-  const mm = MONTHS[m[2].toLowerCase()];
-  if (!mm) return null;
-  const year = 2000 + Number(m[3]);
-  return `${year}-${mm}-${m[1].padStart(2, "0")}`;
-}
+// (parseDDMonYY now lives in ddMonDate.ts and also reads the 4-digit year "26-Nov-2026", which this
+// local copy rejected — those returns had no date and dropped out of every report window.)
 
 // Takes the "YYYY-MM-DD" prefix off an ISO-ish value ("2026-05-11" or
 // "2026-05-11 10:15:22"), same as flipkartReportUpload.ts's toDate() does for

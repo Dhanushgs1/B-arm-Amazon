@@ -1,4 +1,5 @@
--- TEST ONLY: temporary tables + pg_temp copies of the proposed functions. Touches no real table.
+-- TEST ONLY: temporary tables + pg_temp copies of the proposed functions; each "upload" is its own
+-- transaction (commit between them). Touches no real table.
 create temp table t_amazon_orders ("amazon-order-id" text, sku text, "purchase-date" text, "last-updated-date" text, "order-status" text, "item-status" text, quantity text, "item-price" text, "item-tax" text, "shipping-price" text, "shipping-tax" text, "item-promotion-discount" text, "ship-promotion-discount" text);
 create temp table t_amazon_fba_returns ("order-id" text, sku text, "license-plate-number" text, quantity text);
 create temp table t_amazon_returns ("Order ID" text, "Merchant SKU" text, "Order Item ID" text, "Amazon RMA ID" text, "Return request date" text, "Return request status" text, "Return delivery date" text, "Resolution" text, "Refunded Amount" text, "Return quantity" text);
@@ -21,30 +22,51 @@ create temp table t_fk_returns (id serial, "Order ID" text, "SKU" text, "Return 
 -- status. No report calculation changes: every table still holds one row per line (Amazon) or the
 -- load history the app already de-duplicates (Flipkart).
 
--- 1. t_amazon_orders: one row per (order, SKU) as today (the All Orders report has no order-item ID),
---    but a newer load UPDATES that row's status and amounts instead of being dropped.
+-- 1. t_amazon_orders: one row per (order, SKU) — Amazon's All Orders report has no order-item ID.
+--    * Same upload (the stored row was written by THIS transaction): a 2nd line of the same order + SKU
+--      is a genuine separate item, so its units and amounts are ADDED (it used to be dropped).
+--    * Newer upload: the row's status and amounts are REPLACED by the newer snapshot (it used to be
+--      dropped, so a cancellation never landed). An older file re-uploaded changes nothing.
+--    Assumes one upload = one transaction (a bulk insert request); see README.
+create or replace function pg_temp.barm_add_num(a text, b text) returns text language sql immutable as $f$
+  select (coalesce(nullif(btrim(a), '')::numeric, 0) + coalesce(nullif(btrim(b), '')::numeric, 0))::text
+$f$;
+
 create or replace function pg_temp.prevent_duplicate_order_sku()
 returns trigger language plpgsql as $function$
 begin
-  if exists (select 1 from t_amazon_orders where "amazon-order-id" = new."amazon-order-id" and sku = new.sku) then
-    update t_amazon_orders o set
-      "last-updated-date"       = new."last-updated-date",
-      "order-status"            = new."order-status",
-      "item-status"             = new."item-status",
-      quantity                  = new.quantity,
-      "item-price"              = new."item-price",
-      "item-tax"                = new."item-tax",
-      "shipping-price"          = new."shipping-price",
-      "shipping-tax"            = new."shipping-tax",
-      "item-promotion-discount" = new."item-promotion-discount",
-      "ship-promotion-discount" = new."ship-promotion-discount"
-    where o."amazon-order-id" = new."amazon-order-id" and o.sku = new.sku
-      -- only a NEWER (or equal) snapshot may overwrite; an old file re-uploaded changes nothing
-      and coalesce(new."last-updated-date", '') >= coalesce(o."last-updated-date", '')
-      and (o."order-status", o."item-status", o.quantity) is distinct from (new."order-status", new."item-status", new.quantity);
-    return null;
+  if not exists (select 1 from t_amazon_orders where "amazon-order-id" = new."amazon-order-id" and sku = new.sku) then
+    return new;
   end if;
-  return new;
+  -- same upload: another line of the same order + SKU -> add it
+  update t_amazon_orders o set
+    quantity                  = pg_temp.barm_add_num(o.quantity, new.quantity),
+    "item-price"              = pg_temp.barm_add_num(o."item-price", new."item-price"),
+    "item-tax"                = pg_temp.barm_add_num(o."item-tax", new."item-tax"),
+    "shipping-price"          = pg_temp.barm_add_num(o."shipping-price", new."shipping-price"),
+    "shipping-tax"            = pg_temp.barm_add_num(o."shipping-tax", new."shipping-tax"),
+    "item-promotion-discount" = pg_temp.barm_add_num(o."item-promotion-discount", new."item-promotion-discount"),
+    "ship-promotion-discount" = pg_temp.barm_add_num(o."ship-promotion-discount", new."ship-promotion-discount")
+  where o."amazon-order-id" = new."amazon-order-id" and o.sku = new.sku
+    and o.xmin = pg_current_xact_id()::xid;
+  if found then return null; end if;
+  -- newer upload: replace with the newer snapshot (an older or identical file changes nothing)
+  update t_amazon_orders o set
+    "last-updated-date"       = new."last-updated-date",
+    "order-status"            = new."order-status",
+    "item-status"             = new."item-status",
+    quantity                  = new.quantity,
+    "item-price"              = new."item-price",
+    "item-tax"                = new."item-tax",
+    "shipping-price"          = new."shipping-price",
+    "shipping-tax"            = new."shipping-tax",
+    "item-promotion-discount" = new."item-promotion-discount",
+    "ship-promotion-discount" = new."ship-promotion-discount"
+  where o."amazon-order-id" = new."amazon-order-id" and o.sku = new.sku
+    and coalesce(new."last-updated-date", '') >= coalesce(o."last-updated-date", '')
+    and (o."order-status", o."item-status", o.quantity, o."item-price", o."last-updated-date")
+        is distinct from (new."order-status", new."item-status", new.quantity, new."item-price", new."last-updated-date");
+  return null;
 end;
 $function$;
 
@@ -94,16 +116,20 @@ begin
       and pg_temp.barm_id6("Order Item ID") = pg_temp.barm_id6(new."Order Item ID")
       and pg_temp.barm_ddmon_date("Return request date") is not distinct from pg_temp.barm_ddmon_date(new."Return request date")
   ) then
+    -- Blank values never overwrite stored ones; and when Amazon lists one return twice in the same
+    -- upload (one copy with the RMA, one blank), the blank copy never overwrites the RMA copy.
     update t_amazon_returns r set
       "Amazon RMA ID"         = coalesce(nullif(btrim(new."Amazon RMA ID"), ''), r."Amazon RMA ID"),
-      "Return request status" = new."Return request status",
-      "Return delivery date"  = new."Return delivery date",
-      "Resolution"            = new."Resolution",
-      "Refunded Amount"       = new."Refunded Amount",
-      "Return quantity"       = new."Return quantity"
+      "Return request status" = coalesce(nullif(btrim(new."Return request status"), ''), r."Return request status"),
+      "Return delivery date"  = coalesce(nullif(btrim(new."Return delivery date"), ''), r."Return delivery date"),
+      "Resolution"            = coalesce(nullif(btrim(new."Resolution"), ''), r."Resolution"),
+      "Refunded Amount"       = coalesce(nullif(btrim(new."Refunded Amount"), ''), r."Refunded Amount"),
+      "Return quantity"       = coalesce(nullif(btrim(new."Return quantity"), ''), r."Return quantity")
     where r."Order ID" = new."Order ID" and r."Merchant SKU" = new."Merchant SKU"
       and pg_temp.barm_id6(r."Order Item ID") = pg_temp.barm_id6(new."Order Item ID")
-      and pg_temp.barm_ddmon_date(r."Return request date") is not distinct from pg_temp.barm_ddmon_date(new."Return request date");
+      and pg_temp.barm_ddmon_date(r."Return request date") is not distinct from pg_temp.barm_ddmon_date(new."Return request date")
+      and not (r.xmin = pg_current_xact_id()::xid
+               and btrim(coalesce(new."Amazon RMA ID", '')) = '' and btrim(coalesce(r."Amazon RMA ID", '')) <> '');
     return null;
   end if;
   return new;
@@ -130,26 +156,34 @@ create trigger tg1 before insert on t_amazon_orders for each row execute functio
 create trigger tg2 before insert on t_amazon_fba_returns for each row execute function pg_temp.prevent_duplicate_fba_returns();
 create trigger tg3 before insert on t_amazon_returns for each row execute function pg_temp.prevent_duplicate_returns();
 create trigger tg4 before insert on t_fk_returns for each row execute function pg_temp.prevent_duplicate_fk_returns();
--- 1 order loaded Pending, later Cancelled; an older file re-uploaded must not undo it
-insert into t_amazon_orders values ('404-1','B-IR','2026-11-19','2026-11-19 10:00','Pending','Unshipped','1',null,null,null,null,null,null);
-insert into t_amazon_orders values ('404-1','B-IR','2026-11-19','2026-11-21 09:00','Cancelled','Cancelled','0',null,null,null,null,null,null);
-insert into t_amazon_orders values ('404-1','B-IR','2026-11-19','2026-11-19 10:00','Pending','Unshipped','1',null,null,null,null,null,null);
--- 2 a 3-unit FBA return (3 LPNs) loaded, then the same file re-loaded
-insert into t_amazon_fba_returns values ('171-4','B-INST','LPN1','1'),('171-4','B-INST','LPN2','1'),('171-4','B-INST','LPN3','1');
-insert into t_amazon_fba_returns values ('171-4','B-INST','LPN1','1'),('171-4','B-INST','LPN2','1'),('171-4','B-INST','LPN3','1');
--- 3 self-ship: rounded+unpadded item id and short date already stored; full id/long date reload updates it; a 2nd return of the item on another day is kept
-insert into t_amazon_returns values ('408-9','B-INSEM','3.5599E+13','','19-Nov-26','Approved',null,null,null,'1');
-insert into t_amazon_returns values ('408-9','B-INSEM','035598988293211','DbwtRRMA','19-Nov-2026','Closed','22-Nov-2026','Refund',null,'1');
-insert into t_amazon_returns values ('408-9','B-INSEM','035598988293211','DSbFRRMA','24-Nov-2026','Approved',null,null,null,'1');
--- 4 Flipkart returns: identical reload skipped, newer status kept as a new load row
+commit;
+-- UPLOAD 1 (Mon): order A pending; order B has two lines of one SKU; FBA return of 3 units; self-ship return, RMA not yet assigned; Flipkart return requested
+insert into t_amazon_orders values ('A','B-IR','2026-11-19','2026-11-19T10:00:00+00:00','Pending','Unshipped','1','669','0','0','0','0','0'),
+ ('B','B-PAD5','2026-11-20','2026-11-20T10:00:00+00:00','Shipped','Shipped','1','399','0','0','0','0','0'),
+ ('B','B-PAD5','2026-11-20','2026-11-20T10:00:00+00:00','Shipped','Shipped','1','399','0','0','0','0','0'),
+ ('Z','B-REPL','2026-11-20','2026-11-20T10:00:00+00:00','Shipped','Shipped','1','0.0','0','0','0','0','0');
+insert into t_amazon_fba_returns values ('F','B-INST','LPN1','1'),('F','B-INST','LPN2','1'),('F','B-INST','LPN3','1');
+insert into t_amazon_returns values ('R','B-INSEM','3.5599E+13','','19-Nov-26','Approved',null,null,null,'1');
 insert into t_fk_returns ("Order ID","SKU","Return Status") values ('OD1','B-SENBR','requested');
-insert into t_fk_returns ("Order ID","SKU","Return Status") values ('OD1','B-SENBR','requested');
-insert into t_fk_returns ("Order ID","SKU","Return Status") values ('OD1','B-SENBR','completed');
+commit;
+-- UPLOAD 2 (Thu, newer Amazon file): A cancelled; B both lines delivered; FBA same 3 units + a 4th unit later; RMA now filled, full item id, 4-digit year; a 2nd real return of the item on another day; Amazon lists the 19-Nov return twice (blank RMA copy); Flipkart status completed + an identical reload
+insert into t_amazon_orders values ('A','B-IR','2026-11-19','2026-11-21T09:00:00+00:00','Cancelled','Cancelled','0','0','0','0','0','0','0'),
+ ('B','B-PAD5','2026-11-20','2026-11-24T08:00:00+00:00','Shipped - Delivered to Buyer','Shipped','1','399','0','0','0','0','0'),
+ ('B','B-PAD5','2026-11-20','2026-11-24T08:00:00+00:00','Shipped - Delivered to Buyer','Shipped','1','399','0','0','0','0','0');
+insert into t_amazon_fba_returns values ('F','B-INST','LPN1','1'),('F','B-INST','LPN2','1'),('F','B-INST','LPN3','1'),('F','B-INST','LPN4','1');
+insert into t_amazon_returns values ('R','B-INSEM','035598988293211','DbwtRRMA','19-Nov-2026','Closed','22-Nov-2026','Refund',null,'1'),
+ ('R','B-INSEM','035598988293211',' ','19-Nov-2026','Approved',null,null,null,'1'),
+ ('R','B-INSEM','035598988293211','DSbFRRMA','24-Nov-2026','Approved',null,null,null,'1');
+insert into t_fk_returns ("Order ID","SKU","Return Status") values ('OD1','B-SENBR','requested'),('OD1','B-SENBR','completed');
+commit;
+-- UPLOAD 3: the OLD Monday Amazon file re-uploaded by mistake — must change nothing
+insert into t_amazon_orders values ('A','B-IR','2026-11-19','2026-11-19T10:00:00+00:00','Pending','Unshipped','1','669','0','0','0','0','0'),
+ ('B','B-PAD5','2026-11-20','2026-11-20T10:00:00+00:00','Shipped','Shipped','1','399','0','0','0','0','0'),
+ ('B','B-PAD5','2026-11-20','2026-11-20T10:00:00+00:00','Shipped','Shipped','1','399','0','0','0','0','0');
+commit;
 select json_build_object(
- 'orders', (select json_agg(json_build_object('st',"order-status",'qty',quantity,'upd',"last-updated-date")) from t_amazon_orders),
- 'fba_rows', (select count(*) from t_amazon_fba_returns),
- 'selfship', (select json_agg(json_build_object('rma',"Amazon RMA ID",'st',"Return request status",'d',"Return request date") order by "Return request date") from t_amazon_returns),
- 'fk_returns', (select json_agg("Return Status" order by id) from t_fk_returns),
- 'id6', json_build_array(pg_temp.barm_id6('035598988293211'), pg_temp.barm_id6('3.5599E+13'), pg_temp.barm_id6('35598988293211')),
- 'dates', json_build_array(pg_temp.barm_ddmon_date('26-Nov-26'), pg_temp.barm_ddmon_date('26-Nov-2026'), pg_temp.barm_ddmon_date('x'))
+ 'orders', (select json_object_agg("amazon-order-id", json_build_object('status',"order-status",'qty',quantity,'price',"item-price")) from t_amazon_orders),
+ 'fba_units', (select count(*) from t_amazon_fba_returns),
+ 'selfship', (select json_agg(json_build_object('rma',"Amazon RMA ID",'status',"Return request status",'date',"Return request date") order by "Return request date") from t_amazon_returns),
+ 'fk_returns', (select json_agg("Return Status" order by id) from t_fk_returns)
 ) result;

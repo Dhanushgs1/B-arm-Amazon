@@ -67,3 +67,4 @@ $function$;
 -- helpers added by 01_line_key_triggers.sql
 drop function if exists public.barm_id6(text);
 drop function if exists public.barm_ddmon_date(text);
+drop function if exists public.barm_add_num(text, text);

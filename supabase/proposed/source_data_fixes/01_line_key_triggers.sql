@@ -16,30 +16,51 @@
 -- status. No report calculation changes: every table still holds one row per line (Amazon) or the
 -- load history the app already de-duplicates (Flipkart).
 
--- 1. amazon_orders: one row per (order, SKU) as today (the All Orders report has no order-item ID),
---    but a newer load UPDATES that row's status and amounts instead of being dropped.
+-- 1. amazon_orders: one row per (order, SKU) — Amazon's All Orders report has no order-item ID.
+--    * Same upload (the stored row was written by THIS transaction): a 2nd line of the same order + SKU
+--      is a genuine separate item, so its units and amounts are ADDED (it used to be dropped).
+--    * Newer upload: the row's status and amounts are REPLACED by the newer snapshot (it used to be
+--      dropped, so a cancellation never landed). An older file re-uploaded changes nothing.
+--    Assumes one upload = one transaction (a bulk insert request); see README.
+create or replace function public.barm_add_num(a text, b text) returns text language sql immutable as $f$
+  select (coalesce(nullif(btrim(a), '')::numeric, 0) + coalesce(nullif(btrim(b), '')::numeric, 0))::text
+$f$;
+
 create or replace function public.prevent_duplicate_order_sku()
 returns trigger language plpgsql as $function$
 begin
-  if exists (select 1 from amazon_orders where "amazon-order-id" = new."amazon-order-id" and sku = new.sku) then
-    update amazon_orders o set
-      "last-updated-date"       = new."last-updated-date",
-      "order-status"            = new."order-status",
-      "item-status"             = new."item-status",
-      quantity                  = new.quantity,
-      "item-price"              = new."item-price",
-      "item-tax"                = new."item-tax",
-      "shipping-price"          = new."shipping-price",
-      "shipping-tax"            = new."shipping-tax",
-      "item-promotion-discount" = new."item-promotion-discount",
-      "ship-promotion-discount" = new."ship-promotion-discount"
-    where o."amazon-order-id" = new."amazon-order-id" and o.sku = new.sku
-      -- only a NEWER (or equal) snapshot may overwrite; an old file re-uploaded changes nothing
-      and coalesce(new."last-updated-date", '') >= coalesce(o."last-updated-date", '')
-      and (o."order-status", o."item-status", o.quantity) is distinct from (new."order-status", new."item-status", new.quantity);
-    return null;
+  if not exists (select 1 from amazon_orders where "amazon-order-id" = new."amazon-order-id" and sku = new.sku) then
+    return new;
   end if;
-  return new;
+  -- same upload: another line of the same order + SKU -> add it
+  update amazon_orders o set
+    quantity                  = barm_add_num(o.quantity, new.quantity),
+    "item-price"              = barm_add_num(o."item-price", new."item-price"),
+    "item-tax"                = barm_add_num(o."item-tax", new."item-tax"),
+    "shipping-price"          = barm_add_num(o."shipping-price", new."shipping-price"),
+    "shipping-tax"            = barm_add_num(o."shipping-tax", new."shipping-tax"),
+    "item-promotion-discount" = barm_add_num(o."item-promotion-discount", new."item-promotion-discount"),
+    "ship-promotion-discount" = barm_add_num(o."ship-promotion-discount", new."ship-promotion-discount")
+  where o."amazon-order-id" = new."amazon-order-id" and o.sku = new.sku
+    and o.xmin = pg_current_xact_id()::xid;
+  if found then return null; end if;
+  -- newer upload: replace with the newer snapshot (an older or identical file changes nothing)
+  update amazon_orders o set
+    "last-updated-date"       = new."last-updated-date",
+    "order-status"            = new."order-status",
+    "item-status"             = new."item-status",
+    quantity                  = new.quantity,
+    "item-price"              = new."item-price",
+    "item-tax"                = new."item-tax",
+    "shipping-price"          = new."shipping-price",
+    "shipping-tax"            = new."shipping-tax",
+    "item-promotion-discount" = new."item-promotion-discount",
+    "ship-promotion-discount" = new."ship-promotion-discount"
+  where o."amazon-order-id" = new."amazon-order-id" and o.sku = new.sku
+    and coalesce(new."last-updated-date", '') >= coalesce(o."last-updated-date", '')
+    and (o."order-status", o."item-status", o.quantity, o."item-price", o."last-updated-date")
+        is distinct from (new."order-status", new."item-status", new.quantity, new."item-price", new."last-updated-date");
+  return null;
 end;
 $function$;
 
@@ -89,16 +110,20 @@ begin
       and barm_id6("Order Item ID") = barm_id6(new."Order Item ID")
       and barm_ddmon_date("Return request date") is not distinct from barm_ddmon_date(new."Return request date")
   ) then
+    -- Blank values never overwrite stored ones; and when Amazon lists one return twice in the same
+    -- upload (one copy with the RMA, one blank), the blank copy never overwrites the RMA copy.
     update amazon_returns r set
       "Amazon RMA ID"         = coalesce(nullif(btrim(new."Amazon RMA ID"), ''), r."Amazon RMA ID"),
-      "Return request status" = new."Return request status",
-      "Return delivery date"  = new."Return delivery date",
-      "Resolution"            = new."Resolution",
-      "Refunded Amount"       = new."Refunded Amount",
-      "Return quantity"       = new."Return quantity"
+      "Return request status" = coalesce(nullif(btrim(new."Return request status"), ''), r."Return request status"),
+      "Return delivery date"  = coalesce(nullif(btrim(new."Return delivery date"), ''), r."Return delivery date"),
+      "Resolution"            = coalesce(nullif(btrim(new."Resolution"), ''), r."Resolution"),
+      "Refunded Amount"       = coalesce(nullif(btrim(new."Refunded Amount"), ''), r."Refunded Amount"),
+      "Return quantity"       = coalesce(nullif(btrim(new."Return quantity"), ''), r."Return quantity")
     where r."Order ID" = new."Order ID" and r."Merchant SKU" = new."Merchant SKU"
       and barm_id6(r."Order Item ID") = barm_id6(new."Order Item ID")
-      and barm_ddmon_date(r."Return request date") is not distinct from barm_ddmon_date(new."Return request date");
+      and barm_ddmon_date(r."Return request date") is not distinct from barm_ddmon_date(new."Return request date")
+      and not (r.xmin = pg_current_xact_id()::xid
+               and btrim(coalesce(new."Amazon RMA ID", '')) = '' and btrim(coalesce(r."Amazon RMA ID", '')) <> '');
     return null;
   end if;
   return new;

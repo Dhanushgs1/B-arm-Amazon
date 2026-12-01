@@ -186,3 +186,23 @@ test("unmappedCampaignSpend: the mapping is looked up with the stored (untrimmed
   // Only a trimmed key exists -> the spend loop can't find it either, so it IS listed (and counted as unmapped).
   assert.deepEqual(unmappedCampaignSpend(rows, (c) => c === "Brand A"), [{ campaign_name: "Brand A", spend: 10, dates: ["2026-10-15"] }]);
 });
+
+test("SellerFlex: the LATEST upload of a return is the one kept (its current status is judged)", () => {
+  const older = { customer_order_id: "O1", shipment_id: "S1", msku: "M", pickup_date: "2026-11-17", units: 1, return_status: "In-transit to Seller Flex node", raw: { "created at": "2026-11-21T03:55:00Z" } };
+  const newer = { ...older, return_status: "Returned to Seller", raw: { "created at": "2026-11-30T05:14:00Z" } };
+  const out = dedupeSellerFlexReturns([newer, older]);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].return_status, "Returned to Seller");
+});
+
+test("SellerFlex: a return whose latest status says the item never came back is not counted", () => {
+  for (const status of ["Return has been abandoned", "Stop and return request by Amazon", "Customer cancelled pick-up"]) {
+    const picked = { customer_order_id: "O1", shipment_id: "S1", msku: "M", pickup_date: "2026-10-27", units: 1, return_status: "In-transit to Seller Flex node", raw: { "created at": "2026-10-28T00:00:00Z" } };
+    const stopped = { ...picked, return_status: status, raw: { "created at": "2026-10-31T00:00:00Z" } };
+    assert.equal(dedupeSellerFlexReturns([picked, stopped]).length, 0, status);
+  }
+  // …but an in-transit / returned / out-for-delivery return still counts
+  for (const status of ["Returned to Seller", "In-transit to Seller Flex node", "OUT_FOR_DELIVERY", "Successfully picked from customer"]) {
+    assert.equal(dedupeSellerFlexReturns([{ customer_order_id: "O1", shipment_id: "S1", msku: "M", pickup_date: "2026-10-27", units: 1, return_status: status }]).length, 1, status);
+  }
+});

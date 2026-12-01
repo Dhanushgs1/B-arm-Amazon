@@ -7,7 +7,7 @@ import { sellerReturnsBySku } from "@/lib/historicalReturnsRules";
 import { spCampaignDays, isSplitCoveredCampaignRow, dedupeSellerFlexReturns } from "@/lib/amazonSpendRules";
 import { normalizeShipState, isNonStateLocation } from "@/lib/historicalStateRules";
 import { bestPerforming, worstPerforming } from "@/lib/historicalRankingRules";
-import { fetchAllRows, fetchAllRowsByDateChunks, isCancelledOrder, isGenuineAmReturn, isGenuineFbaReturn, isStandardOrderId, istDayWindowUtc, istDateOnly } from "@/lib/amazonReportShared";
+import { fetchAllRows, fetchAllRowsByDateChunks, fetchAllRowsKeyset, isCancelledOrder, isGenuineAmReturn, isGenuineFbaReturn, isStandardOrderId, istDayWindowUtc, istDateOnly } from "@/lib/amazonReportShared";
 import { fetchMisAmazonOrders, fetchMisAmazonReturns, fetchMisFbaReturns, fetchMisSellerFlexReturns, fetchAllMisReportDataInfo } from "@/lib/misAdapters";
 import { staleSourceWarnings } from "@/lib/reportCoverage";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
@@ -256,14 +256,15 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     // Filtering to <= endDate matched nothing and made every FBA SKU read 0 —
     // the same trap weeklySalesExport.ts documents. The snapshot to use is
     // chosen below, preferring one at or before endDate.
-    fetchAllRows("barm_amazon_inventory_ledger", (q) => q.eq("disposition", "SELLABLE")),
+    // Keyset paging (fetchAllRowsKeyset): OFFSET pages deep in this ~137k-row table hit the statement timeout.
+    fetchAllRowsKeyset("barm_amazon_inventory_ledger", "*", (q) => q.eq("disposition", "SELLABLE")),
     // Raw "Inventory ledger" sheet — every disposition, deliberately NOT filtered
     // by date, for the exact same reason as the SELLABLE fetch just above: the
     // ledger is a point-in-time snapshot normally dated AFTER the report window,
     // so a `.gte(win30.start).lte(endDate)` filter here matched zero rows and the
     // sheet rendered as header-only. Narrowed to the chosen snapshot (ledgerAsOf,
     // computed below from the SELLABLE fetch) right before it's written to the sheet.
-    fetchAllRows("barm_amazon_inventory_ledger", (q) => q),
+    fetchAllRowsKeyset("barm_amazon_inventory_ledger", "*"),
     fetchMisSellerFlexReturns((q) => q.gte("pickup_date", win30.start).lte("pickup_date", endDate)),
     fetchProductMasterMap(),
     fetchMasterSkuidMap(),
@@ -1920,7 +1921,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     ["Advertised SKU Units is 0 on Sponsored Brands / Display rows. Amazon attributes those units to the campaign, never to a SKU, so apportioning them by the spend weights would invent fractional units (a third of a sale) and then divide spend by them in CPC. Only Sponsored Products units — which are genuinely per-SKU in the export — are counted."],
     ["Final = Orders - Returns. CPC (Analysis report) = Spend+Tax / Advertised SKU Units. ACOS = CPC / Price. TACOS = Spend+Tax / (Price x Final)."],
     ["TACOS sheet is keyed PER SKU (not per campaign x SKU): it measures a SKU's whole ad cost against its whole net order volume, so splitting it by campaign would divide one campaign's spend by the SKU's total orders. Its CPC is also a DIFFERENT metric from the Analysis report's: here CPC = Spend+Tax / Final orders (cost per net order), matching the seller's original workbook. TACOS (= CPC / Price) comes out the same either way."],
-["Returns = AM returns + FBA returns + SellerFlex returns for that SKU, every return reported (courier RTO / undeliverable included) — the same All Returns the Weekly Sales Report subtracts. The three sources share no orders, so adding them never double-counts. Each SellerFlex return is counted once (the MIS table stores repeat uploads). An order line never counts more returned units than were ordered (ordered quantity from the AM return row or the 30-day orders; a line whose ordered quantity is not in this data is not capped). Raw rows are on the 'AM returns', 'FBA returns' and 'SF returns' sheets."],
+["Returns follow the Seller Returns Rule (historicalReturnsRules.ts): per SKU, if it has any AM (merchant-fulfilled) return in the window, only its AM returns count; otherwise its FBA + SellerFlex returns count. Every return type is included (courier RTO / undeliverable too). This differs from the Weekly Sales Report, which adds AM + FBA + SellerFlex for every SKU. Each SellerFlex return is counted once, at its latest upload, and not at all when its latest status says the item never came back (cancelled pick-up, abandoned, stopped by Amazon). An order line never counts more returned units than were ordered (ordered quantity from the AM return row or the 30-day orders; a line whose ordered quantity is not in this data is not capped). Raw rows are on the 'AM returns', 'FBA returns' and 'SF returns' sheets."],
     [
       winAMap.cappedReturns.length
         ? `Returns capped at ordered quantity (30 days): ${winAMap.cappedReturns.map((c) => `${c.sku} ${c.orderId} returned ${c.returned}, ordered ${c.ordered}`).join("; ")}.`
