@@ -66,3 +66,19 @@ test("the '26 November, 2026' format found in production fk_returns is read", ()
   assert.equal(parseFkReturnDate("26 November, 2026"), "2026-11-26");
   assert.equal(parseFkReturnDate("1 September, 2026"), "2026-09-01");
 });
+
+test("Excel-rounded IDs: different orders stay separate, a rounded and a full copy of one return match", async () => {
+  const { excelId } = await import("./flipkartReturnRules.ts");
+  assert.equal(excelId("1.03352E+24"), excelId("1033522500188845621682176"));
+  assert.equal(excelId("RI:1033522500188845621682176"), "1.03352e+24");
+  assert.equal(excelId("1.0376E+25"), excelId("10376046620189184128987136"));
+  // Two different returns that Excel rounded to the same IDs (seen in the 21 Nov 2026 load).
+  const a = { return_id: "1.03352E+24", order_item_id: "3.39053E+17", order_id: "OD339053125882321100", sku: "B-SENBR", quantity: 1 };
+  const b = { return_id: "1.03352E+24", order_item_id: "3.39053E+17", order_id: "OD339053467950179100", sku: "GLUCO-STRIPS-PK50", quantity: 1 };
+  assert.notEqual(fkReturnKey(a), fkReturnKey(b));
+  assert.equal(dedupeFkReturns([a, b]).rows.length, 2);
+  // The same return in a later load with full IDs is one return, not two.
+  const full = { ...a, return_id: "1033522500188845621682176", order_item_id: "339053125882321100" };
+  assert.equal(fkReturnKey(a), fkReturnKey(full));
+  assert.equal(dedupeFkReturns([a, full]).rows.length, 1);
+});

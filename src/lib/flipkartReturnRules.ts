@@ -91,11 +91,31 @@ export interface FkReturnLine {
   [k: string]: unknown;
 }
 
+/** A long numeric ID in the 6-significant-digit form Excel saves it as ("1.03352e+24"), whether it
+ *  arrives full ("1033522500188845621682176", optional "RI:"/"OI:" prefix) or already rounded
+ *  ("1.03352E+24"). Anything else is returned unchanged. */
+export function excelId(v: string): string {
+  const s = v.replace(/^(RI|OI):/i, "").trim();
+  if (/^\d+(\.\d+)?e\+?\d+$/i.test(s) || /^\d{16,}$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) return n.toExponential(5);
+  }
+  return s;
+}
+
 /** Which return a row is: its Return ID and Order Item ID together; a row with neither falls back to
  *  order id + SKU + requested date, so two different returns are never merged. */
 export function fkReturnKey(r: FkReturnLine): string {
   const rid = String(r.return_id ?? "").trim();
   const oi = String(r.order_item_id ?? "").trim();
+  const orderId = String(r.order_id ?? "").trim();
+  // Most fk_returns loads (May – 21 Nov 2026) were saved through Excel, which turned the 24–26 digit
+  // Return ID and 18 digit Order Item ID into 6-significant-digit numbers ("1.03352E+24"), so
+  // different returns shared one ID and were merged (5 returns lost in 13–19 Nov). The Order ID
+  // ("OD…") was never rounded. So a return is identified by Order ID + SKU + both IDs reduced to
+  // that same 6-digit form — a rounded copy and a full-ID copy of one return (later loads) still
+  // match, and two returns on different orders never merge.
+  if (orderId && (rid || oi)) return `${orderId}|${String(r.sku ?? "").trim()}|${excelId(rid)}|${excelId(oi)}`;
   if (rid || oi) return `${rid}|${oi}`;
   return `~${String(r.order_id ?? "").trim()}|${String(r.sku ?? "").trim()}|${String(r.return_requested_date ?? "").trim()}`;
 }
