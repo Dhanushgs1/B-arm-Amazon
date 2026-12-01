@@ -477,8 +477,7 @@ export function buildConsolidated(
     const intransit = inp?.stockIntransit ?? null;
     const ordered = inp?.orderPlaced ?? null;
     const open = dates.length ? opening.get(`${dates[dates.length - 1]}|${key}`) ?? null : null;
-    // user, 2026-12-01: the FC Stock sheet Opening Stock of the latest day is added into current stock
-    const stock = p.currentStock + (open ?? 0);
+    const stock = p.currentStock;
     const need180 = avg * 180;
     const qty = need180 - (stock + (intransit ?? 0) + (ordered ?? 0));
     const purchase = inp?.purchaseQty ?? null;

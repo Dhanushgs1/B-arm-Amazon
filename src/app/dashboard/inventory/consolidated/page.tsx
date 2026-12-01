@@ -370,7 +370,7 @@ export default function ConsolidatedStockPage() {
           <p className="flex gap-1.5 text-[11px] leading-relaxed text-muted-foreground">
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>
-              Current stock = inbound shipped + unfulfillable + final stock in warehouse + QC godown + packing godown (godown FC Stock sheet) + the latest day&apos;s Opening Stock.
+              Current stock = inbound shipped + unfulfillable + final stock in warehouse + QC godown + packing godown — taken from the latest Current stock sheet uploaded on or before the date (FC Stock = Final Stock in Warehouse), else from the godown FC Stock sheet.
               Day columns = Stock Out per day. Average = last {CONSOLIDATED_DAYS} days ÷ {CONSOLIDATED_DAYS}. Qty to restock = 180-day need − (current + in transit + order placed);
               final qty = the larger of that and the purchase-sheet qty (Suggested RFQ from the last uploaded Stock Purchase Sheet, else the week&apos;s Monday snapshot), never below 0. Combo stock to buy is 0 for every product for now. Runs out in = current stock ÷ average per day.
             </span>

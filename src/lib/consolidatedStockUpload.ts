@@ -200,15 +200,15 @@ async function fetchRestockInputs(asOf: string) {
   // spellings from the 13.10.2026 godown file point at the kept name (src/lib/godownProductAliases.ts)
   const [current, purchase] = await Promise.all([
     upCurrent
-      ? readAll(RESTOCK_TABLE.current, "product,stock_intransit,order_placed", ["product"], (q) => q.eq("snapshot_date", upCurrent.date))
-        .then((rows) => rows.map((r) => ({ product: keptGodownName(String(r.product)), shownAs: String(r.product), stock_intransit: r.stock_intransit, order_placed: r.order_placed, suggested_rfq: null })))
+      ? readAll(RESTOCK_TABLE.current, "product,stock_intransit,order_placed,current_stock", ["product"], (q) => q.eq("snapshot_date", upCurrent.date))
+        .then((rows) => rows.map((r) => ({ product: keptGodownName(String(r.product)), shownAs: String(r.product), sheetStock: r.current_stock === null || r.current_stock === undefined ? null : Number(r.current_stock), stock_intransit: r.stock_intransit, order_placed: r.order_placed, suggested_rfq: null })))
       : null,
     upPurchase
       ? readAll(RESTOCK_TABLE.purchase, "product,purchase_qty", ["product"], (q) => q.eq("snapshot_date", upPurchase.date))
         .then((rows) => rows.map((r) => ({ product: keptGodownName(String(r.product)), stock_intransit: null, order_placed: null, suggested_rfq: r.purchase_qty })))
       : null,
   ]);
-  const merged = matchRestockRows(current?.map(({ shownAs: _, ...r }) => r) ?? null, rfq); // eslint-disable-line @typescript-eslint/no-unused-vars
+  const merged = matchRestockRows(current?.map(({ shownAs: _, sheetStock: __, ...r }) => r) ?? null, rfq); // eslint-disable-line @typescript-eslint/no-unused-vars
   const withRfq = matchUploadedRfq(merged.rows, purchase);
   const { inputs, combos } = weeklyInputs(withRfq.rows, components);
   // only the source the purchase qty is read from: the snapshot's RFQ is replaced when a purchase sheet is uploaded
@@ -224,7 +224,10 @@ async function fetchRestockInputs(asOf: string) {
     transit: pick(sources.transit), purchase: pick(sources.purchase), components: pick(sources.components),
   };
   // With a Current stock sheet, its products are the sheet's product list (user, 2026-10-15).
-  return { inputs, combos, weekly, rfqIssues, restockNames: current ? current.map((r) => r.product) : null,
+  // Current stock (user, 2026-12-01): FC + QC + Packing as in the latest Current stock sheet uploaded on or before the date
+  const sheetStock = new Map<string, number>();
+  for (const r of current ?? []) if (r.sheetStock !== null) sheetStock.set(productKey(r.product), r.sheetStock);
+  return { inputs, combos, weekly, rfqIssues, sheetStock, restockNames: current ? current.map((r) => r.product) : null,
     // matched name → the spelling in the Current stock sheet, which the page and Excel show (user, 2026-10-15)
     shownAs: new Map((current ?? []).map((r) => [productKey(r.product), r.shownAs.replace(/\s+/g, " ").trim()])) };
 }
@@ -287,7 +290,9 @@ export async function fetchConsolidated(asOf?: string): Promise<ConsolidatedData
     packingGodown: Number(s.packing_godown) || 0, skuRows: Number(s.sku_rows) || 0, discontinued: !!s.discontinued,
   })));
   // A Current stock sheet decides which products are listed; without one, every godown product is.
-  const products: GodownProduct[] = live.restockNames ? onlyRestockProducts(godown, live.restockNames) : godown;
+  const listed: GodownProduct[] = live.restockNames ? onlyRestockProducts(godown, live.restockNames) : godown;
+  // the Current stock sheet's own stock total replaces the godown total for the products it covers
+  const products = listed.map((p) => (live.sheetStock.has(productKey(p.product)) ? { ...p, currentStock: live.sheetStock.get(productKey(p.product))! } : p));
   const { dates, rows } = buildConsolidated(
     products,
     // renamed products (src/lib/godownProductAliases.ts) count under their current name; a duplicate copy's
