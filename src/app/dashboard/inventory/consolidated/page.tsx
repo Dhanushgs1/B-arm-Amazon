@@ -325,6 +325,7 @@ export default function ConsolidatedStockPage() {
                     <th className="sticky left-0 z-10 bg-[#C5E0B3] px-3 py-2.5 text-left dark:bg-[#2f4a24]">Product</th>
                     {(view === "all" || view === "nosales") && dates.map((d, i) => <th key={d} className={th} title={d}>Day {dates.length - i}<br /><span className="normal-case">{dayLabel(d)}</span></th>)}
                     {view === "dropped" && dates.slice(-3).map((d, i) => <th key={d} className={th}>Day {3 - i}<br /><span className="normal-case">{dayLabel(d)}</span></th>)}
+                    {view === "all" && <th className={th} title="FC Stock sheet: Opening Stock of the latest godown day">Opening stock</th>}
                     {(view === "all" || view === "running") && <th className={th}>Avg / day</th>}
                     {view === "all" && <><th className={th}>Need 180d</th><th className={th}>Need 90d</th><th className={th}>Need 45d</th></>}
                     <th className={th}>Current stock</th>
@@ -341,6 +342,7 @@ export default function ConsolidatedStockPage() {
                       </td>
                       {(view === "all" || view === "nosales") && r.days.map((v, i) => <td key={i} className={`${td} ${dropCls(r.days, i)} ${!v ? "text-muted-foreground" : ""}`}>{v ?? 0}</td>)}
                       {view === "dropped" && r.days.slice(-3).map((v, i, arr) => <td key={i} className={`${td} ${dropCls(arr, i)} font-bold`}>{v ?? 0}</td>)}
+                      {view === "all" && <td className={td}>{int(r.openingStock)}</td>}
                       {(view === "all" || view === "running") && <td className={td}>{dec(r.avgPerDay)}</td>}
                       {view === "all" && <><td className={td}>{int(r.need180)}</td><td className={td}>{int(r.need90)}</td><td className={td}>{int(r.need45)}</td></>}
                       <td className={`${td} font-bold`}>{int(r.currentStock)}</td>

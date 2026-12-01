@@ -88,6 +88,7 @@ export interface ConsolidatedRow {
   need90: number;
   need45: number;
   currentStock: number;
+  openingStock?: number | null; // FC Stock sheet Opening Stock of the latest godown day (null = no data)
   stockIntransit: number | null;
   orderPlaced: number | null;
   qtyToRestock: number;
@@ -446,7 +447,7 @@ export function lastDates(daily: { date: string }[], n = CONSOLIDATED_DAYS): str
 
 export function buildConsolidated(
   products: GodownProduct[],
-  daily: { date: string; product: string; stockOut: number }[],
+  daily: { date: string; product: string; stockOut: number; opening?: number }[],
   inputs: RestockInput[] = [],
   n = CONSOLIDATED_DAYS,
   combos: ComponentNeed[] = [],
@@ -454,6 +455,8 @@ export function buildConsolidated(
   const dates = lastDates(daily, n);
   const out = new Map<string, number>();
   for (const d of daily) out.set(`${d.date}|${productKey(d.product)}`, (out.get(`${d.date}|${productKey(d.product)}`) ?? 0) + num(d.stockOut));
+  const opening = new Map<string, number>();
+  for (const d of daily) if (d.opening !== undefined) opening.set(`${d.date}|${productKey(d.product)}`, (opening.get(`${d.date}|${productKey(d.product)}`) ?? 0) + num(d.opening));
   // by name, case / spacing / punctuation aside; an ambiguous name gets no inputs (productNameMatch.ts)
   const inputBy = nameIndex(inputs, (i) => i.product, (i) => [i.stockIntransit, i.orderPlaced, i.purchaseQty]);
   const comboBy = new Map(combos.map((c) => [productKey(c.component), c.finalQty]));
@@ -478,7 +481,7 @@ export function buildConsolidated(
     const purchase = inp?.purchaseQty ?? null;
     return {
       product: p.product, days, avgPerDay: avg, need180, need90: avg * 90, need45: avg * 45,
-      currentStock: p.currentStock, stockIntransit: intransit, orderPlaced: ordered,
+      currentStock: p.currentStock, openingStock: dates.length ? opening.get(`${dates[dates.length - 1]}|${key}`) ?? null : null, stockIntransit: intransit, orderPlaced: ordered,
       qtyToRestock: qty, purchaseQty: purchase, finalQtyToRestock: Math.max(qty, purchase ?? 0, 0), comboQty: SHOW_COMBO_QTY ? comboBy.get(key) ?? null : 0,
       peakQty: peak.get(key)?.qty ?? null, peakDate: peak.get(key)?.date ?? null,
       daysOfStock: avg > 0 ? p.currentStock / avg : null, discontinued: p.discontinued,

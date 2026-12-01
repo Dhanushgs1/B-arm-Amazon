@@ -292,7 +292,7 @@ export async function fetchConsolidated(asOf?: string): Promise<ConsolidatedData
     products,
     // renamed products (src/lib/godownProductAliases.ts) count under their current name; a duplicate copy's
     // day is left out only when its original has that day too
-    mergeGodownDaily([...older, ...recent].map((d) => ({ date: d.stock_date, product: String(d.product), stockOut: Number(d.stock_out) || 0 }))),
+    mergeGodownDaily([...older, ...recent].map((d) => ({ date: d.stock_date, product: String(d.product), stockOut: Number(d.stock_out) || 0, opening: Number(d.opening) || 0 }))),
     live.inputs,
     CONSOLIDATED_DAYS,
     live.combos,
