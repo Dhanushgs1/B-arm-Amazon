@@ -362,7 +362,8 @@ export async function loadAmazonSkuPeriodData(opts: {
     (day) => !!periodForDate(day),
   );
   const returnRecords = resolved.records;
-  const removedDuplicateReturns = resolved.removed;
+  // Only duplicates among the REPORTED days are listed (earlier days are read just for the cap).
+  const removedDuplicateReturns = resolved.removed.filter((d) => !!periodForDate(d.record.day));
   const countedUnits = resolved.counted;
   const cappedReturns = resolved.capped;
   const olderOrdersNote = resolved.note;
