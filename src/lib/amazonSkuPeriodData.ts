@@ -8,7 +8,7 @@ import { categorizeTitle, resolveProductName } from "@/lib/categoryMap";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, fetchMasterSkuidAmazonCatalog } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
-import { returnsOnlyPrice, returnUnitValue, periodFigures } from "@/lib/amazonReturnRules";
+import { returnsOnlyPrice, returnUnitValue, periodFigures, orderLineGross } from "@/lib/amazonReturnRules";
 import { erpFeedLagWarning, expectedErpThrough } from "@/lib/erpFeedRules";
 import { istToday } from "@/lib/amazonOrderTimeRules";
 
@@ -267,10 +267,12 @@ export async function loadAmazonSkuPeriodData(opts: {
     // a qty-2 line of a ₹399 product carries item_price 798, not 399. Multiplying by qty again
     // inflated every multi-unit order (verified against barm_amazon_am_orders: 0 of 282
     // multi-qty rows match a per-unit reading, 227 match line-total).
-    // A line Amazon reports at ₹0 is a genuine zero-value shipment (e.g. a free replacement): of the
-    // 53 shipped ₹0 lines in Oct 2026, 48 were invoiced at ₹0 in Amazon's tax report (MTR). It adds its
-    // units but no sales — the listing price used to be substituted, overstating gross sales.
-    s.totalSales += Number(r.item_price) || 0;
+    // A SHIPPED line Amazon reports at ₹0 is a genuine zero-value shipment (e.g. a free replacement): of
+    // the 53 shipped ₹0 lines in Oct 2026, 48 were invoiced at ₹0 in Amazon's tax report (MTR). It adds
+    // its units but no sales — the listing price used to be substituted, overstating gross sales.
+    // A PENDING line at ₹0 is not priced yet (Amazon prices an order once it is confirmed), so it keeps
+    // the listing-price estimate until a newer upload brings the real price.
+    s.totalSales += orderLineGross({ itemPrice: Number(r.item_price) || 0, quantity: qty, orderStatus: String(r.order_status || ""), listingPrice: catalogPriceBySku.get(r.sku) || 0 });
     if (r.amazon_order_id) countOrder(r.sku, pd.label, String(r.amazon_order_id));
   });
 

@@ -40,3 +40,12 @@ test("a genuine ₹0 shipment (e.g. a free replacement) adds units but no sales"
   assert.equal(z.totalSales, 0);
   assert.equal(z.price, 0);
 });
+
+test("order line gross: Amazon's line total; shipped ₹0 stays ₹0; unpriced Pending is estimated", async () => {
+  const { orderLineGross } = await import("./amazonReturnRules.ts");
+  assert.equal(orderLineGross({ itemPrice: 798, quantity: 2, orderStatus: "Shipped", listingPrice: 399 }), 798);
+  assert.equal(orderLineGross({ itemPrice: 0, quantity: 1, orderStatus: "Shipped", listingPrice: 473 }), 0);
+  assert.equal(orderLineGross({ itemPrice: 0, quantity: 1, orderStatus: "Shipped - Delivered to Buyer", listingPrice: 473 }), 0);
+  assert.equal(orderLineGross({ itemPrice: 0, quantity: 2, orderStatus: "Pending", listingPrice: 324.5 }), 649);
+  assert.equal(orderLineGross({ itemPrice: 0, quantity: 1, orderStatus: "Pending - Waiting for Pick Up", listingPrice: 0 }), 0);
+});

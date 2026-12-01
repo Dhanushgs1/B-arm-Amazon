@@ -36,3 +36,12 @@ export function periodFigures(raw: { orders: number; allReturns: number; totalSa
   const price = raw.orders > 0 ? raw.totalSales / raw.orders : raw.allReturns > 0 ? fallbackPrice : 0;
   return { totalOrders, price, totalSales: price * totalOrders };
 }
+
+/** Gross value of one Amazon order line. item_price is Amazon's LINE total. A shipped line at ₹0 is a
+ *  genuine zero-value shipment (e.g. a free replacement) and stays ₹0; a Pending line at ₹0 is not
+ *  priced yet, so it is estimated at quantity × listing price until a newer upload brings the price. */
+export function orderLineGross(line: { itemPrice: number; quantity: number; orderStatus: string; listingPrice: number }): number {
+  if (line.itemPrice > 0) return line.itemPrice;
+  const pending = String(line.orderStatus || "").trim().toLowerCase().startsWith("pending");
+  return pending ? line.quantity * (line.listingPrice > 0 ? line.listingPrice : 0) : 0;
+}
