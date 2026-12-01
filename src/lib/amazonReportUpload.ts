@@ -1,3 +1,4 @@
+import { parseDDMonYear } from "@/lib/amazonSalesRules";
 import Papa from "papaparse";
 import * as XLSX from "xlsx";
 import { createClient } from "@supabase/supabase-js";
@@ -205,12 +206,8 @@ function parseLongDate(v: string): string | null {
 
 // "09-Jul-26" -> "2026-07-09" (AM returns "Order date" / "Return request date")
 function parseDDMonYY(v: string): string | null {
-  const m = /^(\d{1,2})-([A-Za-z]{3})-(\d{2})$/.exec(v.trim());
-  if (!m) return null;
-  const mm = MONTHS[m[2].toLowerCase()];
-  if (!mm) return null;
-  const year = 2000 + Number(m[3]);
-  return `${year}-${mm}-${m[1].padStart(2, "0")}`;
+  // Two- AND four-digit years ("26-Nov-26", "26-Nov-2026") - one shared parser, amazonSalesRules.ts.
+  return parseDDMonYear(v);
 }
 
 // "07/22/2026" or "08-09-2026" -> "2026-07-22" / "2026-08-09" (Inventory

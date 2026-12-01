@@ -172,7 +172,10 @@ export async function fetchAmazonSummary(start: string, end: string): Promise<Ch
     amazonSpendTaxIn(start, end),
     amazonSpendTaxIn(periods[0].start, periods[0].end),
   ]);
-  const gross = (label: string) => data.visibleRows.reduce((t, p) => { const s = p.periods[label]; return t + (s ? s.price * s.orders : 0); }, 0);
+  // Gross Sales = Amazon's item-price per order line + the flagged listing-price estimate (amazonSalesRules.ts) -
+  // the same figure the Weekly / Monthly / Historical reports use.
+  const gross = (label: string) => data.visibleRows.reduce((t, p) => t + (p.periods[label]?.grossSales || 0), 0);
+  const est = data.periodTotals.find((p) => p.label === "current")?.estimatedGross || 0;
   return {
     current: { ...summarize(data, "current"), sales: gross("current"), adSpendTax: spendCur },
     previous: { ...summarize(data, "previous"), sales: gross("previous"), adSpendTax: spendPrev },
@@ -180,7 +183,7 @@ export async function fetchAmazonSummary(start: string, end: string): Promise<Ch
     previousRange: periods[0],
     dataThrough: data.dataThrough,
     salesLabel: "Gross Sales",
-    note: "Amazon: order item prices before returns; returns = AM + FBA + SellerFlex; ad spend = Sponsored Products + Brand/Display. Days the MIS orders table doesn't reach yet come from the daily \"Last 7 days\" upload.",
+    note: `Amazon: Amazon's order item prices before returns${est > 0 ? ` (includes Rs ${Math.round(est).toLocaleString("en-IN")} ESTIMATED at listing price for lines Amazon exported with no price)` : ""}; returns = AM + FBA + SellerFlex; ad spend = Sponsored Products + Brand/Display. Days the MIS orders table doesn't reach yet come from the daily "Last 7 days" upload.`,
   };
 }
 

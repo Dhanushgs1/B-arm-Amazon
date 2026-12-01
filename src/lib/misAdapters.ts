@@ -1,3 +1,4 @@
+import { parseDDMonYear } from "@/lib/amazonSalesRules";
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import type { UploadReportType } from "@/lib/amazonReportUpload";
@@ -67,22 +68,11 @@ function cleanTag(v: unknown): string {
   return s;
 }
 
-const MONTHS: Record<string, string> = {
-  jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06",
-  jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12",
-};
-
-// "08-May-26" -> "2026-05-08" — same DD-Mon-YY format amazonReportUpload.ts's
-// parseDDMonYY handles for AM returns/SF returns, and flipkartReportUpload.ts's
-// toDate() handles for the Returns report; the MIS tables carry the identical
-// format on amazon_returns, amazon_seller_flex_return and fk_returns.
+// "08-May-26" or "08-May-2026" -> "2026-05-08". The MIS return tables carry BOTH year widths (uploads
+// from 27 Nov 2026 use four digits, e.g. "26-Nov-2026"); a strict two-digit parser silently dropped every
+// four-digit row from every report. One shared parser: amazonSalesRules.ts.
 function parseDDMonYY(v: unknown): string | null {
-  const m = /^(\d{1,2})-([A-Za-z]{3})-(\d{2})$/.exec(str(v));
-  if (!m) return null;
-  const mm = MONTHS[m[2].toLowerCase()];
-  if (!mm) return null;
-  const year = 2000 + Number(m[3]);
-  return `${year}-${mm}-${m[1].padStart(2, "0")}`;
+  return parseDDMonYear(v);
 }
 
 // Takes the "YYYY-MM-DD" prefix off an ISO-ish value ("2026-05-11" or
@@ -240,6 +230,8 @@ function mapMisAmReturnRow(row: RawRow) {
     asin: str(row.ASIN),
     merchant_sku: str(row["Merchant SKU"]),
     item_name: str(row["Item Name"]),
+    amazon_rma_id: str(row["Amazon RMA ID"]),
+    refunded_amount: toNum(row["Refunded Amount"]),
     return_quantity: toInt(row["Return quantity"]),
     return_reason: str(row["Return reason"]),
     in_policy: str(row["In policy"]),
@@ -485,6 +477,20 @@ export async function fetchMisAmazonOrders(apply: ApplyFn): Promise<ReturnType<t
     },
   }));
   return added.length ? applyMemoryFilter([...rows, ...added], apply) : rows;
+}
+
+/** The order lines of the given Amazon order ids, whatever their date — used to value a return at the
+ *  price the customer actually paid when the order was placed before the report window. Read-only. */
+export async function fetchMisAmazonOrdersByIds(orderIds: string[]): Promise<ReturnType<typeof mapMisAmazonOrderRow>[]> {
+  const ids = [...new Set(orderIds.filter(Boolean))];
+  const want = new Set(ids);
+  const out: ReturnType<typeof mapMisAmazonOrderRow>[] = [];
+  for (let i = 0; i < ids.length; i += 40) {
+    const chunk = ids.slice(i, i + 40);
+    const rows = await fetchAllRows("amazon_orders", (q) => q.in("amazon-order-id", chunk));
+    out.push(...rows.map(mapMisAmazonOrderRow).filter((r) => want.has(r.amazon_order_id)));
+  }
+  return out;
 }
 
 export async function fetchMisAmazonReturns(apply: ApplyFn): Promise<ReturnType<typeof mapMisAmReturnRow>[]> {

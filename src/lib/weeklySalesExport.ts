@@ -27,7 +27,10 @@ export type WeeklySkuPeriodData = Pick<
   | "dataPulledAt" | "dataThrough" | "staleDays" | "returnCoverageWarnings"
   | "visibleRows" | "rowsByCategory" | "catBySku" | "categoryAgg" | "periodTotals"
   | "stockOf" | "adsOf" | "hasAdData" | "orderCountOf" | "orderIdsBySkuPeriod"
->;
+> & {
+  /** Amazon: plain-language notes about estimates, return-value basis, removed duplicates and capped returns. */
+  salesNotes?: string[];
+};
 
 /** What differs between channels: names, the listing-check wording, and the Notes sheet's
  *  source-specific lines. */
@@ -53,12 +56,18 @@ export interface WeeklyChannel {
 
 const AMAZON_CHANNEL: WeeklyChannel = {
   name: "Amazon",
+  grossSalesHeader: "Gross Sales (Amazon item-price; listing-price estimate only where Amazon has no price)",
+  salesHeader: "Net Sales (Gross Sales − Return Value)",
+  revenueLabel: "Net Sales",
+  totalRow: true,
   listingCheck: "listing status, buy box and search visibility",
   pulledAtNote: (dataPulledAt) =>
     `Data pulled at: ${dataPulledAt} (compare against the Historical Analysis Report's own "Data pulled at" — a per-SKU difference between the two files is expected, not a bug, when they were generated far enough apart to see different uploads).`,
   methodNotes: [
     "Orders/returns are bucketed by IST calendar day (purchase_datetime / return_date shifted +5:30), matching the Historical Analysis Report's convention, not by the raw UTC date — an order or return from the last ~5.5 hours of the UTC day would otherwise land on the wrong day in one report but not the other.",
-    "All Returns = AM returns + FBA returns + SellerFlex returns (each SF return counted once — the MIS table stores repeat uploads of the same return). Customer Returns excludes courier RTO / undelivered parcels from all three.",
+    "Gross Sales = Amazon's own item-price of every counted order line (it is already the line total, so it is NOT multiplied by quantity again). A counted line Amazon exported with no price is the only exception: it is ESTIMATED at quantity × listing price, included in Gross Sales and listed separately in these Notes.",
+    "All Returns = AM returns + FBA returns + SellerFlex returns, every return reported, for every Amazon report (Overview, Overall, Weekly, Monthly, Historical). Only genuinely duplicated records are removed (a SellerFlex re-upload copy, a blank-RMA copy of an AM return, a repeated license plate), and a line never returns more units than were ordered. Customer Returns excludes courier RTO / undelivered parcels from all three.",
+    "Return Value = Amazon's actual refund where the return row carries one, else the price the customer paid on the original order line, else an ESTIMATE at the SKU's average price — each is totalled separately in these Notes. Net Sales = Gross Sales − Return Value.",
     "Total Orders = Orders − All Returns, left UNCLAMPED — it can go negative for a SKU that had a return recorded this period with no matching order in it (the order belongs to an earlier period). Matches the Historical Analysis Report's 'Final' column, which is unclamped for the same reason.",
   ],
 };
@@ -90,7 +99,7 @@ export function renderWeeklySalesWorkbook(opts: {
   const {
     dataPulledAt, dataThrough, staleDays, returnCoverageWarnings,
     visibleRows, rowsByCategory, catBySku, categoryAgg, periodTotals,
-    stockOf, adsOf, hasAdData, orderCountOf, orderIdsBySkuPeriod,
+    stockOf, adsOf, hasAdData, orderCountOf, orderIdsBySkuPeriod, salesNotes,
   } = opts.data;
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -1783,6 +1792,7 @@ export function renderWeeklySalesWorkbook(opts: {
         ? [[`⚠ READ THIS FIRST — the uploaded/synced Orders data only reaches ${fmtDot(dataThrough!)}, but "this week" runs to ${fmtDot(thisWeek.end)}. So this week is measured over ${Math.max(0, 7 - staleDays)} day(s) of data against a full 7 for last week, and EVERY Growth % below is therefore far more negative than reality. This is missing data, not falling demand. Either sync/upload newer orders, or set the dashboard end date to ${fmtDot(dataThrough!)} and regenerate.`]]
         : []),
       ...returnCoverageWarnings.map((w) => [w]),
+      ...(salesNotes ?? []).map((w) => [w]),
       ...channel.methodNotes.map((n) => [n]),
     ]);
     wsNote["!cols"] = [{ wch: 110 }];

@@ -1,13 +1,14 @@
 import * as XLSX from "xlsx-js-style";
 import { fcToState, fcToAreaManual } from "@/lib/analysisReportExport";
-import { refreshOrderStatuses, ledgerBalancesBySku, snapshotLedgerBalances, carryForwardLedgerBalances, isEmptyUnmappedRow, medianUnitSalePriceBySku, reportPrice, type PriceBasis, type LedgerBalanceMode, type LedgerBalanceRow, historyRowAsOrderLine, unresolvedPendingOrderLines, UNRESOLVED_SOURCE_DATA, type ReturnLine, type CappedReturn } from "@/lib/historicalReportRules";
+import { refreshOrderStatuses, ledgerBalancesBySku, snapshotLedgerBalances, carryForwardLedgerBalances, isEmptyUnmappedRow, reportPrice, type PriceBasis, type LedgerBalanceMode, type LedgerBalanceRow, historyRowAsOrderLine, unresolvedPendingOrderLines, UNRESOLVED_SOURCE_DATA, } from "@/lib/historicalReportRules";
 import { computeGrandTotals } from "@/lib/historicalTotalsRules";
 import { cpcFormula, cpcPerNetOrder, tacosFormula, tacosSheetRowIncluded, tacosValue } from "@/lib/historicalTacosRules";
-import { sellerReturnsBySku } from "@/lib/historicalReturnsRules";
-import { spCampaignDays, isSplitCoveredCampaignRow, dedupeSellerFlexReturns } from "@/lib/amazonSpendRules";
+import { averageUnitPriceBySku, addDaysIso as addDaysIsoShared, RETURNS_LOOKBACK_DAYS } from "@/lib/amazonSalesRules";
+import { buildReturnRecords, resolveReturns } from "@/lib/amazonReturnsLoader";
+import { spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
 import { normalizeShipState, isNonStateLocation } from "@/lib/historicalStateRules";
 import { bestPerforming, worstPerforming } from "@/lib/historicalRankingRules";
-import { fetchAllRows, fetchAllRowsByDateChunks, isCancelledOrder, isGenuineAmReturn, isGenuineFbaReturn, isStandardOrderId, istDayWindowUtc, istDateOnly } from "@/lib/amazonReportShared";
+import { fetchAllRows, fetchAllRowsByDateChunks, fetchAllRowsKeyset, isCancelledOrder, isGenuineAmReturn, isGenuineFbaReturn, isStandardOrderId, istDayWindowUtc, istDateOnly } from "@/lib/amazonReportShared";
 import { fetchMisAmazonOrders, fetchMisAmazonReturns, fetchMisFbaReturns, fetchMisSellerFlexReturns, fetchAllMisReportDataInfo } from "@/lib/misAdapters";
 import { staleSourceWarnings } from "@/lib/reportCoverage";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
@@ -232,8 +233,8 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   // the 7-day window) — the 7-day block is then derived by filtering these
   // same rows in memory, avoiding a second round-trip to Supabase.
   const [
-    spTableRows, sbTableRows, sdTableRows, misOrderRows, amReturnRows, fbaReturnRows, mapRows,
-    priceListingRows, fbaInventoryRows, ledgerRows, ledgerRawRows, sfReturnRows,
+    spTableRows, sbTableRows, sdTableRows, misOrderRows, amReturnRowsAll, fbaReturnRowsAll, mapRows,
+    priceListingRows, fbaInventoryRows, ledgerRows, ledgerRawRows, sfReturnRowsAll,
     productMaster, masterSkuid, masterSkuidCatalog, productMarketing, cardOrderRows, statusHistoryRows,
   ] = await Promise.all([
     // Chunked by week: one unchunked read over 30 days exceeds the anon role's 3-second statement timeout.
@@ -241,8 +242,10 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     fetchAllRows("barm_amazon_sb_campaign", (q) => q.gte("report_date", win30.start).lte("report_date", endDate)),
     fetchAllRows("barm_amazon_sd_campaign", (q) => q.gte("report_date", win30.start).lte("report_date", endDate)),
     fetchMisAmazonOrders((q) => q.gte("purchase_datetime", win30Ist.gte).lt("purchase_datetime", win30Ist.lt)),
-    fetchMisAmazonReturns((q) => q.gte("return_request_date", win30.start).lte("return_request_date", endDate)),
-    fetchMisFbaReturns((q) => q.gte("return_date", win30Ist.gte).lt("return_date", win30Ist.lt)),
+    // Returns are read RETURNS_LOOKBACK_DAYS before the window as well (the ordered-quantity cap counts earlier returns
+    // of a line first, so the answer does not depend on the window); the window's own rows are split out below.
+    fetchMisAmazonReturns((q) => q.gte("return_request_date", addDaysIsoShared(win30.start, -RETURNS_LOOKBACK_DAYS)).lte("return_request_date", endDate)),
+    fetchMisFbaReturns((q) => q.gte("return_date", istDayWindowUtc(addDaysIsoShared(win30.start, -RETURNS_LOOKBACK_DAYS), endDate).gte).lt("return_date", win30Ist.lt)),
     // No "id" column on this table (it's a plain campaign->SKU weight map,
     // upserted rather than appended) — fetchAllRows defaults to ordering by
     // "id" for stable pagination, which errors here. Order by its natural
@@ -256,15 +259,16 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     // Filtering to <= endDate matched nothing and made every FBA SKU read 0 —
     // the same trap weeklySalesExport.ts documents. The snapshot to use is
     // chosen below, preferring one at or before endDate.
-    fetchAllRows("barm_amazon_inventory_ledger", (q) => q.eq("disposition", "SELLABLE")),
+    // Keyset paging (fetchAllRowsKeyset): OFFSET pages deep in this ~137k-row table hit the statement timeout.
+    fetchAllRowsKeyset("barm_amazon_inventory_ledger", "*", (q) => q.eq("disposition", "SELLABLE")),
     // Raw "Inventory ledger" sheet — every disposition, deliberately NOT filtered
     // by date, for the exact same reason as the SELLABLE fetch just above: the
     // ledger is a point-in-time snapshot normally dated AFTER the report window,
     // so a `.gte(win30.start).lte(endDate)` filter here matched zero rows and the
     // sheet rendered as header-only. Narrowed to the chosen snapshot (ledgerAsOf,
     // computed below from the SELLABLE fetch) right before it's written to the sheet.
-    fetchAllRows("barm_amazon_inventory_ledger", (q) => q),
-    fetchMisSellerFlexReturns((q) => q.gte("pickup_date", win30.start).lte("pickup_date", endDate)),
+    fetchAllRowsKeyset("barm_amazon_inventory_ledger", "*"),
+    fetchMisSellerFlexReturns((q) => q.gte("pickup_date", addDaysIsoShared(win30.start, -RETURNS_LOOKBACK_DAYS)).lte("pickup_date", endDate)),
     fetchProductMasterMap(),
     fetchMasterSkuidMap(),
     fetchMasterSkuidAmazonCatalog(),
@@ -285,6 +289,13 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       .lte("purchase_date", addDaysIso(endDate, 1)), ["purchase_date", "id"])
       .catch((e: unknown) => { console.warn("[historical report] Order status history unavailable:", e); return null; }),
   ]);
+  // The report's own rows (raw sheets) are the 30-day window; the earlier rows only feed the return cap.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const amReturnRows = amReturnRowsAll.filter((r: any) => r.return_request_date >= win30.start);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const fbaReturnRows = fbaReturnRowsAll.filter((r: any) => r.return_date >= win30Ist.gte);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const sfReturnRows = sfReturnRowsAll.filter((r: any) => r.pickup_date >= win30.start);
   // MIS order lines keep the status they had when their batch was loaded; a later Amazon export on the
   // Orders card, or a status stored from an earlier card upload, overrides it only when Amazon's own
   // last-updated-date is newer (historicalReportRules.ts).
@@ -486,10 +497,11 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     m.fbmQty += info.fbmQty;
   });
 
-  // Price basis (approved 28 Oct 2026): the median actual unit sale price from the
-  // window's counted order lines replaces the listing price above, which is MRP-level;
-  // a SKU with no priced sale keeps the listing price — see reportPrice.
-  const salePriceBySku = medianUnitSalePriceBySku(
+  // Price basis (same rule as every Amazon report, amazonSalesRules.ts): the SKU's average ACTUAL unit
+  // price = sum of Amazon's item-price / sum of units over the window's priced, counted order lines. It
+  // replaces the listing price above, which is MRP-level; a SKU with no priced sale keeps the listing
+  // price — see reportPrice.
+  const salePriceBySku = averageUnitPriceBySku(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (orderRows as any[])
       .filter((r) => r.sku && !isCancelledOrder(r) && isStandardOrderId(r.amazon_order_id))
@@ -530,20 +542,9 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     skus: Map<string, SkuAgg>;
     /** campaign x SKU pairs seen in the ad data, in insertion order. */
     pairIds: Map<string, { campaign: string; sku: string }>;
-    /** Order lines whose returns were capped at the ordered quantity. */
-    cappedReturns: CappedReturn[];
   }
-  // Ordered quantity per order line, from the 30-day orders (largest quantity seen for the line) —
-  // used only to cap that line's returns; lines outside the window have no entry and are not capped.
-  const orderedQtyByLine = new Map<string, number>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  orderRows.forEach((r: any) => {
-    if (!r.amazon_order_id || !r.sku) return;
-    const k = `${r.amazon_order_id}|${r.sku}`;
-    orderedQtyByLine.set(k, Math.max(orderedQtyByLine.get(k) || 0, r.quantity || 0));
-  });
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function aggregateWindow(rowsSp: any[], rowsSb: any[], rowsSd: any[], rowsOrders: any[], rowsAmReturns: any[], rowsFbaReturns: any[], rowsSfReturns: any[]): WindowMaps {
+  function aggregateWindow(rowsSp: any[], rowsSb: any[], rowsSd: any[], rowsOrders: any[], returnsBySku: Map<string, number>): WindowMaps {
     const pairs = new Map<string, PairAgg>();
     const skus = new Map<string, SkuAgg>();
     const pairIds = new Map<string, { campaign: string; sku: string }>();
@@ -625,25 +626,31 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       if (!r.sku || isCancelledOrder(r) || !isStandardOrderId(r.amazon_order_id)) return;
       ensureSku(r.sku).orderUnits += r.quantity || 0;
     });
-    // Returns follow the Seller Returns Rule (historicalReturnsRules.ts): per SKU, AM returns when the SKU
-    // has any AM return in the window, otherwise FBA + SellerFlex returns. SellerFlex is deduplicated on
-    // (order, shipment, mSKU). Final = Orders − Returns is computed once, by the caller. Each order line is
-    // still capped at its ordered quantity (27 Oct 2026).
-    const amLines: ReturnLine[] = rowsAmReturns
-      .filter((r) => r.merchant_sku)
-      .map((r) => ({ orderId: r.order_id || "", sku: r.merchant_sku, qty: r.return_quantity || 0, orderedQty: r.order_quantity || 0 }));
-    const fbaLines: ReturnLine[] = rowsFbaReturns
-      .filter((r) => r.sku)
-      .map((r) => ({ orderId: r.order_id || "", sku: r.sku, qty: r.quantity || 0 }));
-    // The MIS amazon_seller_flex_return table holds each return several times over (one copy per re-upload).
-    const sfLines: ReturnLine[] = dedupeSellerFlexReturns(rowsSfReturns)
-      .map((r) => ({ orderId: r.customer_order_id || "", sku: r.msku, qty: r.units || 0 }));
-    const { bySku: returnsBySku, capped: cappedReturns } = sellerReturnsBySku({ am: amLines, fba: fbaLines, sf: sfLines, orderedByLine: orderedQtyByLine });
+    // Returns = AM + FBA + SellerFlex for every SKU (the same additive rule as every Amazon report,
+    // amazonSalesRules.ts): genuine duplicates removed, each order line capped at its ordered quantity.
+    // `returnsBySku` comes from the one shared pass (resolveReturns) over the 30-day records.
     returnsBySku.forEach((qty, sku) => { ensureSku(sku).returns += qty; });
-    return { pairs, skus, pairIds, cappedReturns };
+    return { pairs, skus, pairIds };
   }
 
-  const winAMap = aggregateWindow(spRows, sbRows, sdRows, orderRows, amReturnRows, fbaReturnRows, sfReturnRows);
+  // Returns of both windows from ONE shared pass over the 30-day records: duplicates removed, units capped at
+  // the ordered quantity (order lines of the window plus the lines of older returned orders), additive.
+  const countedOrderLines = (orderRows as any[]) // eslint-disable-line @typescript-eslint/no-explicit-any
+    .filter((r) => r.sku && !isCancelledOrder(r) && isStandardOrderId(r.amazon_order_id))
+    .map((r) => ({ orderId: String(r.amazon_order_id || ""), sku: r.sku as string, quantity: Number(r.quantity) || 0, itemPrice: Number(r.item_price) || 0 }));
+  const resolvedReturns = await resolveReturns(
+    buildReturnRecords({ am: amReturnRowsAll, fba: fbaReturnRowsAll, sf: sfReturnRowsAll }, (d) => d <= endDate),
+    countedOrderLines,
+    (d) => d >= win30.start && d <= endDate,
+  );
+  const returnsBySkuFrom = (minDay: string): Map<string, number> => {
+    const m = new Map<string, number>();
+    resolvedReturns.records.forEach((r, i) => { if (r.day >= minDay && r.day <= endDate) m.set(r.sku, (m.get(r.sku) || 0) + resolvedReturns.counted[i]); });
+    return m;
+  };
+  const cappedReturns = resolvedReturns.capped;
+
+  const winAMap = aggregateWindow(spRows, sbRows, sdRows, orderRows, returnsBySkuFrom(win30.start));
 
   // 7-day subset — filtered in memory from the same 30-day fetch (no second DB round-trip).
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -654,14 +661,8 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   const sdRows7 = sdRows.filter((r: any) => r.report_date >= win7.start);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const orderRows7 = orderRows.filter((r: any) => r.purchase_datetime >= win7Ist.gte);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const amReturnRows7 = amReturnRows.filter((r: any) => r.return_request_date >= win7.start);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const fbaReturnRows7 = fbaReturnRows.filter((r: any) => r.return_date >= win7Ist.gte);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const sfReturnRows7 = sfReturnRows.filter((r: any) => r.pickup_date >= win7.start);
 
-  const winBMap = aggregateWindow(spRows7, sbRows7, sdRows7, orderRows7, amReturnRows7, fbaReturnRows7, sfReturnRows7);
+  const winBMap = aggregateWindow(spRows7, sbRows7, sdRows7, orderRows7, returnsBySkuFrom(win7.start));
 
   // ── Combine: one row per CAMPAIGN x SKU pair that had ad activity in the
   // 30-day window, sorted by SKU (Excel's punctuation-insensitive order, so the
@@ -1920,10 +1921,10 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     ["Advertised SKU Units is 0 on Sponsored Brands / Display rows. Amazon attributes those units to the campaign, never to a SKU, so apportioning them by the spend weights would invent fractional units (a third of a sale) and then divide spend by them in CPC. Only Sponsored Products units — which are genuinely per-SKU in the export — are counted."],
     ["Final = Orders - Returns. CPC (Analysis report) = Spend+Tax / Advertised SKU Units. ACOS = CPC / Price. TACOS = Spend+Tax / (Price x Final)."],
     ["TACOS sheet is keyed PER SKU (not per campaign x SKU): it measures a SKU's whole ad cost against its whole net order volume, so splitting it by campaign would divide one campaign's spend by the SKU's total orders. Its CPC is also a DIFFERENT metric from the Analysis report's: here CPC = Spend+Tax / Final orders (cost per net order), matching the seller's original workbook. TACOS (= CPC / Price) comes out the same either way."],
-["Returns = AM returns + FBA returns + SellerFlex returns for that SKU, every return reported (courier RTO / undeliverable included) — the same All Returns the Weekly Sales Report subtracts. The three sources share no orders, so adding them never double-counts. Each SellerFlex return is counted once (the MIS table stores repeat uploads). An order line never counts more returned units than were ordered (ordered quantity from the AM return row or the 30-day orders; a line whose ordered quantity is not in this data is not capped). Raw rows are on the 'AM returns', 'FBA returns' and 'SF returns' sheets."],
+["Returns = AM returns + FBA returns + SellerFlex returns for that SKU, every return reported (courier RTO / undeliverable included) — the same All Returns the Weekly Sales Report subtracts. The three sources share no orders, so adding them never double-counts. Only genuinely duplicated records are removed (SellerFlex re-upload copies, a blank-RMA copy of an AM return, a repeated FBA license plate) — there is no AM-first source choice; the same rule runs in every Amazon report. An order line never counts more returned units than were ordered (ordered quantity from the AM return row or the 30-day orders; a line whose ordered quantity is not in this data is not capped). Raw rows are on the 'AM returns', 'FBA returns' and 'SF returns' sheets."],
     [
-      winAMap.cappedReturns.length
-        ? `Returns capped at ordered quantity (30 days): ${winAMap.cappedReturns.map((c) => `${c.sku} ${c.orderId} returned ${c.returned}, ordered ${c.ordered}`).join("; ")}.`
+      cappedReturns.length
+        ? `Returns capped at ordered quantity (30 days, ${cappedReturns.length} order line(s)): ${cappedReturns.slice(0, 12).map((c) => `${c.sku} ${c.orderId} returned ${c.returned}, ordered ${c.ordered}`).join("; ")}${cappedReturns.length > 12 ? `; ... and ${cappedReturns.length - 12} more` : ""}.`
         : "Returns capped at ordered quantity (30 days): none — no order line had more returned units than ordered.",
     ],
     ["Sponsored Products spend is a plain sum of every SP-table row's raw Spend, matching the raw export and the Ad Spend Report. That table also carries the seller's own per-SKU split of Brand/Display spend (each campaign-day's first split row is named, the rest have a blank campaign; all have 0 units), and that split is how Brand/Display spend is counted here. An SB/SD campaign-day already split that way is NOT added again from the SB/SD tables; only SB/SD spend with no split lands in the Unmapped row."],
@@ -1932,7 +1933,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
         ? "FBA/MFN channel comes from the uploaded Price (All Listings) report."
         : "⚠ NO Price (All Listings) report uploaded — FBA/MFN channel is unknown, and a SKU with no priced sale in the window has Price 0, so its ACOS and TACOS read 0. Upload the Price report and regenerate. (Nothing is substituted from the live catalog.)",
     ],
-    [`Price basis: the median actual unit sale price (item-price / quantity) over the SKU's counted 30-day order lines (not cancelled, standard order id; an even count takes the upper middle value) — ${priceBasisCount.sale} of this report's SKU(s). A SKU with no priced sale uses the uploaded listing price, which is MRP-level — ${priceBasisCount.listing} SKU(s). Neither available: Price 0, so ACOS/TACOS read 0 — ${priceBasisCount.none} SKU(s). The same Price is used for both windows.`],
+    [`Price basis: the SKU's average ACTUAL unit price (sum of Amazon's item-price ÷ sum of units over its priced, counted 30-day order lines; not cancelled, standard order id) — the same price rule as every other Amazon report; ${priceBasisCount.sale} of this report's SKU(s). A SKU with no priced sale uses the uploaded listing price, which is MRP-level — ${priceBasisCount.listing} SKU(s). Neither available: Price 0, so ACOS/TACOS read 0 — ${priceBasisCount.none} SKU(s). The same Price is used for both windows.`],
     [
       hasUploadedLedger
         ? (ledgerIsAfterWindow

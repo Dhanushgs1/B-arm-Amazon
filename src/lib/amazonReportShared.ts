@@ -75,7 +75,7 @@ export async function fetchAllRowsKeyset(table: string, columns: string, apply: 
     let rows: { id: number }[] = [];
     let error: { message: string } | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
-      let q = apply(supabasePublic.from(table).select(`id,${columns}`));
+      let q = apply(supabasePublic.from(table).select(columns === "*" ? "*" : `id,${columns}`));
       if (lastId !== null) q = q.gt("id", lastId);
       const res = await q.order("id", { ascending: true }).limit(PAGE);
       error = res.error;

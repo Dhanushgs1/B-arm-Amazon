@@ -1,6 +1,8 @@
-import { fetchAllRows, isGenuineAmReturn, isGenuineFbaReturn } from "@/lib/historicalAnalysisReportExport";
-import { istDayWindowUtc, istDateOnly, isStandardOrderId, fetchAllRowsKeyset } from "@/lib/amazonReportShared";
-import { dedupeSellerFlexReturns, spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
+import { fetchAllRows } from "@/lib/historicalAnalysisReportExport";
+import { lineRevenue, averageUnitPriceBySku, valueReturn, estimatePrice, netSales, addDaysIso, RETURNS_LOOKBACK_DAYS } from "@/lib/amazonSalesRules";
+import { buildReturnRecords, resolveReturns } from "@/lib/amazonReturnsLoader";
+import { istDayWindowUtc, istDateOnly, isStandardOrderId, isCancelledOrder, fetchAllRowsKeyset } from "@/lib/amazonReportShared";
+import { spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
 import { isSpCardRow, isCampaignCardRow, allocateCampaignSpend } from "@/lib/amazonAdSourceRules";
 import { fetchMisAmazonOrders, fetchMisAmazonReturns, fetchMisFbaReturns, fetchMisSellerFlexReturns, fetchAllMisReportDataInfo } from "@/lib/misAdapters";
 import { staleSourceWarnings } from "@/lib/reportCoverage";
@@ -8,7 +10,6 @@ import { categorizeTitle, resolveProductName } from "@/lib/categoryMap";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, fetchMasterSkuidAmazonCatalog } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
-import { returnsOnlyPrice, returnUnitValue, periodFigures } from "@/lib/amazonReturnRules";
 import { erpFeedLagWarning, expectedErpThrough } from "@/lib/erpFeedRules";
 import { istToday } from "@/lib/amazonOrderTimeRules";
 
@@ -32,9 +33,20 @@ export interface PeriodStats {
   returns: number; // genuine customer returns only
   totalOrders: number;
   price: number;
+  /** NET sales = Gross Sales − Return Value (amazonSalesRules.ts). */
   totalSales: number;
-  /** Only for channels whose weekly report shows a separate gross column (Meesho). */
+  /** Gross Sales before returns. Amazon: Amazon's item-price (actual) + the flagged estimate below. */
   grossSales?: number;
+  /** Amazon only: the part of grossSales that is Amazon's own item-price, and the part ESTIMATED at
+   *  listing price for counted lines Amazon exported with no price (units shown in estimatedUnits). */
+  grossActual?: number;
+  estimatedGross?: number;
+  estimatedUnits?: number;
+  /** Amazon only: Return Value and where it comes from — Amazon's refund, the original order price, or an estimate. */
+  returnValue?: number;
+  returnValueRefund?: number;
+  returnValueOrderPrice?: number;
+  returnValueEstimated?: number;
   /** Flipkart only: actual Buyer Invoice Amount of this period's order lines that have been invoiced
    *  (flipkart_monthly_mis_input), their units, and the units / listing-price value of lines with no
    *  invoice data yet. */
@@ -42,6 +54,15 @@ export interface PeriodStats {
   invoicedUnits?: number;
   uninvoicedUnits?: number;
   uninvoicedValue?: number;
+}
+
+/** Per-period totals over the visible rows. The gross / return-value split is Amazon-only (optional so the
+ *  other channels' loaders keep the same shape). */
+export interface PeriodTotal {
+  label: string; start: string; end: string;
+  orders: number; allReturns: number; customerReturns: number; totalOrders: number; totalSales: number;
+  grossSales?: number; grossActual?: number; estimatedGross?: number; estimatedUnits?: number;
+  returnValue?: number; returnValueRefund?: number; returnValueOrderPrice?: number; returnValueEstimated?: number;
 }
 
 export interface ProductRow {
@@ -99,7 +120,10 @@ export async function loadAmazonSkuPeriodData(opts: {
   // IST, because this file bucketed by the raw UTC purchase_date/return_date
   // while the Historical report already shifted into IST.
   const ordersWindow = istDayWindowUtc(rangeStart, rangeEnd);
-  const fbaReturnsWindow = istDayWindowUtc(rangeStart, rangeEnd);
+  // Returns are read from RETURNS_LOOKBACK_DAYS before the range too, so the 'never more returned than ordered' cap
+  // counts earlier returns of an order line first and gives the same answer whatever range a report covers.
+  const returnsFrom = addDaysIso(rangeStart, -RETURNS_LOOKBACK_DAYS);
+  const fbaReturnsWindow = istDayWindowUtc(returnsFrom, rangeEnd);
 
   // How far each return source reaches, checked in parallel with the main fetch below.
   const coveragePromise = fetchAllMisReportDataInfo();
@@ -107,14 +131,14 @@ export async function loadAmazonSkuPeriodData(opts: {
   // below — same "fetch once, filter per window" approach historicalAnalysisReportExport.ts uses for its 30/7-day windows.
   const [orderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, campaignAdRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
     fetchMisAmazonOrders((q) => q.gte("purchase_datetime", ordersWindow.gte).lt("purchase_datetime", ordersWindow.lt)),
-    fetchMisAmazonReturns((q) => q.gte("return_request_date", rangeStart).lte("return_request_date", rangeEnd)),
+    fetchMisAmazonReturns((q) => q.gte("return_request_date", returnsFrom).lte("return_request_date", rangeEnd)),
     fetchMisFbaReturns((q) =>
       q.gte("return_date", fbaReturnsWindow.gte).lt("return_date", fbaReturnsWindow.lt)
     ),
     // SellerFlex (self-fulfilled) returns — a separate export from AM/FBA returns, with no order
     // overlap between them. Previously never fetched here, so SF-heavy SKUs (Insemination kit,
     // Ovulation thermometer) under-reported All Returns and over-reported Total Orders.
-    fetchMisSellerFlexReturns((q) => q.gte("pickup_date", rangeStart).lte("pickup_date", rangeEnd)),
+    fetchMisSellerFlexReturns((q) => q.gte("pickup_date", returnsFrom).lte("pickup_date", rangeEnd)),
     fetchAllRows("barm_amazon_price_listing", (q) => q),
     // The ledger is a point-in-time snapshot of stock on hand, not a per-day history — it holds
     // whichever date the last upload covered, which is normally AFTER the report window. Filtering
@@ -209,13 +233,21 @@ export async function loadAmazonSkuPeriodData(opts: {
 
   // ── Per-SKU per-period aggregation ──
   const nameBySku = new Map<string, string>();
-  const statsBySkuPeriod = new Map<string, Map<string, { orders: number; allReturns: number; returns: number; totalSales: number }>>();
+  type RawStat = {
+    orders: number; allReturns: number; returns: number;
+    grossActual: number; estimatedGross: number; estimatedUnits: number;
+    returnValueRefund: number; returnValueOrderPrice: number; returnValueEstimated: number;
+  };
+  const statsBySkuPeriod = new Map<string, Map<string, RawStat>>();
   const ensurePeriodStat = (sku: string, label: string) => {
     let m = statsBySkuPeriod.get(sku);
     if (!m) { m = new Map(); statsBySkuPeriod.set(sku, m); }
-    let s = m.get(label);
-    if (!s) { s = { orders: 0, allReturns: 0, returns: 0, totalSales: 0 }; m.set(label, s); }
-    return s;
+    let st = m.get(label);
+    if (!st) {
+      st = { orders: 0, allReturns: 0, returns: 0, grossActual: 0, estimatedGross: 0, estimatedUnits: 0, returnValueRefund: 0, returnValueOrderPrice: 0, returnValueEstimated: 0 };
+      m.set(label, st);
+    }
+    return st;
   };
 
   // Distinct order count per SKU per period, kept separate from unit count — one order can carry
@@ -232,6 +264,7 @@ export async function loadAmazonSkuPeriodData(opts: {
   // Order ids with a cancelled line, per period (the Overall page counts the ones with no live line).
   const cancelledOrdersByPeriod = new Map<string, Set<string>>();
 
+  const priceLines: { orderId: string; sku: string; quantity: number; itemPrice: number; label: string }[] = [];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   orderRows.forEach((r: any) => {
     if (!r.sku || !r.purchase_datetime) return;
@@ -244,7 +277,7 @@ export async function loadAmazonSkuPeriodData(opts: {
     if (r.product_name && !nameBySku.has(r.sku)) nameBySku.set(r.sku, r.product_name);
     // A cancelled order never became revenue. Amazon still exports a row for it, usually with no
     // quantity but occasionally carrying a price — counting those added phantom sales.
-    if (String(r.order_status || "").toLowerCase().startsWith("cancelled")) {
+    if (isCancelledOrder(r)) {
       if (r.amazon_order_id && isStandardOrderId(r.amazon_order_id)) {
         const set = cancelledOrdersByPeriod.get(pd.label) ?? new Set<string>();
         set.add(String(r.amazon_order_id));
@@ -263,15 +296,15 @@ export async function loadAmazonSkuPeriodData(opts: {
     const qty = r.quantity || 0;
     const s = ensurePeriodStat(r.sku, pd.label);
     s.orders += qty;
-    // item_price in Amazon's Orders export is the LINE TOTAL (already quantity-multiplied) —
-    // a qty-2 line of a ₹399 product carries item_price 798, not 399. Multiplying by qty again
-    // inflated every multi-unit order (verified against barm_amazon_am_orders: 0 of 282
-    // multi-qty rows match a per-unit reading, 227 match line-total).
-    // Some despatched rows arrive with item_price 0 despite real units (whole SKUs, e.g.
-    // B-OVU-STRIPS-PK10-3's 30 shipped units, reported ₹0) — fall back to the listing price so
-    // that revenue isn't silently dropped.
-    const linePrice = Number(r.item_price) || 0;
-    s.totalSales += linePrice > 0 ? linePrice : qty * (catalogPriceBySku.get(r.sku) || 0);
+    // item_price in Amazon's Orders export is the LINE TOTAL (already quantity-multiplied), so it is
+    // added as it is. A counted line Amazon exported with NO price (item_price 0 - e.g. Shipped lines
+    // whose price Amazon leaves blank) is ESTIMATED at quantity x listing price and kept in its own
+    // column, so reports can show Amazon's actual figure and the flagged estimate separately.
+    const rev = lineRevenue(qty, Number(r.item_price) || 0, catalogPriceBySku.get(r.sku) || 0);
+    s.grossActual += rev.actual;
+    s.estimatedGross += rev.estimated;
+    s.estimatedUnits += rev.estimatedUnits;
+    priceLines.push({ orderId: String(r.amazon_order_id || ""), sku: r.sku, quantity: qty, itemPrice: Number(r.item_price) || 0, label: pd.label });
     if (r.amazon_order_id) countOrder(r.sku, pd.label, String(r.amazon_order_id));
   });
 
@@ -314,51 +347,43 @@ export async function loadAmazonSkuPeriodData(opts: {
   });
   const adsOf = (sku: string, label: string) => adsBySkuPeriod.get(`${sku}|${label}`);
   const hasAdData = adRows.length > 0 || campaignAllocations.length > 0;
-  // Return rows name the product too — a SKU with returns but no orders in the window otherwise
-  // showed as its raw SKU and could be filed under "Other", which the report hides (amazonReturnRules.ts).
+  // Return rows name the product too - a SKU with returns but no orders in the window otherwise
+  // showed as its raw SKU and could be filed under "Other", which the report hides.
   const returnNameBySku = new Map<string, string>();
-  const amReturnsBySku = new Map<string, { order_amount?: unknown; order_quantity?: unknown }[]>();
+  // Every return of the three sources through ONE shared pass (amazonReturnsLoader.ts): genuine duplicates
+  // removed, units capped at what was ordered, additive AM + FBA + SellerFlex - identical in every report.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  amReturnRows.forEach((r: any) => {
-    if (!r.merchant_sku || !r.return_request_date) return;
-    const pd = periodForDate(String(r.return_request_date).slice(0, 10));
-    if (!pd) return;
-    if (r.item_name && !returnNameBySku.has(r.merchant_sku)) returnNameBySku.set(r.merchant_sku, r.item_name);
-    const list = amReturnsBySku.get(r.merchant_sku) || [];
-    list.push(r);
-    amReturnsBySku.set(r.merchant_sku, list);
-    const qty = r.return_quantity || 0;
-    const s = ensurePeriodStat(r.merchant_sku, pd.label);
-    s.allReturns += qty;
-    if (isGenuineAmReturn(r)) s.returns += qty;
-  });
+  amReturnRows.forEach((r: any) => { if (r.merchant_sku && r.item_name && !returnNameBySku.has(r.merchant_sku)) returnNameBySku.set(r.merchant_sku, r.item_name); });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  fbaReturnRows.forEach((r: any) => {
-    if (!r.sku || !r.return_date) return;
-    // IST calendar day, same reasoning as the orders block above —
-    // return_date is a timestamptz, and slicing its raw UTC value put a
-    // late-evening-IST return on the wrong day relative to the Historical
-    // Analysis Report, which already bucketed FBA returns by IST.
-    const pd = periodForDate(istDateOnly(r.return_date));
+  fbaReturnRows.forEach((r: any) => { if (r.sku && r.product_name && !returnNameBySku.has(r.sku)) returnNameBySku.set(r.sku, r.product_name); });
+  const resolved = await resolveReturns(
+    buildReturnRecords({ am: amReturnRows, fba: fbaReturnRows, sf: sfReturnRows }, (day) => day <= rangeEnd),
+    priceLines,
+    (day) => !!periodForDate(day),
+  );
+  const returnRecords = resolved.records;
+  const removedDuplicateReturns = resolved.removed;
+  const countedUnits = resolved.counted;
+  const cappedReturns = resolved.capped;
+  const olderOrdersNote = resolved.note;
+  const orderUnitPrice = resolved.orderUnitPrice;
+  // Estimate price for a return with no evidence of its own: the SKU's average actual price in that
+  // period, else in any period of this report, else the listing price.
+  const avgAnyPeriod = averageUnitPriceBySku(priceLines.filter((l) => l.label));
+  const avgByPeriod = new Map<string, Map<string, number>>();
+  periods.forEach((pd) => avgByPeriod.set(pd.label, averageUnitPriceBySku(priceLines.filter((l) => l.label === pd.label))));
+  returnRecords.forEach((r, i) => {
+    const pd = periodForDate(r.day);
     if (!pd) return;
-    if (r.product_name && !returnNameBySku.has(r.sku)) returnNameBySku.set(r.sku, r.product_name);
-    const qty = r.quantity || 0;
-    const s = ensurePeriodStat(r.sku, pd.label);
-    s.allReturns += qty;
-    if (isGenuineFbaReturn(r)) s.returns += qty;
-  });
-  // The MIS amazon_seller_flex_return table holds each return several times over (one copy per
-  // re-upload), so each (order, shipment, mSKU) counts once — see dedupeSellerFlexReturns.
-  // pickup_date is already an IST calendar date.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  dedupeSellerFlexReturns(sfReturnRows as any[]).forEach((r: any) => {
-    const pd = periodForDate(r.pickup_date);
-    if (!pd) return;
-    const qty = r.units || 0;
-    const s = ensurePeriodStat(r.msku, pd.label);
-    s.allReturns += qty;
-    // SF's "Return Type" uses the same UNDELIVERED / CUSTOMER_RETURN split as AM returns.
-    if (isGenuineAmReturn(r)) s.returns += qty;
+    const n = countedUnits[i];
+    const st = ensurePeriodStat(r.sku, pd.label);
+    st.allReturns += n;
+    if (r.customer) st.returns += n;
+    const est = estimatePrice({ averageActual: avgByPeriod.get(pd.label)?.get(r.sku) ?? avgAnyPeriod.get(r.sku), listing: catalogPriceBySku.get(r.sku) });
+    const v = valueReturn(r, n, (o, k) => orderUnitPrice.get(`${o}|${k}`), est);
+    if (v.basis === "refund") st.returnValueRefund += v.value;
+    else if (v.basis === "order_price") st.returnValueOrderPrice += v.value;
+    else st.returnValueEstimated += v.value;
   });
 
   // ── Stock-on-hand (best-effort — only used for the Growth Summary's "Low stock" reason) ──
@@ -418,35 +443,20 @@ export async function loadAmazonSkuPeriodData(opts: {
     periods.forEach((pd) => {
       const raw = periodMap.get(pd.label);
       if (!raw) return;
-      // Total Orders = Orders - All Returns. Previously this subtracted a
-      // deduped AM-else-FBA+SF figure instead of raw.allReturns, on the theory
-      // that AM and FBA/SF sometimes record the SAME physical return twice —
-      // but that logic silently dropped genuinely distinct courier RTO returns
-      // (recorded only in the FBA/SF export) any time the SKU/period also had
-      // an ordinary AM-recorded customer return, e.g. A019-13: Orders 4, AM
-      // returns 3 (all genuine), FBA/SF returns a further 2 courier RTOs — the
-      // dedup used only the AM figure (3) instead of All Returns (5). Flagged
-      // by the seller reconciling this report against their own workbook, which
-      // reduces Total Orders by every return reported. Left unclamped: a return
-      // recorded with no matching order THIS window (the order belongs to an
-      // earlier period) legitimately goes negative.
-      //
-      // A period with returns but NO orders takes a fallback price (the SKU's price in another period
-      // of this report, else the return's own Order Amount ÷ quantity, else the listing price), so
-      // those returns reduce Total Sales exactly as they reduce Total Orders. Before, Price was 0 and
-      // the returns came off Total Orders only — see amazonReturnRules.ts.
-      const otherPeriodPrice = periods
-        .map((o) => periodMap.get(o.label))
-        .map((o) => (o && o.orders > 0 ? o.totalSales / o.orders : 0))
-        .find((v) => v > 0);
-      const fallbackPrice = returnsOnlyPrice({
-        otherPeriodPrice,
-        returnUnitValue: returnUnitValue(amReturnsBySku.get(sku) || []),
-        listingPrice: catalogPriceBySku.get(sku),
-      });
-      const { totalOrders, price, totalSales } = periodFigures(raw, fallbackPrice);
-      // grossSales: the order value before returns (only the Weekly / Monthly Sales Report reads it).
-      p.periods[pd.label] = { orders: raw.orders, allReturns: raw.allReturns, returns: raw.returns, totalOrders, price, totalSales, grossSales: raw.totalSales };
+      // Gross Sales = Amazon's item-price (actual) + the flagged listing-price estimate.
+      // Return Value = refund + original order price + estimate. Net Sales = Gross Sales - Return Value.
+      // Total Orders = Orders - All Returns, left UNCLAMPED (a return recorded with no matching order in
+      // this period belongs to an earlier period's order and legitimately goes negative).
+      const grossSales = raw.grossActual + raw.estimatedGross;
+      const returnValue = raw.returnValueRefund + raw.returnValueOrderPrice + raw.returnValueEstimated;
+      const totalOrders = raw.orders - raw.allReturns;
+      const price = raw.orders > 0 ? grossSales / raw.orders : (avgAnyPeriod.get(sku) || catalogPriceBySku.get(sku) || 0);
+      const totalSales = netSales(grossSales, returnValue);
+      p.periods[pd.label] = {
+        orders: raw.orders, allReturns: raw.allReturns, returns: raw.returns, totalOrders, price, totalSales, grossSales,
+        grossActual: raw.grossActual, estimatedGross: raw.estimatedGross, estimatedUnits: raw.estimatedUnits,
+        returnValue, returnValueRefund: raw.returnValueRefund, returnValueOrderPrice: raw.returnValueOrderPrice, returnValueEstimated: raw.returnValueEstimated,
+      };
       p.grandTotalSales += totalSales;
     });
   });
@@ -508,8 +518,8 @@ export async function loadAmazonSkuPeriodData(opts: {
 
   // Per-week totals over exactly the rows the Amazon Sales sheet shows — returned to callers so the
   // weekly email's KPIs are this workbook's own figures, never a separately computed approximation.
-  const periodTotals = periods.map((pd) => {
-    const t = { label: pd.label, start: pd.start, end: pd.end, orders: 0, allReturns: 0, customerReturns: 0, totalOrders: 0, totalSales: 0 };
+  const periodTotals = periods.map((pd): PeriodTotal => {
+    const t = { label: pd.label, start: pd.start, end: pd.end, orders: 0, allReturns: 0, customerReturns: 0, totalOrders: 0, totalSales: 0, grossSales: 0, grossActual: 0, estimatedGross: 0, estimatedUnits: 0, returnValue: 0, returnValueRefund: 0, returnValueOrderPrice: 0, returnValueEstimated: 0 };
     visibleRows.forEach((p) => {
       const s = p.periods[pd.label];
       if (!s) return;
@@ -518,9 +528,34 @@ export async function loadAmazonSkuPeriodData(opts: {
       t.customerReturns += s.returns;
       t.totalOrders += s.totalOrders;
       t.totalSales += s.totalSales;
+      t.grossSales += s.grossSales || 0;
+      t.grossActual += s.grossActual || 0;
+      t.estimatedGross += s.estimatedGross || 0;
+      t.estimatedUnits += s.estimatedUnits || 0;
+      t.returnValue += s.returnValue || 0;
+      t.returnValueRefund += s.returnValueRefund || 0;
+      t.returnValueOrderPrice += s.returnValueOrderPrice || 0;
+      t.returnValueEstimated += s.returnValueEstimated || 0;
     });
     return t;
   });
+
+  // Plain-language notes every report shows, so an estimate is never mistaken for an Amazon figure.
+  const salesNotes: string[] = [];
+  periodTotals.forEach((t0) => {
+    const t = { ...t0, estimatedUnits: t0.estimatedUnits ?? 0, estimatedGross: t0.estimatedGross ?? 0, grossActual: t0.grossActual ?? 0, returnValue: t0.returnValue ?? 0, returnValueRefund: t0.returnValueRefund ?? 0, returnValueOrderPrice: t0.returnValueOrderPrice ?? 0, returnValueEstimated: t0.returnValueEstimated ?? 0 };
+    if (t.estimatedUnits > 0) salesNotes.push(`ESTIMATE - ${t.label}: ${t.estimatedUnits} counted unit(s) were exported by Amazon with no item-price; they are priced at the listing price (Rs ${Math.round(t.estimatedGross).toLocaleString("en-IN")}), included in Gross Sales and shown separately. Amazon's own item-price total is Rs ${Math.round(t.grossActual).toLocaleString("en-IN")}.`);
+    if (t.returnValue > 0) salesNotes.push(`Return Value - ${t.label}: Rs ${Math.round(t.returnValue).toLocaleString("en-IN")} = Amazon's actual refund Rs ${Math.round(t.returnValueRefund).toLocaleString("en-IN")} + original order price Rs ${Math.round(t.returnValueOrderPrice).toLocaleString("en-IN")} + ESTIMATED at the SKU's average price Rs ${Math.round(t.returnValueEstimated).toLocaleString("en-IN")}.`);
+  });
+  visibleRows.forEach((p) => periods.forEach((pd) => {
+    const st = p.periods[pd.label];
+    if (st && (st.estimatedUnits || 0) > 0) salesNotes.push(`  estimated price - ${pd.label} ${p.sku}: ${st.estimatedUnits} unit(s), Rs ${Math.round(st.estimatedGross || 0).toLocaleString("en-IN")} at listing price (Amazon exported no item-price)`);
+  }));
+  if (olderOrdersNote) salesNotes.push(olderOrdersNote);
+  // Long lists are cut so one Notes cell never exceeds Excel's 32,767-character limit.
+  const listUpTo = (items: string[], n = 12) => items.slice(0, n).join("; ") + (items.length > n ? `; ... and ${items.length - n} more` : "");
+  if (removedDuplicateReturns.length) salesNotes.push(`${removedDuplicateReturns.length} genuinely duplicated return record(s) were removed (${listUpTo(removedDuplicateReturns.map((d) => `${d.record.source} ${d.record.orderId} ${d.record.sku}: ${d.reason}`))}).`);
+  if (cappedReturns.length) salesNotes.push(`Returns capped at the units ordered (${cappedReturns.length} order line(s)): ${listUpTo(cappedReturns.map((c) => `${c.sku} ${c.orderId} returned ${c.returned}, ordered ${c.ordered}`))}.`);
 
   const categoryRank = new Map<string, number>();
   [...categoryAgg.entries()]
@@ -540,7 +575,7 @@ export async function loadAmazonSkuPeriodData(opts: {
     return b.grandTotalSales - a.grandTotalSales;
   });
   return {
-    dataPulledAt, dataThrough, staleDays, returnCoverageWarnings,
+    dataPulledAt, dataThrough, staleDays, returnCoverageWarnings, salesNotes, removedDuplicateReturns, cappedReturns,
     products, rows, visibleRows, rowsByCategory, catBySku, categoryAgg, periodTotals,
     stockOf, adsOf, hasAdData, orderCountOf, orderIdsBySkuPeriod, cancelledOrdersByPeriod,
     /** IST days that have at least one order (for the report's data-completeness check). */
