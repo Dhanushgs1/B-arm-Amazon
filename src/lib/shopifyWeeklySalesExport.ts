@@ -33,7 +33,7 @@ export async function buildShopifyWeeklySalesWorkbook(opts: {
     throw new Error(`No Shopify orders for ${opts.lastWeek.start} to ${opts.thisWeek.end}. Pick an end date the feed covers.`);
   }
   const built = renderWeeklySalesWorkbook({ ...opts, periods, data, channel: SHOPIFY_CHANNEL });
-  return { ...built, skuCount: data.visibleRows.length };
+  return { ...built, skuCount: data.visibleRows.length, periods, data };
 }
 
 // Browser entry point (Shopify Download page). The selected end date is used as-is.

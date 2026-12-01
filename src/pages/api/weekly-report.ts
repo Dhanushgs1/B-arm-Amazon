@@ -203,6 +203,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       .sort((a, b) => b.sales - a.sales);
 
     const emailData = {
+      channel: "Amazon",
       currency, accountName,
       thisLabel: label(T.start, T.end), lastLabel: label(L.start, L.end),
       compare, gainers, losers, bestSellers, platforms, departments,
@@ -249,7 +250,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     if (send && to) {
       const r = await internalFetch(`${internalOrigin()}/api/send-email`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "weeklyReport", to, cc, data: emailData, attachments }),
+        body: JSON.stringify({ type: "weeklyReport", to, cc, subject: `📈 Amazon Weekly Performance Report — ${dotIso(T.start)} to ${dotIso(T.end)}`, data: emailData, attachments }),
       });
       emailResult = await r.json().catch(() => ({}));
       if (!r.ok) emailResult = { error: emailResult?.error || "send-email failed" };

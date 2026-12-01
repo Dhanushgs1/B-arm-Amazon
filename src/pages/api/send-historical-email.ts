@@ -96,9 +96,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         type: "historicalReport",
+        subject: `📊 Amazon Historical 7/30 Days Analysis Report — ending ${endDate.split("-").reverse().join(".")}`,
         to: toAddr,
         cc: ccAddr || undefined,
         data: {
+          channel: "Amazon",
           endDate,
           win30Start: windowStart(endDate, 30),
           win7Start: windowStart(endDate, 7),

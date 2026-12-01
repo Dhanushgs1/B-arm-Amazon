@@ -30,20 +30,18 @@ const FLIPKART_HISTORICAL_EMAIL_SHEETS = ["Analysis report", "Non-advertised sal
 const dot = (iso: string) => iso.split("-").reverse().join(".");
 const inr = (n: number) => "₹" + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Math.round(n || 0));
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const pct = (a: number, b: number) => (a ? (((b - a) / a) * 100).toFixed(1) + "%" : b ? "new" : "0%");
+
+function isoAddDays(iso: string, days: number): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
 
 function yesterdayIst(): string {
   const d = new Date(Date.now() + 5.5 * 3600_000 - 86_400_000);
   return d.toISOString().slice(0, 10);
 }
 
-function table(rows: [string, string, string?, string?][], head: string[]): string {
-  const th = head.map((h) => `<th style="text-align:left;padding:6px 10px;background:#eef2ff;border:1px solid #e5e7eb">${esc(h)}</th>`).join("");
-  const tr = rows
-    .map((r) => `<tr>${r.filter((c) => c !== undefined).map((c) => `<td style="padding:6px 10px;border:1px solid #e5e7eb">${esc(String(c))}</td>`).join("")}</tr>`)
-    .join("");
-  return `<table style="border-collapse:collapse;font-size:13px;margin:8px 0">${th ? `<tr>${th}</tr>` : ""}${tr}</table>`;
-}
 
 function slimToFit(wb: XLSX.WorkBook, keep: string[] | null): { buf: Buffer; dropped: string[] } {
   const write = (w: XLSX.WorkBook) => XLSX.write(w, { type: "buffer", bookType: "xlsx", bookSST: true, compression: true }) as Buffer;
@@ -57,6 +55,82 @@ function slimToFit(wb: XLSX.WorkBook, keep: string[] | null): { buf: Buffer; dro
   }
   buf = write(slim);
   return { buf, dropped };
+}
+
+
+// ── Weekly email data in the Amazon Weekly Performance Report's shape (send-email.ts "weeklyReport"):
+// platform line, department breakup, metric comparison, best sellers, gainers, decliners. Every number
+// comes from the attached workbook's own per-product rows, so the email and the file always agree.
+interface EmailProduct {
+  sku: string;
+  name: string;
+  category: string;
+  periods: Record<string, { orders: number; allReturns: number; totalSales: number }>;
+}
+const pctChange = (last: number, now: number) => (!last ? (now > 0 ? 100 : 0) : ((now - last) / last) * 100);
+const fmtLabel = (a: string, b: string) => {
+  const f = (x: string) => new Date(x + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+  return `${f(a)} – ${f(b)}`;
+};
+function weeklyEmailData(o: {
+  channel: string;
+  products: EmailProduct[];
+  last: { label: string; start: string; end: string };
+  now: { label: string; start: string; end: string };
+  salesLabel: string;
+  returnsTracked: boolean;
+  adSpend?: { label: string; last: number; now: number };
+  notes: string[];
+}) {
+  const sum = (label: string, f: (s: { orders: number; allReturns: number; totalSales: number }) => number) =>
+    o.products.reduce((a, p) => a + (p.periods[label] ? f(p.periods[label]) : 0), 0);
+  const L = { sales: sum(o.last.label, (s) => s.totalSales), units: sum(o.last.label, (s) => s.orders), returns: sum(o.last.label, (s) => s.allReturns) };
+  const T = { sales: sum(o.now.label, (s) => s.totalSales), units: sum(o.now.label, (s) => s.orders), returns: sum(o.now.label, (s) => s.allReturns) };
+  const compare = [
+    { label: o.salesLabel, lastStr: inr(L.sales), thisStr: inr(T.sales), deltaPct: pctChange(L.sales, T.sales), goodUp: true },
+    { label: "Units Ordered", lastStr: String(L.units), thisStr: String(T.units), deltaPct: pctChange(L.units, T.units), goodUp: true },
+    o.returnsTracked
+      ? { label: "Returns (units)", lastStr: String(L.returns), thisStr: String(T.returns), deltaPct: pctChange(L.returns, T.returns), goodUp: false }
+      : { label: "Returns", lastStr: "Not tracked", thisStr: "Not tracked", deltaPct: NaN, goodUp: false },
+    ...(o.adSpend
+      ? [{ label: o.adSpend.label, lastStr: inr(o.adSpend.last), thisStr: inr(o.adSpend.now), deltaPct: pctChange(o.adSpend.last, o.adSpend.now), goodUp: false }]
+      : []),
+  ];
+  const movers = o.products
+    .map((p) => {
+      const now = p.periods[o.now.label]?.totalSales || 0, last = p.periods[o.last.label]?.totalSales || 0;
+      return { name: p.name, this: now, last, diff: now - last, deltaPct: pctChange(last, now) };
+    })
+    .filter((m) => m.this >= 500 || m.last >= 500); // same noise floor as the Amazon email
+  const dept = new Map<string, { sales: number; units: number; lastSales: number }>();
+  for (const p of o.products) {
+    const d = dept.get(p.category) || { sales: 0, units: 0, lastSales: 0 };
+    d.sales += p.periods[o.now.label]?.totalSales || 0;
+    d.units += p.periods[o.now.label]?.orders || 0;
+    d.lastSales += p.periods[o.last.label]?.totalSales || 0;
+    dept.set(p.category, d);
+  }
+  const departments = [...dept.entries()]
+    .filter(([, d]) => d.sales > 0 || d.lastSales > 0)
+    .map(([name, d]) => ({ name, sales: d.sales, units: d.units, lastSales: d.lastSales, deltaPct: pctChange(d.lastSales, d.sales) }))
+    .sort((a, b) => b.sales - a.sales);
+  return {
+    data: {
+      channel: o.channel,
+      currency: "INR",
+      accountName: "B-ARM",
+      thisLabel: fmtLabel(o.now.start, o.now.end),
+      lastLabel: fmtLabel(o.last.start, o.last.end),
+      compare,
+      gainers: movers.filter((m) => m.diff > 0).sort((a, b) => b.diff - a.diff).slice(0, 5),
+      losers: movers.filter((m) => m.diff < 0).sort((a, b) => a.diff - b.diff).slice(0, 5),
+      bestSellers: [...movers].sort((a, b) => b.this - a.this).slice(0, 5),
+      platforms: [{ name: o.channel, sales: T.sales }],
+      departments,
+      notes: o.notes,
+    },
+    totals: { L, T },
+  };
 }
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -73,91 +147,125 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   try {
     let wb: XLSX.WorkBook, filename: string, subject: string, body: string;
     let keep: string[] | null = null;
+    let mailType = "custom";
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let mailData: any = null;
+    let weeklyTotals: unknown = null;
 
     if (report === "weekly") {
       const { thisWeek, lastWeek } = meeshoWeeklyWindows(endDate);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      let built: any;
+      const lastP = { label: `${dot(lastWeek.start)}-${dot(lastWeek.end)}`, ...lastWeek };
+      const nowP = { label: `${dot(thisWeek.start)}-${dot(thisWeek.end)}`, ...thisWeek };
+      let products: EmailProduct[];
+      let salesLabel = "Total Sales";
+      let returnsTracked = true;
+      let adSpend: { label: string; last: number; now: number } | undefined;
+      const notes: string[] = [];
+      let staleDays = 0, dataThrough: string | null = null;
       if (channel === "flipkart") {
         const { buildFlipkartWeeklySalesWorkbook } = await import("@/lib/flipkartWeeklySalesExport");
-        built = await buildFlipkartWeeklySalesWorkbook({ thisWeek, lastWeek });
+        const built = await buildFlipkartWeeklySalesWorkbook({ thisWeek, lastWeek });
+        wb = built.wb; filename = built.filename; staleDays = built.staleDays; dataThrough = built.dataThrough;
+        products = built.productPeriods;
+        salesLabel = "Sales (Price × Orders)";
+        const adOf = (label: string) => built.productPeriods.reduce((a, p) => a + (p.periods[label]?.adSpendTax || 0), 0);
+        adSpend = { label: "Ad Spend (incl. GST)", last: adOf(lastP.label), now: adOf(nowP.label) };
+        notes.push("Flipkart's order report has no prices, so Sales = listing price × units ordered (before returns).");
+        if (!built.hasListings) notes.push("⚠ No Flipkart Listings snapshot is uploaded, so Price and Sales read 0.");
+        else {
+          const noPrice = built.productPeriods.filter((p) =>
+            Object.values(p.periods).some((s) => s.orders > 0) && Object.values(p.periods).every((s) => !s.totalSales)
+          );
+          if (noPrice.length) {
+            notes.push(`⚠ ${noPrice.length} product(s) had orders but no listing price on file, so their sales read ₹0: ${noPrice.map((p) => `${p.name} (${p.sku})`).join(", ")}. Their units are counted.`);
+          }
+        }
       } else if (channel === "meesho") {
         const { buildMeeshoWeeklySalesWorkbook } = await import("@/lib/meeshoWeeklySalesExport");
-        built = await buildMeeshoWeeklySalesWorkbook({ thisWeek, lastWeek });
+        const built = await buildMeeshoWeeklySalesWorkbook({ thisWeek, lastWeek });
+        wb = built.wb; filename = built.filename; staleDays = built.staleDays; dataThrough = built.dataThrough;
+        products = built.productPeriods;
+        salesLabel = "Net Sales (after returns)";
+        const adOf = (label: string) => built.data.visibleRows.reduce((a, p) => a + (built.data.adsOf(p.sku, label)?.spend || 0), 0);
+        adSpend = { label: "Ad Spend", last: adOf(lastP.label), now: adOf(nowP.label) };
       } else {
         const { buildShopifyWeeklySalesWorkbook } = await import("@/lib/shopifyWeeklySalesExport");
-        built = await buildShopifyWeeklySalesWorkbook({ thisWeek, lastWeek });
+        const built = await buildShopifyWeeklySalesWorkbook({ thisWeek, lastWeek });
+        wb = built.wb; filename = built.filename; staleDays = built.staleDays; dataThrough = built.dataThrough;
+        products = built.productPeriods;
+        salesLabel = "Total Sales (order total)";
+        returnsTracked = false;
+        notes.push("Shopify's feed has no returns data, so returns are not tracked here.");
       }
-      wb = built.wb;
-      filename = built.filename;
-      subject = `${name} Weekly Sales Report (SKU-wise) — ${dot(thisWeek.start)} to ${dot(thisWeek.end)}`;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const totals = (built.periodTotals || []) as any[];
-      const L = totals.find((p) => p.start === lastWeek.start), T = totals.find((p) => p.start === thisWeek.start);
-      const summary = L && T
-        ? table(
-            [
-              ["Orders (units)", String(L.orders), String(T.orders), pct(L.orders, T.orders)],
-              ["Returns", String(L.allReturns), String(T.allReturns), pct(L.allReturns, T.allReturns)],
-              ["Total Sales", inr(L.totalSales), inr(T.totalSales), pct(L.totalSales, T.totalSales)],
-            ],
-            ["", `Last week (${dot(lastWeek.start)} – ${dot(lastWeek.end)})`, `This week (${dot(thisWeek.start)} – ${dot(thisWeek.end)})`, "Change"]
-          )
-        : "";
-      const warn = built.staleDays > 0 && built.dataThrough ? `<p style="color:#b45309">⚠ Orders only reach ${dot(built.dataThrough)}, so this week is short of data.</p>` : "";
-      body = `<p>${esc(name)} Weekly Sales Report (SKU-wise), ${built.skuCount ?? ""} SKUs — last week vs this week.</p>${summary}${warn}<p>The full report (every SKU) is attached.</p>`;
+      if (staleDays > 0 && dataThrough) notes.push(`⚠ Orders only reach ${dot(dataThrough)}, so this week is missing ${staleDays} day(s) of data.`);
+      const email = weeklyEmailData({ channel: name, products, last: lastP, now: nowP, salesLabel, returnsTracked, adSpend, notes });
+      mailType = "weeklyReport";
+      mailData = email.data;
+      subject = `📈 ${name} Weekly Performance Report — ${dot(thisWeek.start)} to ${dot(thisWeek.end)}`;
+      body = "";
+      weeklyTotals = email.totals;
     } else {
+      const notes: string[] = [];
       if (channel === "flipkart") {
         const { buildFlipkartHistoricalReportWorkbook } = await import("@/lib/flipkartHistoricalReportExport");
         const built = await buildFlipkartHistoricalReportWorkbook({ endDate });
         wb = built.wb;
         filename = built.filename;
         keep = FLIPKART_HISTORICAL_EMAIL_SHEETS;
-        body = `<p>Flipkart Historical 7/30 Days Analysis Report ending ${dot(endDate)} — ${built.skuCount} SKUs across ${built.pairCount} campaign × SKU rows.</p>` +
-          (built.missingSources?.length ? `<p style="color:#b45309">Not uploaded for this window: ${esc(built.missingSources.join(", "))}.</p>` : "") +
-          (built.staleDays > 0 ? `<p style="color:#b45309">⚠ The newest uploaded row is from ${dot(String(built.dataThrough))}; the last ${built.staleDays} day(s) are empty.</p>` : "") +
-          `<p>The full report is attached.</p>`;
+        if (built.missingSources?.length) notes.push(`Not uploaded for this window: ${built.missingSources.join(", ")}.`);
+        if (built.staleDays > 0) notes.push(`⚠ The newest uploaded row is from ${dot(String(built.dataThrough))}; the last ${built.staleDays} day(s) are empty.`);
+        mailData = {
+          channel: name, currency: "INR", endDate: dot(endDate),
+          win30Start: dot(isoAddDays(endDate, -29)), win7Start: dot(isoAddDays(endDate, -6)),
+          skuCount: built.skuCount, pairCount: built.pairCount,
+          totalSpend30: built.spendTax30, totalSpend7: built.spendTax7, topWorstAcos: [], notes,
+        };
       } else {
         const { buildChannelHistoricalReportWorkbook } = await import("@/lib/channelHistoricalReportExport");
         const built = await buildChannelHistoricalReportWorkbook({ channel, endDate });
         wb = built.wb;
         filename = built.filename;
-        const t30 = built.totals30, t7 = built.totals7;
-        const rows: [string, string, string][] = [
-          ["Units", String(t30.units), String(t7.units)],
-          ["Returns", String(t30.returns), String(t7.returns)],
-          ["Sales", inr(t30.sales), inr(t7.sales)],
-          ...(channel === "meesho" ? ([["Ad Spend+Tax", inr(t30.spendTax), inr(t7.spendTax)]] as [string, string, string][]) : []),
-        ];
-        body = `<p>${esc(name)} Historical 7/30 Days Analysis Report ending ${dot(endDate)} — ${built.skuCount} SKUs.</p>` +
-          table(rows, ["", `Last 30 days (${dot(built.win30.start)} – ${dot(built.win30.end)})`, `Last 7 days (${dot(built.win7.start)} – ${dot(built.win7.end)})`]) +
-          (built.topWorstAcos.length
-            ? `<p><b>Highest ACOS (30 days, spend over ₹500):</b></p>` + table(built.topWorstAcos.map((r) => [r.name, inr(r.spendTax), (r.acos * 100).toFixed(1) + "%"]), ["Product", "Spend+Tax", "ACOS"])
-            : "") +
-          (built.staleDays > 0 && built.dataThrough ? `<p style="color:#b45309">⚠ Orders only reach ${dot(built.dataThrough)}.</p>` : "") +
-          `<p>The full report is attached.</p>`;
+        if (channel === "shopify") notes.push("Google / Meta ad spend is not split per product, so this report has no Spend, CPC, ACOS or TACOS; returns are not in the Shopify feed.");
+        if (built.staleDays > 0 && built.dataThrough) notes.push(`⚠ Orders only reach ${dot(built.dataThrough)}.`);
+        mailData = {
+          channel: name, currency: "INR", endDate: dot(endDate),
+          win30Start: dot(built.win30.start), win7Start: dot(built.win7.start),
+          skuCount: built.skuCount, units30: built.totals30.units,
+          noAds: channel === "shopify", sales30: built.totals30.sales, sales7: built.totals7.sales,
+          totalSpend30: built.totals30.spendTax, totalSpend7: built.totals7.spendTax,
+          topWorstAcos: built.topWorstAcos, notes,
+        };
       }
-      subject = `${name} Historical 7/30 Days Analysis Report — ending ${dot(endDate)}`;
+      mailType = "historicalReport";
+      body = "";
+      subject = `📊 ${name} Historical 7/30 Days Analysis Report — ending ${dot(endDate)}`;
     }
 
     const { buf, dropped } = slimToFit(wb, keep);
     if (Math.ceil(buf.length / 3) * 4 > MAX_ATTACHMENT_BASE64_BYTES) {
       return res.status(413).json({ error: `The ${name} report is ${(buf.length / 1048576).toFixed(1)} MB, too big to email. Download it instead.` });
     }
-    if (dropped.length) body += `<p style="color:#6b7280;font-size:12px">To fit in an email, the attachment leaves out the raw upload sheets (${esc(dropped.join(", "))}); Download on the dashboard has them.</p>`;
+    if (dropped.length && mailData?.notes) mailData.notes.push(`To fit in an email, the attachment leaves out the raw upload sheets (${esc(dropped.join(", "))}); Download on the dashboard has them.`);
 
     // Local testing only: return the workbook and email body instead of sending.
     if (dryRun && process.env.NODE_ENV !== "production") {
-      return res.status(200).json({ dryRun: true, to, filename, subject, html: body, dropped, xlsxBase64: buf.toString("base64") });
+      // Rendered email HTML, exactly as it would be sent (send-email.ts preview: renders, sends nothing).
+      const pv = await internalFetch(`${internalOrigin()}/api/send-email`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preview: true, type: mailType, to, subject, data: mailType === "custom" ? { html: body, channel } : mailData }),
+      });
+      const rendered = (await pv.json().catch(() => ({}))) as { html?: string };
+      return res.status(200).json({ renderedHtml: rendered.html, dryRun: true, to, filename, subject, html: body, mailData, weeklyTotals, dropped, xlsxBase64: buf.toString("base64") });
     }
     const r = await internalFetch(`${internalOrigin()}/api/send-email`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        type: "custom",
+        type: mailType,
         to,
         subject,
-        data: { html: `<div style="font-family:Arial,sans-serif;color:#111827">${body}</div>`, channel },
+        data: mailType === "custom" ? { html: `<div style="font-family:Arial,sans-serif;color:#111827">${body}</div>`, channel } : mailData,
         attachments: [{ filename, content: buf.toString("base64"), encoding: "base64" }],
       }),
     });

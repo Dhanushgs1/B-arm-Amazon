@@ -1,5 +1,5 @@
 import { fetchAllRows, isGenuineAmReturn, isGenuineFbaReturn } from "@/lib/historicalAnalysisReportExport";
-import { istDayWindowUtc, istDateOnly, isStandardOrderId } from "@/lib/amazonReportShared";
+import { istDayWindowUtc, istDateOnly, isStandardOrderId, fetchAllRowsKeyset } from "@/lib/amazonReportShared";
 import { dedupeSellerFlexReturns, spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
 import { isSpCardRow, isCampaignCardRow, allocateCampaignSpend } from "@/lib/amazonAdSourceRules";
 import { fetchMisAmazonOrders, fetchMisAmazonReturns, fetchMisFbaReturns, fetchMisSellerFlexReturns, fetchAllMisReportDataInfo } from "@/lib/misAdapters";
@@ -121,7 +121,7 @@ export async function loadAmazonSkuPeriodData(opts: {
     // it to `ledger_date <= rangeEnd` matched nothing, so every FBA SKU read as 0 units and
     // every decliner was labelled "Low stock — check replenishment" (A019-14 was flagged at 0 units
     // while actually holding 277). Take the whole snapshot and pick its latest date below.
-    includeStock ? fetchAllRows("barm_amazon_inventory_ledger", (q) => q.eq("disposition", "SELLABLE")) : Promise.resolve([]),
+    includeStock ? fetchAllRowsKeyset("barm_amazon_inventory_ledger", "msku,location,ledger_date,ending_balance", (q) => q.eq("disposition", "SELLABLE")) : Promise.resolve([]),
     // Sponsored-Products performance per advertised SKU per day — lets the category insights below
     // attribute a decline to ad pull-back rather than guessing. Optional: an account with no ads
     // uploaded simply yields no rows, and the campaign reason never fires.

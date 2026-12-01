@@ -61,6 +61,36 @@ export async function fetchAllRows(table: string, apply: (q: any) => any, orderB
 }
 
 /**
+ * Keyset-paged read (id > last id, 1000 rows per page) of only the named columns. Same rows as
+ * fetchAllRows ordered by a bigint "id", but each page reads just its own 1000 rows instead of
+ * re-scanning every earlier row as an OFFSET does — on the ~137k-row inventory ledger an OFFSET
+ * page deep in the table took ~56 s and hit the statement timeout.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export async function fetchAllRowsKeyset(table: string, columns: string, apply: (q: any) => any = (q) => q): Promise<any[]> {
+  const all: unknown[] = [];
+  const PAGE = 1000;
+  let lastId: number | null = null;
+  for (let i = 0; i < 1000; i++) {
+    let rows: { id: number }[] = [];
+    let error: { message: string } | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let q = apply(supabasePublic.from(table).select(`id,${columns}`));
+      if (lastId !== null) q = q.gt("id", lastId);
+      const res = await q.order("id", { ascending: true }).limit(PAGE);
+      error = res.error;
+      if (!error) { rows = res.data || []; break; }
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+    }
+    if (error) throw new Error(`Fetch ${table} failed: ${error.message}`);
+    all.push(...rows);
+    if (rows.length < PAGE) break;
+    lastId = rows[rows.length - 1].id;
+  }
+  return all;
+}
+
+/**
  * Inclusive [start, end] date windows of at most `chunkDays` days each, covering the range exactly once.
  * Dates are 'YYYY-MM-DD'. An empty array when end is before start.
  */

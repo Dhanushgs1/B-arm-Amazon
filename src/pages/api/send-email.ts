@@ -535,9 +535,12 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
     return w(`
       <table width="100%" cellpadding="0" cellspacing="0" border="0">
         <tr><td style="padding-bottom:6px;">
-          <h2 style="margin:0;color:#111;font-size:20px;font-weight:800;">&#128200; Weekly Performance Report</h2>
+          <h2 style="margin:0;color:#111;font-size:20px;font-weight:800;">&#128200; ${data.channel ? `${data.channel} ` : ""}Weekly Performance Report</h2>
           <p style="margin:4px 0 0;color:#6b7280;font-size:12px;font-weight:600;">This week <strong style="color:#374151;">${data.thisLabel || ""}</strong> vs last week <strong style="color:#374151;">${data.lastLabel || ""}</strong> &nbsp;&#183;&nbsp; ${data.accountName || "B-ARM"}</p>
         </td></tr>
+
+        ${(data.notes || []).length ? `
+        <tr><td style="padding-top:10px;">${(data.notes as string[]).map((n) => `<p style="margin:0 0 4px;font-size:11.5px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:7px 10px;">${n}</p>`).join("")}</td></tr>` : ""}
 
         ${platformLine ? `
         <tr><td style="padding-top:14px;">
@@ -1346,7 +1349,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
     return wrap(`
       <table width="100%" cellpadding="0" cellspacing="0" border="0">
         <tr><td style="padding-bottom:16px;">
-          <h2 style="margin:0;color:#111;font-size:20px;font-weight:800;">&#128202; Historical 7/30 Day Analysis Report</h2>
+          <h2 style="margin:0;color:#111;font-size:20px;font-weight:800;">&#128202; ${data.channel ? `${data.channel} ` : ""}Historical 7/30 Day Analysis Report</h2>
           <p style="margin:4px 0 0;color:#6b7280;font-size:13px;font-weight:600;">
             30-day window from ${data.win30Start || "—"} &nbsp;&#183;&nbsp; 7-day window from ${data.win7Start || "—"} &nbsp;&#183;&nbsp; ending ${data.endDate || ""}
           </p>
@@ -1355,14 +1358,14 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
           <table width="100%" cellpadding="0" cellspacing="0" border="0">
             <tr>
               <td width="48%" style="padding:4px;">
-                <table width="100%" cellpadding="16" cellspacing="0" border="0" style="background:#fef2f2;border-radius:12px;">
-                  <tr><td><p style="margin:0;color:#6b7280;font-size:11px;font-weight:800;text-transform:uppercase;">Ad Spend (30d)</p><p style="margin:6px 0 0;color:#dc2626;font-size:24px;font-weight:900;">${money(data.totalSpend30)}</p></td></tr>
+                <table width="100%" cellpadding="16" cellspacing="0" border="0" style="background:${data.noAds ? "#ecfdf5" : "#fef2f2"};border-radius:12px;">
+                  <tr><td><p style="margin:0;color:#6b7280;font-size:11px;font-weight:800;text-transform:uppercase;">${data.noAds ? "Sales (30d)" : "Ad Spend (30d)"}</p><p style="margin:6px 0 0;color:${data.noAds ? "#059669" : "#dc2626"};font-size:24px;font-weight:900;">${money(data.noAds ? data.sales30 : data.totalSpend30)}</p></td></tr>
                 </table>
               </td>
               <td width="4%"></td>
               <td width="48%" style="padding:4px;">
-                <table width="100%" cellpadding="16" cellspacing="0" border="0" style="background:#fef2f2;border-radius:12px;">
-                  <tr><td><p style="margin:0;color:#6b7280;font-size:11px;font-weight:800;text-transform:uppercase;">Ad Spend (7d)</p><p style="margin:6px 0 0;color:#dc2626;font-size:24px;font-weight:900;">${money(data.totalSpend7)}</p></td></tr>
+                <table width="100%" cellpadding="16" cellspacing="0" border="0" style="background:${data.noAds ? "#ecfdf5" : "#fef2f2"};border-radius:12px;">
+                  <tr><td><p style="margin:0;color:#6b7280;font-size:11px;font-weight:800;text-transform:uppercase;">${data.noAds ? "Sales (7d)" : "Ad Spend (7d)"}</p><p style="margin:6px 0 0;color:${data.noAds ? "#059669" : "#dc2626"};font-size:24px;font-weight:900;">${money(data.noAds ? data.sales7 : data.totalSpend7)}</p></td></tr>
                 </table>
               </td>
             </tr>
@@ -1376,12 +1379,14 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
               <td width="4%"></td>
               <td width="48%" style="padding:4px;">
                 <table width="100%" cellpadding="16" cellspacing="0" border="0" style="background:#f0f9ff;border-radius:12px;">
-                  <tr><td><p style="margin:0;color:#6b7280;font-size:11px;font-weight:800;text-transform:uppercase;">Campaign &#215; SKU Rows</p><p style="margin:6px 0 0;color:#0891b2;font-size:24px;font-weight:900;">${data.pairCount || 0}</p></td></tr>
+                  <tr><td><p style="margin:0;color:#6b7280;font-size:11px;font-weight:800;text-transform:uppercase;">${data.pairCount == null ? "Units Sold (30d)" : "Campaign &#215; SKU Rows"}</p><p style="margin:6px 0 0;color:#0891b2;font-size:24px;font-weight:900;">${data.pairCount == null ? data.units30 || 0 : data.pairCount}</p></td></tr>
                 </table>
               </td>
             </tr>
           </table>
         </td></tr>
+        ${(data.notes || []).length ? `
+        <tr><td style="padding-top:12px;">${(data.notes as string[]).map((n) => `<p style="margin:0 0 4px;font-size:11.5px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:7px 10px;">${n}</p>`).join("")}</td></tr>` : ""}
         ${data.unmappedCampaignSpend ? `
         <tr><td style="padding-top:16px;">
           <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#fef3c7;border:1px solid #f59e0b;border-radius:10px;">
@@ -1404,7 +1409,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
         </td></tr>` : ""}
         <tr><td>
           <p style="margin:16px 0 0;color:#9ca3af;font-size:11px;line-height:1.6;">
-            Full per-campaign/SKU breakdown, FBA availability and order/returns/ad-spend detail are in the attached workbook.
+            ${data.channel && data.channel !== "Amazon" ? "The full per-product breakdown for both windows is in the attached workbook." : "Full per-campaign/SKU breakdown, FBA availability and order/returns/ad-spend detail are in the attached workbook."}
           </p>
         </td></tr>
         <tr><td align="center" style="padding-top:24px;">

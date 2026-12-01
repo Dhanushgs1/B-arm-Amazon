@@ -1792,7 +1792,16 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   XLSX.utils.book_append_sheet(wb, wsNotes, "Notes");
 
   const filename = `Flipkart_Weekly_Sales_Report_${lastWeek.start}_to_${thisWeek.end}.xlsx`;
-  return { wb, filename, skuCount: rows.length, hasListings, dataThrough, staleDays };
+  // Per-product figures for the weekly email — the same visible rows and numbers as the sheets above.
+  const productPeriods = visibleRows.map((p) => ({
+    sku: p.sku,
+    name: p.name,
+    category: catBySku.get(p.sku) || "Other",
+    periods: Object.fromEntries(
+      Object.entries(p.periods).map(([label, s]) => [label, { orders: s.orders, allReturns: s.returns, totalSales: s.computedSales, adSpendTax: s.adSpendTax }])
+    ),
+  }));
+  return { wb, filename, skuCount: rows.length, hasListings, dataThrough, staleDays, periods, productPeriods };
 }
 
 // Browser entry point (Flipkart Download page) — same "this week vs last week"

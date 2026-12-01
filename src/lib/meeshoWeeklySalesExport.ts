@@ -47,7 +47,7 @@ export async function buildMeeshoWeeklySalesWorkbook(opts: {
     );
   }
   const built = renderWeeklySalesWorkbook({ ...opts, periods, data, channel: MEESHO_CHANNEL });
-  return { ...built, skuCount: data.visibleRows.length };
+  return { ...built, skuCount: data.visibleRows.length, periods, data };
 }
 
 // Browser entry point (Meesho Download page). The selected end date is used as-is.

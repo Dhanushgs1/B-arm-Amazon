@@ -1269,6 +1269,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     pairCount: rows.length,
     skuCount: skuRows.length,
     spendTax30: gSpendTax,
+    spendTax7: rows.reduce((s, r) => s + r.wB.spendTax, 0),
     wastedSpend30: wastedSpend,
     /** Latest date any source has a row for, and how many days of the window
      *  trail past it. staleDays > 0 means the tail of both windows is empty —
