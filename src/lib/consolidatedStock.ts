@@ -476,15 +476,18 @@ export function buildConsolidated(
     const inp = found.status === "exact" || found.status === "normalized" ? found.row : undefined;
     const intransit = inp?.stockIntransit ?? null;
     const ordered = inp?.orderPlaced ?? null;
+    const open = dates.length ? opening.get(`${dates[dates.length - 1]}|${key}`) ?? null : null;
+    // user, 2026-12-01: the FC Stock sheet Opening Stock of the latest day is added into current stock
+    const stock = p.currentStock + (open ?? 0);
     const need180 = avg * 180;
-    const qty = need180 - (p.currentStock + (intransit ?? 0) + (ordered ?? 0));
+    const qty = need180 - (stock + (intransit ?? 0) + (ordered ?? 0));
     const purchase = inp?.purchaseQty ?? null;
     return {
       product: p.product, days, avgPerDay: avg, need180, need90: avg * 90, need45: avg * 45,
-      currentStock: p.currentStock, openingStock: dates.length ? opening.get(`${dates[dates.length - 1]}|${key}`) ?? null : null, stockIntransit: intransit, orderPlaced: ordered,
+      currentStock: stock, openingStock: open, stockIntransit: intransit, orderPlaced: ordered,
       qtyToRestock: qty, purchaseQty: purchase, finalQtyToRestock: Math.max(qty, purchase ?? 0, 0), comboQty: SHOW_COMBO_QTY ? comboBy.get(key) ?? null : 0,
       peakQty: peak.get(key)?.qty ?? null, peakDate: peak.get(key)?.date ?? null,
-      daysOfStock: avg > 0 ? p.currentStock / avg : null, discontinued: p.discontinued,
+      daysOfStock: avg > 0 ? stock / avg : null, discontinued: p.discontinued,
     };
   });
   return { dates, rows };
