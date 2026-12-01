@@ -1,4 +1,8 @@
-# B-ARM source data — permanent fixes (proposed, nothing applied)
+# B-ARM source data — permanent fixes
+
+**APPLIED 1 Dec 2026** (owner approval) as Supabase migration `barm_source_line_key_triggers_20261201` =
+`01_line_key_triggers.sql`. Rollback: `01_rollback.sql` (the exact previous functions; previous md5:
+order_sku 06885fcf…, fba 86af65a0…, returns 58076d93…, fk_returns b54d1014…). Existing rows were not changed.
 
 Goal: future uploads update correctly and no genuine record is dropped. Existing rows are **not**
 hand-edited to match old raw files; they correct themselves as newer uploads arrive. B-ARM only, Lkn
