@@ -325,7 +325,7 @@ export default function ConsolidatedStockPage() {
                     <th className="sticky left-0 z-10 bg-[#C5E0B3] px-3 py-2.5 text-left dark:bg-[#2f4a24]">Product</th>
                     {(view === "all" || view === "nosales") && dates.map((d, i) => <th key={d} className={th} title={d}>Day {dates.length - i}<br /><span className="normal-case">{dayLabel(d)}</span></th>)}
                     {view === "dropped" && dates.slice(-3).map((d, i) => <th key={d} className={th}>Day {3 - i}<br /><span className="normal-case">{dayLabel(d)}</span></th>)}
-                    {view === "all" && <th className={th} title="FC Stock sheet: Opening Stock of the latest godown day">Opening stock</th>}
+                    {view === "all" && <th className={th} title="FC Stock sheet: Opening Stock of the latest godown day (added into Current stock)">FC</th>}
                     {(view === "all" || view === "running") && <th className={th}>Avg / day</th>}
                     {view === "all" && <><th className={th}>Need 180d</th><th className={th}>Need 90d</th><th className={th}>Need 45d</th></>}
                     <th className={th}>Current stock</th>
@@ -342,7 +342,7 @@ export default function ConsolidatedStockPage() {
                       </td>
                       {(view === "all" || view === "nosales") && r.days.map((v, i) => <td key={i} className={`${td} ${dropCls(r.days, i)} ${!v ? "text-muted-foreground" : ""}`}>{v ?? 0}</td>)}
                       {view === "dropped" && r.days.slice(-3).map((v, i, arr) => <td key={i} className={`${td} ${dropCls(arr, i)} font-bold`}>{v ?? 0}</td>)}
-                      {view === "all" && <td className={td}>{int(r.openingStock)}</td>}
+                      {view === "all" && <td className={td}>{int(r.fcStock)}</td>}
                       {(view === "all" || view === "running") && <td className={td}>{dec(r.avgPerDay)}</td>}
                       {view === "all" && <><td className={td}>{int(r.need180)}</td><td className={td}>{int(r.need90)}</td><td className={td}>{int(r.need45)}</td></>}
                       <td className={`${td} font-bold`}>{int(r.currentStock)}</td>
@@ -370,8 +370,8 @@ export default function ConsolidatedStockPage() {
           <p className="flex gap-1.5 text-[11px] leading-relaxed text-muted-foreground">
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>
-              Current stock = inbound shipped + unfulfillable + final stock in warehouse + QC godown + packing godown — taken from the latest Current stock sheet uploaded on or before the date (FC Stock = Final Stock in Warehouse), else from the godown FC Stock sheet.
-              Day columns = Stock Out per day. Average = last {CONSOLIDATED_DAYS} days ÷ {CONSOLIDATED_DAYS}. Qty to restock = 180-day need − (current + in transit + order placed);
+              Current stock = inbound shipped + unfulfillable + final stock in warehouse + QC godown + packing godown (from the latest Current stock sheet uploaded on or before the date, else the godown FC Stock sheet) + FC (the FC Stock sheet's Opening Stock of the latest day).
+              Day columns = Stock Out per day (godown FC Stock sheet + FBA sales from the FBA tab). Average = last {CONSOLIDATED_DAYS} days ÷ {CONSOLIDATED_DAYS}. Qty to restock = 180-day need − (current + in transit + order placed);
               final qty = the larger of that and the purchase-sheet qty (Suggested RFQ from the last uploaded Stock Purchase Sheet, else the week&apos;s Monday snapshot), never below 0. Combo stock to buy is 0 for every product for now. Runs out in = current stock ÷ average per day.
             </span>
           </p>

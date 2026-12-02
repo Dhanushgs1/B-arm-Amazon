@@ -373,3 +373,40 @@ test("buildConsolidated: inputs are found by name across spellings; an ambiguous
     ["Sensory brush", null, null, null],
   ]);
 });
+
+// FBA sales + FC (user, 2026-12-02)
+test("FBA tab: each day's FBA Stock Out is added to the FC sheet's Stock Out, only on days the FC sheet has", () => {
+  const head = [" ", "Master Data", null, "Inbound shipped", "unfulfillable", "Final Stock in Warehouse", "QC Godown stock sheet", "Packing godown stock sheet",
+    "Stock as on 24.11.2026", null, null, null, "Stock as on 23.11.2026", null, null, null];
+  const sub = [null, "Master Data", null, null, null, null, null, null, "Opening Stock", "Stock IN", "Stock Out", "Closing Stock", "Opening Stock", "Stock IN", "Stock Out", "Closing Stock"];
+  const fc = ["Gluco A", "Gluco", "S1", 0, 0, 100, 0, 0, 110, 0, 16, 100, 120, 0, 10, 110];
+  // FBA tab: a block for 25.11 (the FC sheet is a day behind) as well; two listing rows of the same master
+  const fHead = ["Product name", "Master Data", null, "Stock as on 25.11.2026", null, null, null, "Stock as on 24.11.2026", null, null, null, "Stock as on 23.11.2026", null, null, null];
+  const fSub = [null, "Master Data", null, "Opening Stock", "Stock IN", "Stock Out", "Closing Stock", "Opening Stock", "Stock IN", "Stock Out", "Closing Stock", "Opening Stock", "Stock IN", "Stock Out", "Closing Stock"];
+  const fba = [fHead, fSub,
+    ["FBA 1", "Gluco ", null, 9, 0, 9, 0, 5, 0, 3, 2, 8, 0, 4, 4],
+    ["FBA 2", "gluco", null, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+    ["FBA other", "Not on FC sheet", null, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0]];
+  const p = parseGodownSheet([head, sub, fc], [], 31, fba);
+  const by = new Map(p.daily.map((d) => [d.date, d]));
+  assert.deepEqual([...by.keys()].sort(), ["2026-11-23", "2026-11-24"]); // 25.11 is not invented from the FBA tab
+  assert.equal(by.get("2026-11-24")!.stockOut, 16 + 3 + 1);
+  assert.equal(by.get("2026-11-23")!.stockOut, 10 + 4);
+  assert.equal(by.get("2026-11-24")!.opening, 110); // FC / opening untouched
+  assert.ok(p.warnings.some((w) => /FBA tab: 1 product-day/.test(w)));
+  // without the FBA tab nothing changes
+  assert.equal(parseGodownSheet([head, sub, fc]).daily.find((d) => d.date === "2026-11-24")!.stockOut, 16);
+});
+
+test("current stock includes FC = Opening Stock of the latest day", () => {
+  const products = [{ product: "Gluco", currentStock: 100, inboundShipped: 0, unfulfillable: 0, warehouse: 100, qcGodown: 0, packingGodown: 0, skuRows: 1, discontinued: false }];
+  const daily = [
+    { date: "2026-11-23", product: "Gluco", stockOut: 10, opening: 120 },
+    { date: "2026-11-24", product: "Gluco", stockOut: 20, opening: 110 },
+  ];
+  const r = buildConsolidated(products, daily).rows[0];
+  assert.equal(r.fcStock, 110);
+  assert.equal(r.currentStock, 210);
+  assert.equal(r.daysOfStock, 210 / 3); // average = 30 shipped ÷ 10 days
+  assert.equal(buildConsolidated(products, [{ date: "2026-11-24", product: "Gluco", stockOut: 20 }]).rows[0].currentStock, 100); // no opening data = no FC
+});

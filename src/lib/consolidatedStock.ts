@@ -88,7 +88,7 @@ export interface ConsolidatedRow {
   need90: number;
   need45: number;
   currentStock: number;
-  openingStock?: number | null; // FC Stock sheet Opening Stock of the latest godown day (null = no data)
+  fcStock?: number | null; // "FC": the FC Stock sheet's Opening Stock of the latest godown day, already inside currentStock (null = no data)
   stockIntransit: number | null;
   orderPlaced: number | null;
   qtyToRestock: number;
@@ -173,7 +173,7 @@ function blockLayout(sub: Cell[], col: number, head: Cell[]): Omit<Block, "date"
 
 /** Parse the godown workbook's "FC Stock sheet" rows (header row first) and the discontinued list.
  *  dailyDays: how many of the latest dated blocks to keep (the sheet carries ~2 years of them). */
-export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = [], dailyDays = 31): GodownParse {
+export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = [], dailyDays = 31, fbaRows: Cell[][] = []): GodownParse {
   const warnings: string[] = [];
   const head = rows[0] ?? [];
   // Master product name: column D in the old layout ("Products" in A1), column B in the client's
@@ -205,6 +205,10 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
   }
   const snapshotDate = kept[0].date;
 
+  // FBA sales (user, 2026-12-02): the godown workbook's "FBA" tab has its own "Stock as on DD.MM.YYYY" blocks
+  // (Stock Out = units Amazon FBA shipped that day, per master product). They are added to the same day's
+  // Stock Out, only for days the FC Stock sheet also has (the FBA tab can be a day ahead).
+  const fba = parseFbaDaily(fbaRows, kept.map((b) => b.date), warnings);
   const discontinued = new Set(discontinuedRows.slice(1).map((r) => productKey(r[0])).filter(Boolean));
   const byProduct = new Map<string, GodownProduct>();
   const daily = new Map<string, GodownDay>();
@@ -227,7 +231,8 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
     for (const b of kept) {
       const dk = `${b.date}|${key}`;
       const d = daily.get(dk) ?? { date: b.date, product: p.product, opening: 0, stockIn: 0, stockOut: 0, closing: 0 };
-      const stockIn = num(r[b.col + b.inAt]), stockOut = num(r[b.col + b.outAt]), closing = num(r[b.col + b.closingAt]);
+      const stockIn = num(r[b.col + b.inAt]), closing = num(r[b.col + b.closingAt]);
+      const stockOut = num(r[b.col + b.outAt]);
       // 3-column blocks have no Opening: derived as Closing − Stock IN + Stock Out.
       d.opening += b.openingAt === null ? closing - stockIn + stockOut : num(r[b.col + b.openingAt]);
       d.stockIn += stockIn;
@@ -236,8 +241,39 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
       daily.set(dk, d);
     }
   }
+  // FBA sales onto the FC sheet's own days; a master the FC Stock sheet does not list has no row to add to
+  let fbaUnmatched = 0;
+  for (const [fk, units] of fba) {
+    const day = daily.get(fk);
+    if (day) day.stockOut += units; else if (units) fbaUnmatched++;
+  }
+  if (fbaUnmatched) warnings.push(`FBA tab: ${fbaUnmatched} product-day(s) of sales not added — the master product is not on the FC Stock sheet.`);
   if (!byProduct.size) warnings.push("No product rows found (master product name column is empty).");
   return { snapshotDate, products: [...byProduct.values()], daily: [...daily.values()], warnings };
+}
+
+/** FBA tab → units shipped per `date|productKey`, for the given dates only. Master product = the column headed
+ *  "Master Data" (C); blocks are read like the FC Stock sheet's (header row 1, sub-header row 2, data from row 3). */
+export function parseFbaDaily(rows: Cell[][], dates: string[], warnings: string[] = []): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!rows.length) return out;
+  const head = rows[0] ?? [], sub = rows[1] ?? [];
+  const masterCol = head.findIndex((h) => label(h) === "master data");
+  if (masterCol < 0) { warnings.push('FBA tab skipped: no "Master Data" column.'); return out; }
+  const want = new Set(dates);
+  const blocks: Block[] = [];
+  head.forEach((h, c) => { const d = blockDate(h); if (d && want.has(d)) blocks.push({ date: d, col: c, ...blockLayout(sub, c, head) }); });
+  for (const r of rows.slice(2)) {
+    const key = productKey(r[masterCol]);
+    if (!key || key === "0") continue;
+    for (const b of blocks) {
+      if (b.incomplete) continue;
+      const k = `${b.date}|${key}`;
+      out.set(k, (out.get(k) ?? 0) + num(r[b.col + b.outAt]));
+    }
+  }
+  if (!blocks.length) warnings.push("FBA tab has none of the FC Stock sheet's days, so no FBA sales were added.");
+  return out;
 }
 
 export interface ComponentRow {
@@ -476,14 +512,15 @@ export function buildConsolidated(
     const inp = found.status === "exact" || found.status === "normalized" ? found.row : undefined;
     const intransit = inp?.stockIntransit ?? null;
     const ordered = inp?.orderPlaced ?? null;
-    const open = dates.length ? opening.get(`${dates[dates.length - 1]}|${key}`) ?? null : null;
-    const stock = p.currentStock;
+    const fc = dates.length ? opening.get(`${dates[dates.length - 1]}|${key}`) ?? null : null;
+    // Current stock (user, 2026-12-02) = inbound shipped + unfulfillable + final stock + QC + packing + FC
+    const stock = p.currentStock + (fc ?? 0);
     const need180 = avg * 180;
     const qty = need180 - (stock + (intransit ?? 0) + (ordered ?? 0));
     const purchase = inp?.purchaseQty ?? null;
     return {
       product: p.product, days, avgPerDay: avg, need180, need90: avg * 90, need45: avg * 45,
-      currentStock: stock, openingStock: open, stockIntransit: intransit, orderPlaced: ordered,
+      currentStock: stock, fcStock: fc, stockIntransit: intransit, orderPlaced: ordered,
       qtyToRestock: qty, purchaseQty: purchase, finalQtyToRestock: Math.max(qty, purchase ?? 0, 0), comboQty: SHOW_COMBO_QTY ? comboBy.get(key) ?? null : 0,
       peakQty: peak.get(key)?.qty ?? null, peakDate: peak.get(key)?.date ?? null,
       daysOfStock: avg > 0 ? stock / avg : null, discontinued: p.discontinued,

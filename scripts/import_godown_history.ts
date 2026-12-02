@@ -34,7 +34,7 @@ async function dbDates(): Promise<Map<string, number>> {
 (async () => {
   const wb = XLSX.readFile(file);
   const sheet = (re: RegExp) => { const n = wb.SheetNames.find((s) => re.test(s.trim())); return n ? XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[n], { header: 1, defval: null, raw: true }) : []; };
-  const parsed = parseGodownSheet(sheet(/^fc stock sheet$/i), sheet(/^discontinued products$/i), 100_000);
+  const parsed = parseGodownSheet(sheet(/^fc stock sheet$/i), sheet(/^discontinued products$/i), 100_000, sheet(/^fba$/i));
   const before = await dbDates();
   const rows = parsed.daily.filter((d) => !before.has(d.date));
   const dates = [...new Set(rows.map((r) => r.date))].sort();
