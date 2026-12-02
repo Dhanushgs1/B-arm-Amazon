@@ -14,7 +14,7 @@ import * as XLSX from "xlsx-js-style";
 import { buildHistoricalAnalysisReportWorkbook, slimHistoricalWorkbookForEmail } from "@/lib/historicalAnalysisReportExport";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
-import { WEEKLY_MONTHLY_RECIPIENTS } from "@/lib/channelSalesReportRules";
+import { PLATFORM_REPORT_SEND_RECIPIENTS } from "@/lib/channelSalesReportRules";
 
 // See send-email.ts's own config comment — this route does the slow part (Supabase fetch across
 // 30/7-day windows) before even calling send-email, so it needs the same raised Vercel timeout.
@@ -71,10 +71,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   // Only a signed server call may choose recipients; a browser request always goes to the fixed
   // distribution list, whatever to/cc its body carries.
   const trusted = isInternalRequest(req.headers);
-  // While the platform reports are being tested, the Reports page "Send" goes to Dhanush only
-  // (user, 1 Dec 2026) — no cc. DEFAULT_TO / DEFAULT_CC stay here for when the full list returns.
+  // The Reports page "Send" goes to Akshaya + Kaviya (user, 2 Dec 2026) — no cc. DEFAULT_TO /
+  // DEFAULT_CC stay here for when the full list returns.
   void DEFAULT_TO; void DEFAULT_CC;
-  const toAddr = trusted && to !== undefined ? to : WEEKLY_MONTHLY_RECIPIENTS.join(",");
+  const toAddr = trusted && to !== undefined ? to : PLATFORM_REPORT_SEND_RECIPIENTS.join(",");
   const ccAddr = trusted && cc !== undefined ? cc : "";
 
   try {
@@ -93,27 +93,38 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       });
     }
 
+    const subject = `📊 Amazon Historical 7/30 Days Analysis Report — ending ${endDate.split("-").reverse().join(".")}`;
+    const mailData = {
+      channel: "Amazon",
+      endDate,
+      win30Start: windowStart(endDate, 30),
+      win7Start: windowStart(endDate, 7),
+      currency: "INR",
+      skuCount: result.skuCount,
+      pairCount: result.pairCount,
+      unmappedCampaignSpend: result.unmappedCampaignSpend,
+      totalSpend30: result.totalSpend30,
+      totalSpend7: result.totalSpend7,
+      topWorstAcos: result.topWorstAcos,
+    };
+    // Local testing only: render the email exactly as it would be sent and return it — sends nothing.
+    if (req.body?.dryRun && process.env.NODE_ENV !== "production") {
+      const pv = await internalFetch(`${internalOrigin()}/api/send-email`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preview: true, type: "historicalReport", to: toAddr, subject, data: mailData }),
+      });
+      const rendered = (await pv.json().catch(() => ({}))) as { html?: string };
+      return res.status(200).json({ dryRun: true, renderedHtml: rendered.html, subject, reportsButtonTo: PLATFORM_REPORT_SEND_RECIPIENTS.join(","), filename: result.filename });
+    }
     const emailRes = await internalFetch(`${internalOrigin()}/api/send-email`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         type: "historicalReport",
-        subject: `📊 Amazon Historical 7/30 Days Analysis Report — ending ${endDate.split("-").reverse().join(".")}`,
+        subject,
         to: toAddr,
         cc: ccAddr || undefined,
-        data: {
-          channel: "Amazon",
-          endDate,
-          win30Start: windowStart(endDate, 30),
-          win7Start: windowStart(endDate, 7),
-          currency: "INR",
-          skuCount: result.skuCount,
-          pairCount: result.pairCount,
-          unmappedCampaignSpend: result.unmappedCampaignSpend,
-          totalSpend30: result.totalSpend30,
-          totalSpend7: result.totalSpend7,
-          topWorstAcos: result.topWorstAcos,
-        },
+        data: mailData,
         attachments: [{ filename: result.filename, content: buf.toString("base64"), encoding: "base64" }],
       }),
     });

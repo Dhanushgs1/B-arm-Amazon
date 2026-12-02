@@ -196,7 +196,7 @@ export async function buildChannelHistoricalReportWorkbook(opts: { channel: Hist
   const notes = [
     [`${info.name} Historical 7/30 Days Analysis Report`],
     [`Both windows end on ${dot(endDate)}: Last 30 days = ${dot(win30.start)} – ${dot(win30.end)}, Last 7 days = ${dot(win7.start)} – ${dot(win7.end)}.`],
-    [`Data pulled at: ${d30.dataPulledAt}.${d30.dataThrough ? ` Latest order on file: ${dot(d30.dataThrough)}.` : ""}`],
+    [`Data pulled at: ${d30.dataPulledAt}.${d30.dataThrough ? ` Latest order on file: ${dot(d30.dataThrough)}${d30.dataThrough > endDate ? ` — newer than this report's end date, so orders after ${dot(endDate)} are NOT included (both windows end on the shared reporting end date).` : "."}` : ""}`],
     ...(d30.staleDays > 0 && d30.dataThrough ? [[`⚠ Orders only reach ${dot(d30.dataThrough)}, so the last ${d30.staleDays} day(s) of each window have no data (missing, not zero).`]] : []),
     ...info.notes.map((n) => [n]),
     ["Orders = distinct orders containing the product. The GRAND TOTAL counts each order once, so it is less than the sum of the rows when an order has several products."],
@@ -211,8 +211,108 @@ export async function buildChannelHistoricalReportWorkbook(opts: { channel: Hist
   const wsNotes = XLSX.utils.aoa_to_sheet(notes);
   wsNotes["!cols"] = [{ wch: 160 }];
 
+  // ── The rest of the Amazon / Flipkart layout (user, 2 Dec 2026): TACOS, Non-advertised sales,
+  // Orders/returns/adspend, the raw source rows, Key Insights. Every figure below comes from the same
+  // per-SKU windows as the Analysis Report (or the raw rows those were built from) — nothing new is estimated.
+  const perSku = skus.map((sku) => {
+    const w30 = windowRow(d30, sku, win30.label);
+    const w7 = windowRow(d7, sku, win7.label);
+    return { sku, name: nameOf.get(sku) || sku, cat: d30.catBySku.get(sku) || "Uncategorised", price: r2(w30.price || w7.price), w30, w7 };
+  });
+  const extraSheets: [string, XLSX.WorkSheet][] = [];
+  const sheet = (rows: unknown[][], widths: number[]) => {
+    const s = XLSX.utils.aoa_to_sheet(rows);
+    s["!cols"] = widths.map((wch) => ({ wch }));
+    return s;
+  };
+  const winHead = (cols: string[]) => [["", "", "", label30, ...Array(cols.length - 1).fill(""), label7, ...Array(cols.length - 1).fill("")]];
+  if (info.hasAds) {
+    // TACOS: per net (Final) order. Final ≤ 0 → CPC = Spend+Tax as is and TACOS N/A (the Flipkart / Amazon rule).
+    const tCols = ["Spend+Tax", "Orders", "Returns", "Final", "CPC (per net order)", "TACOS"];
+    const tCells = (w: WinRow, price: number) => [
+      r2(w.spendTax), w.units, w.returns, w.final,
+      r2(w.final > 0 ? w.spendTax / w.final : w.spendTax),
+      w.final > 0 && price > 0 ? Math.round((w.spendTax / (price * w.final)) * 10000) / 10000 : NA,
+    ];
+    extraSheets.push(["TACOS", sheet([...winHead(tCols), ["SKU ID", "Product", "Price", ...tCols, ...tCols],
+      ...perSku.filter((p) => p.w30.spendTax > 0 || p.w7.spendTax > 0).map((p) => [p.sku, p.name, p.price, ...tCells(p.w30, p.price), ...tCells(p.w7, p.price)])],
+      [22, 42, 10, ...Array(12).fill(12)])]);
+    // Non-advertised sales: SKUs that sold in the 30-day window with no ad spend in it.
+    const nCols = ["Orders", "Returns", "Final", "Sales"];
+    extraSheets.push(["Non-advertised sales", sheet([...winHead(nCols), ["SKU ID", "Product", "Price", ...nCols, ...nCols],
+      ...perSku.filter((p) => p.w30.spendTax === 0 && p.w30.units > 0)
+        .map((p) => [p.sku, p.name, p.price, p.w30.units, p.w30.returns, p.w30.final, r2(p.w30.sales), p.w7.units, p.w7.returns, p.w7.final, r2(p.w7.sales)])],
+      [22, 42, 10, ...Array(8).fill(11)])]);
+  }
+  // Orders, returns, adspend — the per-SKU pivots the Analysis sheet is built from, side by side.
+  {
+    const blocks: { title: string; get: (w: WinRow) => number }[] = [
+      { title: "Orders (units)", get: (w) => w.units },
+      ...(channel === "shopify" ? [] : [{ title: "Returns", get: (w: WinRow) => w.returns }]),
+      { title: "Sales", get: (w) => r2(w.sales) },
+      ...(info.hasAds ? [{ title: "Spend+Tax", get: (w: WinRow) => r2(w.spendTax) }] : []),
+    ];
+    const rows: unknown[][] = [blocks.flatMap((b) => [b.title, "", ""]), blocks.flatMap(() => ["SKU", "30d", "7d"])];
+    perSku.forEach((p) => rows.push(blocks.flatMap((b) => [p.sku, b.get(p.w30), b.get(p.w7)])));
+    extraSheets.push(["Orders, returns, adspend", sheet(rows, blocks.flatMap(() => [22, 10, 10]))]);
+  }
+  // Raw source rows for the 30-day window (the 7-day window is inside it).
+  const inWin = (d: string | null | undefined) => !!d && d >= win30.start && d <= win30.end;
+  const rawSheet = (rows: Record<string, unknown>[]) => {
+    const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))];
+    return sheet([cols, ...rows.map((r) => cols.map((c) => { const v = r[c]; return v == null ? "" : typeof v === "object" ? JSON.stringify(v) : v; }))], cols.map(() => 16));
+  };
+  if (channel === "meesho") {
+    const { fetchMeeshoOrderRows, fetchMeeshoReturnRows } = await import("@/lib/meeshoBarmOrd");
+    const { fetchAllRows } = await import("@/lib/amazonReportShared");
+    const [ords, rets, ads] = await Promise.all([
+      fetchMeeshoOrderRows(),
+      fetchMeeshoReturnRows(),
+      fetchAllRows("barm_daily_ms_barm_ads", (q) => q.gte("report_date", win30.start).lte("report_date", win30.end)).catch(() => []),
+    ]);
+    extraSheets.push(["Orders", rawSheet(ords.filter((o) => inWin(o.order_date)).map((o) => ({ order_date: o.order_date, ...o.raw })))]);
+    extraSheets.push(["Returns", rawSheet(rets.filter((r) => inWin(r.return_created_date)) as unknown as Record<string, unknown>[])]);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    extraSheets.push(["Adspend", rawSheet((ads as any[]).map(({ id: _id, raw: _raw, ...r }) => r))]);
+  } else {
+    const { fetchShopifyOrders } = await import("@/lib/shopifyOrders");
+    const orders = (await fetchShopifyOrders()).filter((o) => inWin(o.order_date));
+    // One row per order (no customer details exist in this feed); its products listed in "items".
+    extraSheets.push(["Orders", rawSheet(orders.map(({ items, ...o }) => ({ ...o, items: JSON.stringify(items) })))]);
+  }
+  // Key Insights — the same kind of summary as the Amazon / Flipkart reports, from the figures above.
+  {
+    const t30 = tot[30], t7 = tot[7];
+    const top = [...perSku].sort((a, b) => b.w30.sales - a.w30.sales).slice(0, 5);
+    const noPrice = perSku.filter((p) => p.w30.units > 0 && !(p.price > 0));
+    const negFinal = perSku.filter((p) => p.w30.final < 0 || p.w7.final < 0);
+    const rows: unknown[][] = [
+      ["Window", `${dot(win30.start)} to ${dot(win30.end)} (30 days) · ${dot(win7.start)} to ${dot(win7.end)} (7 days)`],
+      ["SKUs", perSku.length],
+      ["Units (30d / 7d)", `${t30.units} / ${t7.units}`],
+      ...(channel === "shopify" ? [] : [["Returns (30d / 7d)", `${t30.returns} / ${t7.returns}`]]),
+      ["Sales (30d / 7d)", `₹${Math.round(t30.sales).toLocaleString("en-IN")} / ₹${Math.round(t7.sales).toLocaleString("en-IN")}`],
+      ...(info.hasAds ? [["Spend+Tax (30d / 7d)", `₹${Math.round(t30.spendTax).toLocaleString("en-IN")} / ₹${Math.round(t7.spendTax).toLocaleString("en-IN")}`]] : []),
+      [],
+      ["Top 5 products by 30-day sales"],
+      ...top.map((p, i) => [`${i + 1}. ${p.name} (${p.sku})`, `₹${Math.round(p.w30.sales).toLocaleString("en-IN")} · ${p.w30.units} units`]),
+      ...(info.hasAds ? [[], ["Top 5 worst ACOS (30d, spend > ₹500)"], ...worstAcos.slice().sort((a, b) => b.acos - a.acos).slice(0, 5)
+        .map((w, i) => [`${i + 1}. ${w.name} (${w.sku})`, `ACOS ${(w.acos * 100).toFixed(1)}% · Spend+Tax ₹${Math.round(w.spendTax).toLocaleString("en-IN")}`])] : []),
+      [],
+      ["Flags (not estimated — fix the source data)"],
+      ...(noPrice.length ? noPrice.map((p) => [`⚠ Price missing: ${p.name} (${p.sku})`, `${p.w30.units} units in 30d, sales ₹0`]) : [["No SKU is missing a price."]]),
+      ...negFinal.map((p) => [`Final below 0: ${p.name} (${p.sku})`, `30d ${p.w30.final} · 7d ${p.w7.final} — returns of orders placed before the window; shown unclamped, TACOS N/A`]),
+      ...(d30.staleDays > 0 && d30.dataThrough ? [[`⚠ Orders only reach ${dot(d30.dataThrough)}`, `${d30.staleDays} day(s) of the window have no data (missing, not zero)`]] : []),
+      ...d30.returnCoverageWarnings.map((w) => [`⚠ ${w}`]),
+    ];
+    extraSheets.push(["Key Insights", sheet(rows, [70, 70])]);
+  }
+
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "Analysis Report");
+  const insights = extraSheets.find(([n]) => n === "Key Insights")!;
+  for (const [n, s] of extraSheets) if (n !== "Key Insights") XLSX.utils.book_append_sheet(wb, s, n);
+  XLSX.utils.book_append_sheet(wb, insights[1], "Key Insights");
   XLSX.utils.book_append_sheet(wb, wsNotes, "Notes");
   const filename = `${info.name}_Historical_7-30_Days_Report_${endDate}.xlsx`;
   return {

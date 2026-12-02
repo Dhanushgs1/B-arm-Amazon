@@ -3,8 +3,8 @@
 // button produces and mails it as an attachment with a short summary. Amazon keeps its own routes
 // (weekly-report.ts / send-historical-email.ts).
 //
-// Recipients: Dhanush only while these are being tested (user, 1 Dec 2026) — never taken from the
-// request.
+// Recipients: Akshaya + Kaviya (PLATFORM_REPORT_SEND_RECIPIENTS, user, 2 Dec 2026) — never taken from
+// the request.
 //
 // POST body: { channel: "flipkart" | "meesho" | "shopify", report: "weekly" | "historical", endDate }
 
@@ -12,7 +12,7 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import * as XLSX from "xlsx-js-style";
 import { checkSessionOrInternal, guard } from "@/lib/apiAuth";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
-import { WEEKLY_MONTHLY_RECIPIENTS } from "@/lib/channelSalesReportRules";
+import { PLATFORM_REPORT_SEND_RECIPIENTS } from "@/lib/channelSalesReportRules";
 import { resolveHistoricalEndDate } from "@/lib/historicalEndDate";
 import { meeshoWeeklyWindows } from "@/lib/meeshoWeeklySalesExport";
 
@@ -145,7 +145,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   // Weekly AND Historical: same shared end date as the Download buttons (last day covered by the weekly uploads).
   try { endDate = (await resolveHistoricalEndDate(endDate)).endDate; } catch (e) { return res.status(500).json({ error: e instanceof Error ? e.message : String(e) }); }
   const name = NAME[channel];
-  const to = WEEKLY_MONTHLY_RECIPIENTS.join(",");
+  const to = PLATFORM_REPORT_SEND_RECIPIENTS.join(",");
 
   try {
     let wb: XLSX.WorkBook, filename: string, subject: string, body: string;

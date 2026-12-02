@@ -45,12 +45,27 @@ async function required<T>(label: string, p: PromiseLike<T | null>): Promise<T> 
 }
 
 /** Newest value of a column (desc, limit 1) — the table's own max; throws on a query error, null when empty. */
-async function newestOf(table: string, col: string): Promise<string | null> {
-  const { data, error } = await supabasePublic.from(table).select(col).not(col, "is", null).order(col, { ascending: false }).limit(1);
+async function newestOf(table: string, col: string, since?: string): Promise<string | null> {
+  // `since` (YYYY-MM-DD text bound) turns a full-table sort of an unindexed column into a scan + tiny sort (the unbounded
+  // sort took 3–16 s on fk_orders and hit the 10 s anon timeout). Falls back to the unbounded query only if the window is empty.
+  const q = (from?: string) => {
+    let b = supabasePublic.from(table).select(col).not(col, "is", null);
+    if (from) b = b.gte(col, from);
+    return b.order(col, { ascending: false }).limit(1);
+  };
+  let { data, error } = await q(since);
+  if (error) throw new Error(error.message);
+  if (!data?.length && since) ({ data, error } = await q());
   if (error) throw new Error(error.message);
   if (!data?.length) return null;
   const v = (data[0] as unknown as Record<string, unknown>)[col];
   return v == null ? null : String(v);
+}
+
+function daysBefore(iso: string, n: number): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - n);
+  return d.toISOString().slice(0, 10);
 }
 
 /** amazon_orders keeps the raw "purchase-date" (IST wall-clock text before 25 Nov, +00:00 offsets after): newest rows are converted to IST days and the max taken. */
@@ -80,7 +95,7 @@ async function resolveFromMarker(selected: string): Promise<HistoricalEndResolut
 async function resolveFromProxy(selected: string): Promise<HistoricalEndResolution> {
   const [amazon, fkTs, msRows, adsMax] = await Promise.all([
     required("Amazon weekly orders (amazon_orders)", newestAmazonOrderDay()),
-    required("Flipkart weekly orders (fk_orders)", newestOf("fk_orders", "order_date")),
+    required("Flipkart weekly orders (fk_orders)", newestOf("fk_orders", "order_date", daysBefore(selected, 21))),
     required("Meesho weekly orders (meesho_barm_ord)", fetchMeeshoOrderRows().then((rows) => rows.map((r) => r.order_date).filter((d): d is string => !!d).sort().pop() ?? null)),
     newestOf("barm_amazon_sp_advertised_product", "report_date").catch(() => null),
   ]);
@@ -93,11 +108,29 @@ async function resolveFromProxy(selected: string): Promise<HistoricalEndResoluti
 }
 
 /**
+ * QA-only: server-side env QA_FIXED_END_DATE=YYYY-MM-DD skips every table read (used while the shared DB is starved).
+ * Refused in production and when malformed; never hardcoded; the completion marker stays the default path.
+ */
+function qaFixedEndDate(selected: string): HistoricalEndResolution | null {
+  // Server: QA_FIXED_END_DATE. Browser (Download buttons resolve the date client-side): NEXT_PUBLIC_QA_FIXED_END_DATE,
+  // written out literally so Next inlines it. Both refused in a production build below.
+  const v = process.env.QA_FIXED_END_DATE || process.env.NEXT_PUBLIC_QA_FIXED_END_DATE;
+  if (!v) return null;
+  if (process.env.NODE_ENV === "production") throw new ReportingEndDateError("QA_FIXED_END_DATE is set but refused in production.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`))) throw new ReportingEndDateError(`QA_FIXED_END_DATE must be YYYY-MM-DD, got "${v}".`);
+  const endDate = selected < v ? selected : v;
+  return { endDate, selected, newest: { amazon: v, flipkart: v, meesho: v }, clamped: endDate !== selected, source: "proxy",
+    notes: ["⚠ QA-ONLY fixed end date; automatic resolver / completion marker NOT exercised."],
+    note: endDate !== selected ? `Windows end on ${dot(endDate)} (QA-only fixed end date), not the selected ${dot(selected)}.` : "" };
+}
+
+/**
  * Resolve the shared end date from the weekly-upload completion marker. Throws ReportingEndDateError when the
  * marker is unreadable or empty (never silently picks a date).
  */
 export async function resolveHistoricalEndDate(selected: string, platform?: "amazon" | "flipkart" | "meesho" | "shopify"): Promise<HistoricalEndResolution> {
-  const r = await (process.env.NEXT_PUBLIC_WEEKLY_END_DATE_PROXY === "1" ? resolveFromProxy(selected) : resolveFromMarker(selected));
+  const qa = qaFixedEndDate(selected);
+  const r = qa ?? await (process.env.NEXT_PUBLIC_WEEKLY_END_DATE_PROXY === "1" ? resolveFromProxy(selected) : resolveFromMarker(selected));
   // Flipkart / Meesho have no weekly ad source (checked 2 Dec 2026): their ad spend is read from the DAILY ad uploads.
   // It is used only for days inside the report window (never past the end date) and never moves the weekly date.
   if (platform === "flipkart") r.notes.push(`Ad spend: no weekly Flipkart ads source exists — it is read from the daily ads upload (barm_daily_fk_ads / barm_flipkart_fsn_report) for days up to ${dot(r.endDate)} only; ads never move the report date.`);

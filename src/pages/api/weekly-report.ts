@@ -17,7 +17,7 @@ import { readEmailSettings } from "@/lib/emailSettingsStore";
 import * as XLSX from "xlsx-js-style";
 import { resolveHistoricalEndDate } from "@/lib/historicalEndDate";
 import { istToday } from "@/lib/amazonOrderTimeRules";
-import { WEEKLY_MONTHLY_RECIPIENTS, latestCompletedThursday, reportDataCompleteness, holdNotice, RETURNS_LAG_ALLOWED_DAYS, dot as dotIso } from "@/lib/channelSalesReportRules";
+import { WEEKLY_MONTHLY_RECIPIENTS, PLATFORM_REPORT_SEND_RECIPIENTS, latestCompletedThursday, reportDataCompleteness, holdNotice, RETURNS_LAG_ALLOWED_DAYS, dot as dotIso } from "@/lib/channelSalesReportRules";
 import { loadChannelReportData } from "@/lib/channelSalesReportData";
 
 // See send-email.ts's own config comment — this route's Supabase fetches (MIS orders/returns
@@ -110,7 +110,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   // B-ARM's weekly email goes to Dhanush only (user, 30 Nov 2026), from every path (cron, Settings
   // button, Reports button). The Lkn slot (A) keeps its recipients unchanged.
   const barm = slot !== "A";
-  const to = barm ? WEEKLY_MONTHLY_RECIPIENTS.join(",") : toBody !== undefined ? toBody : DEFAULT_TO;
+  // The Reports page "Send" (a browser request not asking for saved recipients) goes to Akshaya + Kaviya
+  // (user, 2 Dec 2026); the cron and the Settings button stay with Dhanush.
+  const reportsButton = !isInternalRequest(req.headers) && recipients !== "saved";
+  const barmTo = reportsButton ? PLATFORM_REPORT_SEND_RECIPIENTS : WEEKLY_MONTHLY_RECIPIENTS;
+  const to = barm ? barmTo.join(",") : toBody !== undefined ? toBody : DEFAULT_TO;
   const cc = barm ? undefined : toBody !== undefined ? ccBody : DEFAULT_CC;
 
   // Windows: this week = [end-6, end]; last week = [end-13, end-7]. Default end = yesterday.
@@ -233,6 +237,17 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       attachments = [{ filename: built.filename, content: buf.toString("base64"), encoding: "base64" }];
     } catch (err) {
       console.error("[Marketplace360] Weekly Amazon Sales Report attachment failed:", err);
+    }
+
+    // Local testing only: render the email exactly as it would be sent and return it — sends nothing.
+    if (req.body?.dryRun && process.env.NODE_ENV !== "production") {
+      const subject = `📈 Amazon Weekly Performance Report — ${dotIso(T.start)} to ${dotIso(T.end)}`;
+      const pv = await internalFetch(`${internalOrigin()}/api/send-email`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preview: true, type: "weeklyReport", to, subject, data: emailData }),
+      });
+      const rendered = (await pv.json().catch(() => ({}))) as { html?: string };
+      return res.status(200).json({ dryRun: true, renderedHtml: rendered.html, subject, reportsButtonTo: PLATFORM_REPORT_SEND_RECIPIENTS.join(","), filename: attachments?.[0]?.filename });
     }
 
     let emailResult: any = null;

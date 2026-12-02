@@ -134,7 +134,7 @@ function fromMeeshoBarmOrd(r: any): MeeshoOrderRow {
 /** Orders on file, for the Meesho Overview/Download "Data on file" captions. Never rejects. */
 export async function fetchMeeshoOrdersDataInfo(): Promise<{ rowCount: number; minDate: string | null; maxDate: string | null; error?: string }> {
   try {
-    const dates = (await fetchMeeshoOrderRows()).map((r) => r.order_date).filter((d): d is string => !!d).sort();
+    const dates = (await fetchMeeshoOrderRows({ includeDaily: true })).map((r) => r.order_date).filter((d): d is string => !!d).sort();
     return { rowCount: dates.length, minDate: dates[0] ?? null, maxDate: dates[dates.length - 1] ?? null };
   } catch (e) {
     return { rowCount: 0, minDate: null, maxDate: null, error: e instanceof Error ? e.message : String(e) };
@@ -143,7 +143,7 @@ export async function fetchMeeshoOrdersDataInfo(): Promise<{ rowCount: number; m
 
 /** Meesho orders with order_date in [start, end] (inclusive, YYYY-MM-DD). */
 export async function fetchMeeshoOrderRowsInRange(start: string, end: string): Promise<MeeshoOrderRow[]> {
-  const rows = await fetchMeeshoOrderRows();
+  const rows = await fetchMeeshoOrderRows({ includeDaily: true });
   return rows.filter((r) => r.order_date && r.order_date >= start && r.order_date <= end);
 }
 

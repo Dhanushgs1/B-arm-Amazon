@@ -298,6 +298,12 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     if (r.category && !m.category) m.category = r.category;
     if (r.fulfillment_type && !m.fulfilment) m.fulfilment = r.fulfillment_type;
   });
+  // A SKU that appears ONLY in the Returns report (returns for an earlier order, nothing ordered or advertised in
+  // the window) still needs its listing price — without a meta row it fell back to emptyMeta() and printed
+  // "Price missing" even when barm_flipkart_listings has it (SCGS25SL, 2 Dec 2026). Price still comes only from the
+  // listings snapshot / realised ASP below; nothing is estimated.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  returnsRows.forEach((r: any) => { if (r.sku) ensureMeta(r.sku); });
 
   // master_product_skuid's curated name wins over the raw FSN/order-report title
   // just filled in above (Flipkart's own export text — often a full marketing
@@ -799,7 +805,9 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     ["", "", "", label30, "", "", label7, "", "", "Listing (current snapshot)", "", ""],
     ["SKU ID", "Product", "Price", ...NA_WIN, ...NA_WIN, "Stock", "Listing Price", "Listing Status"],
   ];
-  const naWin = (w: WindowAgg) => [w.orderUnits, w.returns, Math.max(0, w.orderUnits - w.returns)];
+  // Final = Orders − Returns, UNCLAMPED, as on the Analysis sheet (and Amazon): returns of orders placed
+  // before the window can make it negative. Shown as 0 here before 2 Dec 2026, which disagreed with Analysis.
+  const naWin = (w: WindowAgg) => [w.orderUnits, w.returns, w.orderUnits - w.returns];
   noAdsRows.forEach((r) => {
     naAoa.push([
       r.sku, r.meta.name, priceCell(r.meta.price),
@@ -813,7 +821,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   const naTotal = (get: (r: Row) => WindowAgg) => {
     let o = 0, rt = 0;
     noAdsRows.forEach((r) => { const w = get(r); o += w.orderUnits; rt += w.returns; });
-    return [o, rt, Math.max(0, o - rt)];
+    return [o, rt, o - rt];
   };
   naAoa.push(["GRAND TOTAL", "", "", ...naTotal((r) => r.wA), ...naTotal((r) => r.wB), "", "", ""]);
 
@@ -870,7 +878,8 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   ];
   const tacosSkuRows = [...skuRows].sort((a, b) => (excelSortKey(a.sku) < excelSortKey(b.sku) ? -1 : 1));
   const tacosWin = (w: WindowAgg, price: number) => {
-    const final = Math.max(0, w.orderUnits - w.returns);
+    // Final shown unclamped (same as the Analysis sheet); CPC keeps the approved rule — Final ≤ 0 → Spend+Tax as is.
+    const final = w.orderUnits - w.returns;
     const cpc = final > 0 ? w.spendTax / final : w.spendTax;
     return [w.spendTax, w.orderUnits, w.returns, final, cpc, price > 0 ? cpc / price : PRICE_MISSING_LABEL];
   };
@@ -1244,6 +1253,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     ["Total Units (#) = the SKU's ad-attributed units across ALL its campaigns, so it repeats on every campaign row for that SKU, while Ad Units (#) is just that one campaign's share. For a SKU advertised by a single campaign the two are equal."],
     ["Final sale value (Key Insights) = listing Price × valid order units (cancelled lines excluded), from fk_orders only — the same Flipkart sales figure as the Weekly / Monthly Sales Reports and the Overview. It is computed: the Order report carries no prices. ACOS, Real time ACOS and TACOS divide by the same listing Price (the seller workbook's formulas). No ERP invoice data is used."],
     ["CPC (Analysis report) = Spend+Tax / Ad Units. ACOS = CPC / Price. Real time CPC = Spend+Tax / Final Orders (Orders - Returns; untouched Spend+Tax when Final is 0 or less). Real time ACOS = Real time CPC / Price. TACOS = Spend+Tax / (Price x Final). Final, CPC and ACOS are live Excel formulas so the sheet recalculates if you edit a Price or an Orders figure."],
+    ["Final = Orders - Returns is shown UNCLAMPED on every sheet (Analysis, TACOS, Non-advertised sales): it is negative when returns in the window belong to orders placed before it. A Final of 0 or less never divides: CPC uses the untouched Spend+Tax."],
     ["TACOS sheet is keyed PER SKU, and its CPC is a DIFFERENT metric from the Analysis report's: here CPC = Spend+Tax / Final orders (cost per net order), matching the Amazon workbook's TACOS tab. TACOS (= CPC / Price) comes out the same either way."],
     [
       hasListings

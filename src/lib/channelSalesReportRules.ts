@@ -19,6 +19,10 @@ export const SALES_CHANNELS: SalesChannel[] = ["amazon", "flipkart", "meesho", "
 /** B-ARM weekly and monthly emails go to Dhanush only (user, 30 Nov 2026). The daily emails keep
  *  their own lists (saved Settings / their routes) and are not affected. */
 export const WEEKLY_MONTHLY_RECIPIENTS = ["dhanush@stratai.io"];
+/** The 8 "Send" buttons on the Amazon / Flipkart / Meesho / Shopify Download pages (Weekly Sales Report
+ *  + Historical 7/30 Days Report): Akshaya and Kaviya (user, 2 Dec 2026). Scheduled sends and hold
+ *  notices still use WEEKLY_MONTHLY_RECIPIENTS. Never taken from the browser request. */
+export const PLATFORM_REPORT_SEND_RECIPIENTS = ["akshaya.v@b-arm.com", "kaviyapriyabarm@gmail.com"];
 /** Test sends of the Weekly / Monthly Sales Report — the same single recipient. */
 export const TEST_RECIPIENTS = WEEKLY_MONTHLY_RECIPIENTS;
 

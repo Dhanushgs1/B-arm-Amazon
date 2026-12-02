@@ -4,7 +4,7 @@ import { useState, type ReactNode } from "react";
 import { Download, Loader2, Send } from "lucide-react";
 
 // One Download page report card — title, "Every Monday" badge, description, a Download button and a
-// Send button that mails the same workbook (Dhanush only while testing; see send-platform-report.ts).
+// Send button that mails the same workbook (Akshaya + Kaviya; see PLATFORM_REPORT_SEND_RECIPIENTS).
 // Used for the Weekly Sales Report (SKU-wise) and the Historical 7/30 Days report on the Flipkart,
 // Meesho and Shopify Download pages, laid out like the Amazon page's own cards.
 export function PlatformReportCard(props: {
