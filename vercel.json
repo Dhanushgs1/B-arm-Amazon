@@ -1,4 +1,5 @@
 {
+  "git": { "deploymentEnabled": { "barm-weekly-report-fixes": false } },
   "rewrites": [
     { "source": "/sm/(.*)", "destination": "/api/sm?path=$1" }
   ],
