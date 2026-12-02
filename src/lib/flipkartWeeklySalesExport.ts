@@ -1,4 +1,5 @@
 import * as XLSX from "xlsx-js-style";
+import { totalUnits, distinctOrderCount } from "@/lib/weeklyTotalsRules";
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { fetchMisFkOrders, fetchMisFkReturns } from "@/lib/misAdapters";
 import { dedupeFkOrderLines, isFkCancelled, fkOrderIdOf, averageOrderValue, fkDaysWithoutData } from "@/lib/flipkartOrderRules";
@@ -519,14 +520,12 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   const totalThisRev = scoredCats.reduce((a, s) => a + s.thisRev, 0);
   const totalLastRev = scoredCats.reduce((a, s) => a + s.lastRev, 0);
   const overallGrowth = totalLastRev > 0 ? totalThisRev / totalLastRev - 1 : totalThisRev > 0 ? 1 : 0;
-  const totalThisUnits = deltas.reduce((a, d) => a + d.thisUnits, 0);
-  const totalLastUnits = deltas.reduce((a, d) => a + d.lastUnits, 0);
+  // Totals cover EVERY SKU row of the SKU sheet, including SKUs with 0 computed sales in both weeks (e.g. no
+  // listing price) — `deltas` drops those, which understated units/orders versus the SKU sheet.
+  const totalThisUnits = totalUnits(visibleRows, thisLabel);
+  const totalLastUnits = totalUnits(visibleRows, lastLabel);
   // Distinct orders across every SKU shown — one order holding two SKUs is one order.
-  const globalOrderCount = (label: string) => {
-    const ids = new Set<string>();
-    deltas.forEach((d) => orderIdsBySkuPeriod.get(`${d.sku}|${label}`)?.forEach((id) => ids.add(id)));
-    return ids.size;
-  };
+  const globalOrderCount = (label: string) => distinctOrderCount(visibleRows, orderIdsBySkuPeriod, label);
   const totalThisOrders = globalOrderCount(thisLabel);
   const totalLastOrders = globalOrderCount(lastLabel);
   const ordersGrowthPct = totalLastOrders > 0 ? totalThisOrders / totalLastOrders - 1 : 0;

@@ -5,6 +5,7 @@ import { Download, Loader2 } from "lucide-react";
 import { useDashboard } from "@/lib/DashboardContext";
 import { PlatformReportCard } from "@/components/PlatformReportCard";
 import { exportShopifyWeeklySalesReport } from "@/lib/shopifyWeeklySalesExport";
+import { resolveHistoricalEndDate } from "@/lib/historicalEndDate";
 import { exportChannelHistoricalReport } from "@/lib/channelHistoricalReportExport";
 import { exportToExcel } from "@/lib/excelExport";
 import { fetchShopifyOrdersDataInfo, fetchShopifyOrdersInRange, shopifyTotals } from "@/lib/shopifyOrders";
@@ -90,8 +91,10 @@ export default function ShopifyReportsPage() {
         title="Shopify Weekly Sales Report (SKU-wise)"
         downloadLabel="Download Weekly Report"
         onDownload={async () => {
-          const res = await exportShopifyWeeklySalesReport({ endDate: endDate || undefined });
+          const r = await resolveHistoricalEndDate(endDate, "shopify");
+          const res = await exportShopifyWeeklySalesReport({ endDate: endDate ? r.endDate : undefined });
           return (
+            (r.note ? r.note + " " : "") + (r.notes.length ? r.notes.join(" ") + " " : "") +
             `Downloaded ${res.filename} (${res.lastWeek.start} to ${res.thisWeek.end}) — ${res.skuCount} products.` +
             (res.staleDays > 0 && res.dataThrough ? ` ⚠ Shopify orders only reach ${res.dataThrough}.` : "")
           );
@@ -112,8 +115,9 @@ export default function ShopifyReportsPage() {
         downloadLabel="Generate & Download"
         disabled={!endDate}
         onDownload={async () => {
-          const res = await exportChannelHistoricalReport({ channel: "shopify", endDate });
-          return `Downloaded ${res.filename} — ${res.skuCount} products.` + (res.staleDays > 0 && res.dataThrough ? ` ⚠ Shopify orders only reach ${res.dataThrough}.` : "");
+          const r = await resolveHistoricalEndDate(endDate, "shopify");
+          const res = await exportChannelHistoricalReport({ channel: "shopify", endDate: r.endDate });
+          return (r.note ? r.note + " " : "") + (r.notes.length ? r.notes.join(" ") + " " : "") + `Downloaded ${res.filename} — ${res.skuCount} products.` + (res.staleDays > 0 && res.dataThrough ? ` ⚠ Shopify orders only reach ${res.dataThrough}.` : "");
         }}
         sendBody={{ channel: "shopify", report: "historical", endDate }}
         description={

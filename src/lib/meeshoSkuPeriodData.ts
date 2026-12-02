@@ -31,7 +31,7 @@ function fmtDot(iso: string): string {
   return `${d}.${m}.${y}`;
 }
 
-export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[] }> {
+export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[]; includeDaily?: boolean }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[] }> {
   const { periods } = opts;
   if (periods.length === 0) throw new Error("loadMeeshoSkuPeriodData: no periods");
   const rangeStart = periods[0].start;
@@ -41,7 +41,7 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] })
     dayIso ? periods.find((p) => dayIso >= p.start && dayIso <= p.end) : undefined;
 
   const [orderRows, returnRows, adRows, productMaster, masterSkuid, productMarketing] = await Promise.all([
-    fetchMeeshoOrderRows(),
+    fetchMeeshoOrderRows({ includeDaily: opts.includeDaily === true }),
     fetchMeeshoReturnRows(),
     fetchAllRows("barm_daily_ms_barm_ads", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd)).catch(() => []),
     fetchProductMasterMap(),

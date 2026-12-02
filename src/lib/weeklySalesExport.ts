@@ -1,4 +1,5 @@
 import * as XLSX from "xlsx-js-style";
+import { totalUnits, distinctOrderCount } from "@/lib/weeklyTotalsRules";
 import { CATEGORY_COLORS } from "@/lib/categoryMap";
 import { loadAmazonSkuPeriodData, EXCLUDED_CATEGORIES, type PeriodWindow } from "@/lib/amazonSkuPeriodData";
 import { grossOf as grossOfStat } from "@/lib/channelSalesReportRules";
@@ -332,13 +333,11 @@ export function renderWeeklySalesWorkbook(opts: {
   const totalThisRev = scoredCats.reduce((a, s) => a + s.thisRev, 0);
   const totalLastRev = scoredCats.reduce((a, s) => a + s.lastRev, 0);
   const overallGrowth = totalLastRev > 0 ? totalThisRev / totalLastRev - 1 : totalThisRev > 0 ? 1 : 0;
-  const totalThisUnits = deltas.reduce((a, d) => a + d.thisUnits, 0);
-  const totalLastUnits = deltas.reduce((a, d) => a + d.lastUnits, 0);
-  const globalOrderCount = (label: string) => {
-    const ids = new Set<string>();
-    deltas.forEach((d) => orderIdsBySkuPeriod.get(`${d.sku}|${label}`)?.forEach((id) => ids.add(id)));
-    return ids.size;
-  };
+  // Dashboard / Growth Summary totals cover EVERY SKU row of the SKU sheet — including SKUs whose net sales
+  // are 0 in both weeks (e.g. 1 order + 1 return): `deltas` drops those, so summing it understated units/orders.
+  const totalThisUnits = totalUnits(visibleRows, thisLabel);
+  const totalLastUnits = totalUnits(visibleRows, lastLabel);
+  const globalOrderCount = (label: string) => distinctOrderCount(visibleRows, orderIdsBySkuPeriod, label);
   const totalThisOrders = globalOrderCount(thisLabel);
   const totalLastOrders = globalOrderCount(lastLabel);
   const ordersGrowthPct = totalLastOrders > 0 ? totalThisOrders / totalLastOrders - 1 : 0;

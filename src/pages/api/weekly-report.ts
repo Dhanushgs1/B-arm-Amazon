@@ -15,6 +15,7 @@ import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
 import { readEmailSettings } from "@/lib/emailSettingsStore";
 import * as XLSX from "xlsx-js-style";
+import { resolveHistoricalEndDate } from "@/lib/historicalEndDate";
 import { istToday } from "@/lib/amazonOrderTimeRules";
 import { WEEKLY_MONTHLY_RECIPIENTS, latestCompletedThursday, reportDataCompleteness, holdNotice, RETURNS_LAG_ALLOWED_DAYS, dot as dotIso } from "@/lib/channelSalesReportRules";
 import { loadChannelReportData } from "@/lib/channelSalesReportData";
@@ -119,6 +120,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   // B-ARM's reporting week is Friday–Thursday (user, 30 Nov 2026): by default the latest COMPLETED
   // Friday–Thursday week vs the one before. The schedule (cron) is unchanged.
   if (!end) end = latestCompletedThursday(istToday());
+  // B-ARM: never past the last day the weekly uploads cover (same shared end date as Historical / Download).
+  if (barm) { try { end = (await resolveHistoricalEndDate(end)).endDate; } catch (e) { return res.status(500).json({ error: e instanceof Error ? e.message : String(e) }); } }
   const endD = new Date(end + "T00:00:00");
   const thisStart = new Date(endD); thisStart.setDate(endD.getDate() - 6);
   const lastEnd = new Date(endD); lastEnd.setDate(endD.getDate() - 7);

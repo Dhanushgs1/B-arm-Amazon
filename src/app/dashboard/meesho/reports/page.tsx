@@ -10,6 +10,7 @@ import {
   type MeeshoReportDataInfo,
 } from "@/lib/meeshoReportUpload";
 import { exportMeeshoWeeklySalesReport } from "@/lib/meeshoWeeklySalesExport";
+import { resolveHistoricalEndDate } from "@/lib/historicalEndDate";
 import { exportChannelHistoricalReport } from "@/lib/channelHistoricalReportExport";
 
 // Same two reports as the Amazon Download page — Weekly Sales Report (SKU-wise) and Historical 7/30
@@ -23,8 +24,10 @@ export default function MeeshoReportsPage() {
   }, []);
 
   const weeklyDownload = async () => {
-    const res = await exportMeeshoWeeklySalesReport({ endDate: dashboardEndDate || undefined });
+    const r = await resolveHistoricalEndDate(dashboardEndDate, "meesho");
+    const res = await exportMeeshoWeeklySalesReport({ endDate: dashboardEndDate ? r.endDate : undefined });
     return (
+      (r.note ? r.note + " " : "") + (r.notes.length ? r.notes.join(" ") + " " : "") +
       `Downloaded ${res.filename} (${res.lastWeek.start} to ${res.thisWeek.end}) — ${res.skuCount} SKUs.` +
       (res.staleDays > 0 && res.dataThrough
         ? ` ⚠ meesho_barm_ord only goes up to ${res.dataThrough}, so "this week" covers just ${Math.max(0, 7 - res.staleDays)} of 7 days and every Growth % reads more negative than reality. Set the end date to ${res.dataThrough}, or load newer orders.`
@@ -33,8 +36,10 @@ export default function MeeshoReportsPage() {
   };
 
   const historicalDownload = async () => {
-    const res = await exportChannelHistoricalReport({ channel: "meesho", endDate: dashboardEndDate });
+    const r = await resolveHistoricalEndDate(dashboardEndDate, "meesho");
+    const res = await exportChannelHistoricalReport({ channel: "meesho", endDate: r.endDate });
     return (
+      (r.note ? r.note + " " : "") + (r.notes.length ? r.notes.join(" ") + " " : "") +
       `Downloaded ${res.filename} — ${res.skuCount} SKUs.` +
       (res.staleDays > 0 && res.dataThrough ? ` ⚠ Orders only reach ${res.dataThrough}; the last ${res.staleDays} day(s) are empty.` : "")
     );

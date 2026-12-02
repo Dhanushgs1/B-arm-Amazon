@@ -8,6 +8,7 @@
 // uses — not the Settings notifEmail/ccEmail fields, which are a separate,
 // per-account list used by the Daily Digest/Weekly Report.
 
+import { resolveHistoricalEndDate } from "@/lib/historicalEndDate";
 import type { NextApiRequest, NextApiResponse } from "next";
 import * as XLSX from "xlsx-js-style";
 import { buildHistoricalAnalysisReportWorkbook, slimHistoricalWorkbookForEmail } from "@/lib/historicalAnalysisReportExport";
@@ -64,6 +65,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     d.setDate(d.getDate() - 1);
     endDate = iso(d);
   }
+  try { endDate = (await resolveHistoricalEndDate(endDate)).endDate; } catch (e) { return res.status(500).json({ error: e instanceof Error ? e.message : String(e) }); }
   // `to`/`cc` explicitly present (even as "") means "use exactly this, don't
   // fall back to the real distribution list" — matches send-ad-spend-email.ts.
   // Only a signed server call may choose recipients; a browser request always goes to the fixed

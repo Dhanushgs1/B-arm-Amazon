@@ -5,6 +5,7 @@ import { useDashboard } from "@/lib/DashboardContext";
 import { PlatformReportCard } from "@/components/PlatformReportCard";
 import { exportFlipkartHistoricalReport } from "@/lib/flipkartHistoricalReportExport";
 import { exportFlipkartWeeklySalesReport } from "@/lib/flipkartWeeklySalesExport";
+import { resolveHistoricalEndDate } from "@/lib/historicalEndDate";
 import { fetchAllFlipkartReportDataInfo, flipkartUploadedDateRange } from "@/lib/flipkartReportUpload";
 
 // Same two reports as the Amazon Download page — Weekly Sales Report (SKU-wise) and Historical 7/30
@@ -24,8 +25,10 @@ export default function FlipkartReportsPage() {
   }, [refreshRange]);
 
   const weeklyDownload = async () => {
-    const res = await exportFlipkartWeeklySalesReport({ endDate: dashboardEndDate || undefined });
+    const r = await resolveHistoricalEndDate(dashboardEndDate, "flipkart");
+    const res = await exportFlipkartWeeklySalesReport({ endDate: dashboardEndDate ? r.endDate : undefined });
     return (
+      (r.note ? r.note + " " : "") + (r.notes.length ? r.notes.join(" ") + " " : "") +
       `Downloaded ${res.filename} (${res.lastWeek.start} to ${res.thisWeek.end}) — ${res.skuCount} SKUs.` +
       (res.hasListings
         ? ""
@@ -37,14 +40,16 @@ export default function FlipkartReportsPage() {
   };
 
   const historicalDownload = async () => {
-    const res = await exportFlipkartHistoricalReport({ endDate: dashboardEndDate });
+    const r = await resolveHistoricalEndDate(dashboardEndDate, "flipkart");
+    const res = await exportFlipkartHistoricalReport({ endDate: r.endDate });
     refreshRange();
     return (
+      (r.note ? r.note + " " : "") + (r.notes.length ? r.notes.join(" ") + " " : "") +
       `Downloaded ${res.filename} — ${res.skuCount} SKUs across ${res.pairCount} campaign × SKU rows` +
       (res.wastedSpend30 > 0 ? `, ₹${Math.round(res.wastedSpend30).toLocaleString("en-IN")} spend with zero attributed units` : "") +
       (res.missingSources.length ? `. Not uploaded for this window: ${res.missingSources.join(", ")}.` : ".") +
       (res.staleDays > 0
-        ? ` ⚠️ Windows end on ${dashboardEndDate} as selected, but the newest uploaded row is from ${res.dataThrough} — the last ${res.staleDays} day(s) are empty. Upload the newer files, or pick ${res.dataThrough} as the end date.`
+        ? ` ⚠️ Windows end on ${r.endDate}, but the newest uploaded row is from ${res.dataThrough} — the last ${res.staleDays} day(s) are empty. Upload the newer files, or pick ${res.dataThrough} as the end date.`
         : "")
     );
   };

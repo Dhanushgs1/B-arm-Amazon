@@ -443,7 +443,10 @@ async function fetchMisDateFiltered<T extends Record<string, any>>(
   return applyMemoryFilter(rows.map(mapRow), apply);
 }
 
-export async function fetchMisAmazonOrders(apply: ApplyFn): Promise<ReturnType<typeof mapMisAmazonOrderRow>[]> {
+export async function fetchMisAmazonOrders(
+  apply: ApplyFn,
+  opts: { fillFromDailyUpload?: boolean } = {},
+): Promise<ReturnType<typeof mapMisAmazonOrderRow>[]> {
   // purchase-date is IST wall-clock, purchase_datetime (what callers filter
   // on) is UTC — up to a day apart, hence the 1-day margin.
   const rows = await fetchMisDateFiltered("amazon_orders", "purchase-date", "purchase_datetime", 1, apply, mapMisAmazonOrderRow);
@@ -452,6 +455,10 @@ export async function fetchMisAmazonOrders(apply: ApplyFn): Promise<ReturnType<t
   // copy stops counting once the feed receives the order (fillMissingMisDays in
   // amazonWeeklyFillRules.ts). Done HERE so the Weekly / Monthly / Historical / Analysis reports, the
   // Overview and every email attachment read the same orders. Filled rows carry raw.source = "daily_upload".
+  // WEEKLY-UPLOAD SOURCE ONLY (user, 2 Dec 2026): reports read amazon_orders alone — a day the weekly
+  // upload has not reached is reported as missing, never filled from barm_daily_am_orders. Only the
+  // Overall page opts in (fillFromDailyUpload: true).
+  if (!opts.fillFromDailyUpload) return rows;
   const { start, end } = peekDateBound(apply, "purchase_datetime");
   if (!start || !end) return rows;
   const s = istDateOf(start), e = istDateOf(new Date(Date.parse(end) - 1).toISOString());

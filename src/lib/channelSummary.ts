@@ -83,7 +83,7 @@ function summarize(data: WeeklySkuPeriodData & { cancelledOrdersByPeriod?: Map<s
 export async function fetchMeeshoSummary(start: string, end: string): Promise<ChannelSummary> {
   const periods = periodsFor(start, end);
   const [data, adRows] = await Promise.all([
-    loadMeeshoSkuPeriodData({ periods }),
+    loadMeeshoSkuPeriodData({ periods, includeDaily: true }),
     fetchAllRows("barm_daily_ms_barm_ads", (q) => q.gte("report_date", periods[0].start).lte("report_date", end)).catch(() => []),
   ]);
   const spendIn = (p: PeriodWindow) =>

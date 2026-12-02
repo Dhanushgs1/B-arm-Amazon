@@ -1,6 +1,7 @@
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { sharedFetch } from "@/lib/sharedFetch";
 import { mergeMeeshoSubOrders } from "@/lib/meeshoOrderRules";
+import { RETURN_DATE_COLUMNS, isDayFirstRow, readReturnDate } from "@/lib/meeshoReturnDateRules";
 
 // Meesho orders now come from the Supabase table meesho_barm_ord (filled
 // outside this app), replacing the old /dashboard/meesho/upload page's
@@ -67,15 +68,22 @@ export interface MeeshoOrderRow {
   raw: Record<string, unknown>;
 }
 
-/** Every Meesho order in meesho_barm_ord + barm_daily_ms_barm_orders, one row per Sub Order No (latest load wins). */
-export function fetchMeeshoOrderRows(): Promise<MeeshoOrderRow[]> {
-  return sharedFetch(MEESHO_ORDERS_TABLE, loadMeeshoOrderRows);
+/**
+ * Every Meesho order, one row per Sub Order No (latest load wins).
+ * DEFAULT = the weekly-upload table meesho_barm_ord ONLY (user, 2 Dec 2026): the Weekly / Monthly / Historical
+ * reports and their date range never read the daily upload, so a daily copy can never move a weekly order
+ * date (sub-order 355912537115173824_1 left its week that way). Operational views (Overall page, Meesho
+ * breakdowns) opt in with { includeDaily: true }, which also merges barm_daily_ms_barm_orders.
+ */
+export function fetchMeeshoOrderRows(opts: { includeDaily?: boolean } = {}): Promise<MeeshoOrderRow[]> {
+  const includeDaily = opts.includeDaily === true;
+  return sharedFetch(includeDaily ? MEESHO_ORDERS_TABLE + "+daily" : MEESHO_ORDERS_TABLE, () => loadMeeshoOrderRows(includeDaily));
 }
 
-async function loadMeeshoOrderRows(): Promise<MeeshoOrderRow[]> {
+async function loadMeeshoOrderRows(includeDaily: boolean): Promise<MeeshoOrderRow[]> {
   const [raw, daily] = await Promise.all([
     fetchAllRows(MEESHO_ORDERS_TABLE, (q) => q),
-    fetchAllRows(MEESHO_DAILY_ORDERS_TABLE, (q) => q),
+    includeDaily ? fetchAllRows(MEESHO_DAILY_ORDERS_TABLE, (q) => q) : Promise.resolve([] as never[]),
   ]);
   // Latest load per Sub Order No (by real time, not raw text), and a sub-order cancelled in ANY copy
   // stays cancelled — a stale file loaded late must not turn a cancellation back into a sale
@@ -153,7 +161,6 @@ export const MEESHO_RETURN_TABLES = [
   { table: "meesho_barm_return_delivered", stage: "Delivered", rank: 3 },
 ] as const;
 
-const RETURN_DATE_COLUMNS = ["Dispatch Date", "Return Created Date", "Expected Delivery Date", "Delivered Date"];
 
 export interface MeeshoReturnRow {
   sub_order_no: string;
@@ -178,14 +185,6 @@ function dayFirstBatches(rows: any[]): Set<string> {
     }
   });
   return out;
-}
-
-function readReturnDate(value: unknown, dayFirst: boolean): string | null {
-  const m = String(value ?? "").trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!m) return null;
-  const [, y, a, b] = m;
-  const [mm, dd] = dayFirst ? [b, a] : [a, b];
-  return Number(mm) >= 1 && Number(mm) <= 12 ? `${y}-${mm}-${dd}` : null;
 }
 
 /** Every Meesho return across the three stage tables, one row per Suborder Number. */
@@ -213,7 +212,7 @@ async function loadMeeshoReturnRows(): Promise<MeeshoReturnRow[]> {
           sku: String(r["SKU"] ?? "").trim(),
           product_name: String(r["Product Name"] ?? ""),
           quantity: numOrNull(r["Qty"]) ?? 1,
-          return_created_date: readReturnDate(r["Return Created Date"], dayFirst.has(createdAt)),
+          return_created_date: readReturnDate(r["Return Created Date"], dayFirst.has(createdAt) || isDayFirstRow(r)),
           type_of_return: String(r["Type of Return"] ?? ""),
           stage: t.stage,
         },

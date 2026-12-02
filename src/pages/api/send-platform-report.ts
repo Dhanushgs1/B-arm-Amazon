@@ -13,6 +13,7 @@ import * as XLSX from "xlsx-js-style";
 import { checkSessionOrInternal, guard } from "@/lib/apiAuth";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { WEEKLY_MONTHLY_RECIPIENTS } from "@/lib/channelSalesReportRules";
+import { resolveHistoricalEndDate } from "@/lib/historicalEndDate";
 import { meeshoWeeklyWindows } from "@/lib/meeshoWeeklySalesExport";
 
 export const config = { maxDuration: 300 };
@@ -140,7 +141,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const { channel, report, endDate: bodyEnd, dryRun } = (req.body || {}) as { channel?: Channel; report?: Report; endDate?: string; dryRun?: boolean };
   if (!channel || !(channel in NAME)) return res.status(400).json({ error: "channel must be flipkart, meesho or shopify" });
   if (report !== "weekly" && report !== "historical") return res.status(400).json({ error: "report must be weekly or historical" });
-  const endDate = bodyEnd && /^\d{4}-\d{2}-\d{2}$/.test(bodyEnd) ? bodyEnd : yesterdayIst();
+  let endDate = bodyEnd && /^\d{4}-\d{2}-\d{2}$/.test(bodyEnd) ? bodyEnd : yesterdayIst();
+  // Weekly AND Historical: same shared end date as the Download buttons (last day covered by the weekly uploads).
+  try { endDate = (await resolveHistoricalEndDate(endDate)).endDate; } catch (e) { return res.status(500).json({ error: e instanceof Error ? e.message : String(e) }); }
   const name = NAME[channel];
   const to = WEEKLY_MONTHLY_RECIPIENTS.join(",");
 

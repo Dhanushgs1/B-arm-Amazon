@@ -74,8 +74,7 @@ export async function loadAmazonSkuPeriodData(opts: {
   includeStock?: boolean;
   // Overall page only: days after the last MIS amazon_orders day are read from the daily "Last 7
   // days" upload (barm_daily_am_orders) instead of showing ₹0 — see dailyOrderFallbackRules.ts.
-  /** @deprecated No effect: every report now gets the daily-upload fill per order, inside
-   *  fetchMisAmazonOrders (misAdapters.ts). Kept so existing callers still compile. */
+  // Default (false): weekly-upload table amazon_orders ONLY. true = Overall page opt-in fill.
   fillFromDailyUpload?: boolean;
 }) {
   const { periods, includeAds = true, includeStock = true } = opts;
@@ -106,7 +105,7 @@ export async function loadAmazonSkuPeriodData(opts: {
   // Fetch every relevant row once across the whole span of the periods, split by date in memory
   // below — same "fetch once, filter per window" approach historicalAnalysisReportExport.ts uses for its 30/7-day windows.
   const [orderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, campaignAdRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
-    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", ordersWindow.gte).lt("purchase_datetime", ordersWindow.lt)),
+    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", ordersWindow.gte).lt("purchase_datetime", ordersWindow.lt), { fillFromDailyUpload: opts.fillFromDailyUpload === true }),
     fetchMisAmazonReturns((q) => q.gte("return_request_date", rangeStart).lte("return_request_date", rangeEnd)),
     fetchMisFbaReturns((q) =>
       q.gte("return_date", fbaReturnsWindow.gte).lt("return_date", fbaReturnsWindow.lt)
@@ -192,7 +191,7 @@ export async function loadAmazonSkuPeriodData(opts: {
   }
   if (filledByDay.size) {
     returnCoverageWarnings.push(
-      `ℹ ${[...filledByDay.values()].reduce((t, n) => t + n, 0)} order line(s) missing from the MIS (ERP) amazon_orders feed were taken from the verified daily "AM ord" upload (barm_daily_am_orders): ${[...filledByDay.entries()].sort().map(([d, n]) => `${fmtDot(d)} ${n}`).join(", ")}. An order already in the ERP feed is never added again; once the ERP feed receives these orders the upload copies stop counting.`
+      `ℹ ${[...filledByDay.values()].reduce((t, n) => t + n, 0)} order line(s) missing from the MIS (ERP) amazon_orders feed were taken from the verified daily "AM ord" upload: ${[...filledByDay.entries()].sort().map(([d, n]) => `${fmtDot(d)} ${n}`).join(", ")}. An order already in the ERP feed is never added again; once the ERP feed receives these orders the upload copies stop counting.`
     );
   }
 

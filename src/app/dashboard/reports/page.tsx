@@ -9,6 +9,7 @@ import { exportAnalysisReport } from "@/lib/analysisReportExport";
 import { exportHistoricalAnalysisReport } from "@/lib/historicalAnalysisReportExport";
 import { exportAndSaveAdSpendReport } from "@/lib/adSpendReportSave";
 import { exportWeeklySalesReport } from "@/lib/weeklySalesExport";
+import { resolveHistoricalEndDate } from "@/lib/historicalEndDate";
 import { fetchUploadedDateRange } from "@/lib/amazonReportUpload";
 import { resolveProductName } from "@/lib/categoryMap";
 import * as XLSX from "xlsx-js-style";
@@ -46,9 +47,10 @@ export default function ReportsPage() {
   const handleWeeklyDownload = async () => {
     setWeeklyGenerating(true); setWeeklyMsg(null);
     try {
-      const res = await exportWeeklySalesReport({ endDate: endDate || undefined });
+      const r = await resolveHistoricalEndDate(endDate, "amazon");
+      const res = await exportWeeklySalesReport({ endDate: endDate ? r.endDate : undefined });
       setWeeklyMsg(
-        `Downloaded ${res.filename} (${res.lastWeek.start} to ${res.thisWeek.end}).` +
+        (r.note ? r.note + " " : "") + (r.notes.length ? r.notes.join(" ") + " " : "") + `Downloaded ${res.filename} (${res.lastWeek.start} to ${res.thisWeek.end}).` +
           (res.staleDays > 0 && res.dataThrough
             ? ` ⚠ Orders only go up to ${res.dataThrough}, so "this week" covers just ${Math.max(0, 7 - res.staleDays)} of 7 days and every Growth % reads far more negative than reality. Set the end date to ${res.dataThrough}, or sync/upload newer orders.`
             : "")
@@ -63,8 +65,9 @@ export default function ReportsPage() {
     setHistGenerating(true); setHistMsg(null);
     try {
       // No keySlot: this report is built from the uploaded tables only.
-      const res = await exportHistoricalAnalysisReport({ endDate, account });
-      setHistMsg(`Downloaded ${res.filename} — ${res.skuCount} SKUs${res.unmappedCampaignSpend ? `, ₹${res.unmappedCampaignSpend.toFixed(0)} spend unmapped` : ""}.`);
+      const r = await resolveHistoricalEndDate(endDate, "amazon");
+      const res = await exportHistoricalAnalysisReport({ endDate: r.endDate, account });
+      setHistMsg(`Downloaded ${res.filename} — ${res.skuCount} SKUs${res.unmappedCampaignSpend ? `, ₹${res.unmappedCampaignSpend.toFixed(0)} spend unmapped` : ""}.${r.note ? " " + r.note : ""}`);
     } catch (err) {
       setHistMsg("Failed: " + (err instanceof Error ? err.message : String(err)));
     } finally { setHistGenerating(false); }
