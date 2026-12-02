@@ -31,3 +31,20 @@ Nothing here is merged, deployed or applied to any database. Vercel auto-deploy 
 
 ## Needs approval later (not done)
 Apply migration, create Vault secret `weekly_upload_bot_secret`, allowed closers, seed completion, choose deploy target (Vercel vs mna.b-arm.org), merge to production.
+
+---
+## QA run 2 — 2 Dec 2026 (afternoon)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| V1 | No automatic Vercel deployment for this branch | PASS (as of ~13:45 IST) | GitHub deployments API lists no deployment for 2af3e74 or this ref; newest are for fc93976 (see W1). `vercel.json` guard commit 2af3e74 is in the push. |
+| W1 | Existing deployments of the feature branch | **WARNING** | vercel[bot] created a Preview (05:18Z) and a **Production** deployment (05:22Z) of fc93976 (feature/weekly-4-platforms-20261201 tip, includes the 4 Consolidated Stock commits). Not caused by this branch; contradicts the note that production = 97f15b2. Needs the owner to confirm what production is serving. |
+| W2 | Repository visibility | **WARNING** | github.com/Dhanushgs1/B-arm-Amazon is PUBLIC, so this branch (SQL, table names, docs) is publicly readable. No secrets were found in it. |
+| S1 | Migration + rollback on a Supabase test branch | NOT TESTED — blocked | `create_branch` requires a cost-confirmation id this client cannot obtain (no get_cost/confirm_cost tool); `list_branches` is empty. Local PGlite results (31 pass / 5 fail) still stand. |
+| B1 | Reports with the marker view absent (production DB state) | PASS | Download on the 3012 dev server fails with the named error "Weekly upload completion marker (barm_weekly_reporting_date_v) could not be read…" — no silent fallback. |
+| B2 | Full browser run of 4 platforms | NOT TESTED — blocked | A fresh dev server on :3016 (proxy mode, this branch) needs a Barm sign-in; the password must be entered by the user. |
+| R1 | Amazon Historical report vs raw data (file `Amazon_Historical_Analysis_Report_2026-10-28_to_2026-11-26 (1).xlsx`, 2 Dec 13:25) | PASS | Window label 28-10-2026 to 26-11-2026; embedded AM orders = 10,417 rows, max date 26 Nov; DB amazon_orders (IST day, 28 Oct–26 Nov) = 10,417 rows; report Orders GRAND TOTAL 10,116 = DB sum(quantity) 10,116. |
+| R2 | Meesho / Shopify historical files already in Downloads | INCONCLUSIVE — possible FAIL | Meesho file (13:25) says both windows end 01.12; Shopify file (12:41) ends 02.12, while Amazon/Flipkart end 26 Nov and meesho_barm_ord ends 26 Nov. Code on this branch passes the resolved end date, so these were probably made by an older build — must be regenerated and re-checked (B2). |
+| R3 | Flipkart totals vs fk_orders | NOT TESTED | DB window 28 Oct–26 Nov: 7,717 rows / 7,884 units; the report's own totals need a definition-by-definition mapping first. |
+| G1 | Overall / Forecasting / Stock Purchase Sheet regression | NOT TESTED | Needs signed-in browser. No file of these pages was changed by this branch (diff touches only report pages/exports/API). |
+| E1 | Email Send dry run | NOT TESTED | Needs signed-in browser; no email will be sent without approval. |
