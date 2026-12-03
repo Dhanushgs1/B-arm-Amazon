@@ -14,7 +14,7 @@ import { KPICard } from "@/components/KPICard";
 import { QueryErrorState } from "@/components/QueryErrorState";
 import { exportConsolidatedWorkbook, consolidatedMailFiles, CONSOLIDATED_MAIL_TITLE, weeklyLabel, type ConsolidatedMailKind } from "@/lib/consolidatedStockExport";
 import { fetchConsolidated, uploadGodownWorkbook, uploadRestockWorkbook, type ConsolidatedData } from "@/lib/consolidatedStockUpload";
-import { runningOut, salesDropped, noSales, NO_SALES_MIN_STOCK, RUNNING_OUT_DAYS, CONSOLIDATED_DAYS, type ConsolidatedRow } from "@/lib/consolidatedStock";
+import { runningOut, runDays, salesDropped, noSales, NO_SALES_MIN_STOCK, RUNNING_OUT_DAYS, CONSOLIDATED_DAYS, type ConsolidatedRow } from "@/lib/consolidatedStock";
 import { NOT_LISTED_PRODUCTS, NOT_LISTED_AS_OF } from "@/lib/notListedProducts";
 import { readDaily } from "@/lib/godownAnalyticsData";
 import { analyzeGodown } from "@/lib/godownAnalytics";
@@ -274,7 +274,7 @@ export default function ConsolidatedStockPage() {
         <>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
             <KPICard title="Products" value={int(data.rows.length)} subtitle={data.weekly?.transit.from === "current" ? "From the restock inputs sheet" : "From the godown sheet"} accent="purple" />
-            <KPICard title={`Running out (< ${RUNNING_OUT_DAYS} days)`} value={int(lists.running.length)} subtitle="Current stock ÷ average per day" accent="orange" onClick={() => setView("running")} />
+            <KPICard title={`Running out (< ${RUNNING_OUT_DAYS} days)`} value={int(lists.running.length)} subtitle="(QC final + FC + Packing opening) ÷ average per day" accent="orange" onClick={() => setView("running")} />
             <KPICard title="Sales dropped" value={int(lists.dropped.length)} subtitle="Day 3 > Day 2 > Day 1" accent="pink" onClick={() => setView("dropped")} />
             <KPICard title={`No sales (${CONSOLIDATED_DAYS} days)`} value={int(lists.nosales.length)} subtitle={`Stock ${NO_SALES_MIN_STOCK}+, not discontinued`} accent="cyan" onClick={() => setView("nosales")} />
             <KPICard title="Final qty to restock" value={int(totalRestock)} subtitle="Units, for the next 180 days" accent="green" />
@@ -325,7 +325,8 @@ export default function ConsolidatedStockPage() {
                     <th className="sticky left-0 z-10 bg-[#C5E0B3] px-3 py-2.5 text-left dark:bg-[#2f4a24]">Product</th>
                     {(view === "all" || view === "nosales") && dates.map((d, i) => <th key={d} className={th} title={d}>Day {dates.length - i}<br /><span className="normal-case">{dayLabel(d)}</span></th>)}
                     {view === "dropped" && dates.slice(-3).map((d, i) => <th key={d} className={th}>Day {3 - i}<br /><span className="normal-case">{dayLabel(d)}</span></th>)}
-                    {view === "all" && <th className={th} title="FC Stock sheet: Opening Stock of the latest godown day (added into Current stock)">FC</th>}
+                    {view === "all" && <th className={th} title="FC Stock sheet FBA column (part of Current stock)">FBA</th>}
+                    {view === "running" && <><th className={th} title="QC tab: Final Stock in Warehouse">QC final</th><th className={th} title="FC Stock sheet: Opening Stock of the latest godown day">FC opening</th><th className={th} title="Packing tab: Opening Stock of its latest day">Packing opening</th><th className={th}>Stock (QC + FC + Packing)</th></>}
                     {(view === "all" || view === "running") && <th className={th}>Avg / day</th>}
                     {view === "all" && <><th className={th}>Need 180d</th><th className={th}>Need 90d</th><th className={th}>Need 45d</th></>}
                     <th className={th}>Current stock</th>
@@ -342,7 +343,8 @@ export default function ConsolidatedStockPage() {
                       </td>
                       {(view === "all" || view === "nosales") && r.days.map((v, i) => <td key={i} className={`${td} ${dropCls(r.days, i)} ${!v ? "text-muted-foreground" : ""}`}>{v ?? 0}</td>)}
                       {view === "dropped" && r.days.slice(-3).map((v, i, arr) => <td key={i} className={`${td} ${dropCls(arr, i)} font-bold`}>{v ?? 0}</td>)}
-                      {view === "all" && <td className={td}>{int(r.fcStock)}</td>}
+                      {view === "all" && <td className={td}>{int(r.fbaStock)}</td>}
+                      {view === "running" && <><td className={td}>{int(r.qcFinalStock)}</td><td className={td}>{int(r.fcStock)}</td><td className={td}>{int(r.packingOpeningStock)}</td><td className={`${td} font-bold`}>{int(r.runOutStock)}</td></>}
                       {(view === "all" || view === "running") && <td className={td}>{dec(r.avgPerDay)}</td>}
                       {view === "all" && <><td className={td}>{int(r.need180)}</td><td className={td}>{int(r.need90)}</td><td className={td}>{int(r.need45)}</td></>}
                       <td className={`${td} font-bold`}>{int(r.currentStock)}</td>
@@ -357,7 +359,7 @@ export default function ConsolidatedStockPage() {
                         <td className={`${td} font-bold text-indigo-700 dark:text-indigo-300`}>{int(r.finalQtyToRestock)}</td>
                         <td className={td} title="Components Sheet: Σ qty per unit × RFQ of each product it goes into, less its stock">{int(r.comboQty)}</td>
                       </>}
-                      {(view === "all" || view === "running") && <td className="px-2.5 py-2 text-right">{coverChip(r.daysOfStock)}</td>}
+                      {(view === "all" || view === "running") && <td className="px-2.5 py-2 text-right">{coverChip(view === "running" ? runDays(r) ?? null : r.daysOfStock)}</td>}
                     </tr>
                   ))}
                   {!shown.length && <tr><td colSpan={30} className="px-3 py-10 text-center text-muted-foreground">No products in this list.</td></tr>}
@@ -370,7 +372,7 @@ export default function ConsolidatedStockPage() {
           <p className="flex gap-1.5 text-[11px] leading-relaxed text-muted-foreground">
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>
-              Current stock = inbound shipped + unfulfillable + final stock in warehouse + QC godown + packing godown (from the latest Current stock sheet uploaded on or before the date, else the godown FC Stock sheet) + FC (the FC Stock sheet's Opening Stock of the latest day).
+              Current stock = final stock in warehouse + QC godown + packing godown + FBA (all from the godown FC Stock sheet). Running out of stock uses QC tab final stock + FC opening + packing opening only.
               Day columns = Stock Out per day (godown FC Stock sheet + FBA sales from the FBA tab). Average = last {CONSOLIDATED_DAYS} days ÷ {CONSOLIDATED_DAYS}. Qty to restock = 180-day need − (current + in transit + order placed);
               final qty = the larger of that and the purchase-sheet qty (Suggested RFQ from the last uploaded Stock Purchase Sheet, else the week&apos;s Monday snapshot), never below 0. Combo stock to buy is 0 for every product for now. Runs out in = current stock ÷ average per day.
             </span>

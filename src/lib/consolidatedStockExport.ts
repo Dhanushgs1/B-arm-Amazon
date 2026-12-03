@@ -4,7 +4,7 @@
 // days in light red with dark red text (the client's conditional formats, applied as fixed colours).
 
 import * as XS from "xlsx-js-style";
-import { runningOut, salesDropped, noSales, NO_SALES_MIN_STOCK, RUNNING_OUT_DAYS, CONSOLIDATED_DAYS, type ConsolidatedRow } from "./consolidatedStock.ts";
+import { runningOut, runDays, salesDropped, noSales, NO_SALES_MIN_STOCK, RUNNING_OUT_DAYS, CONSOLIDATED_DAYS, type ConsolidatedRow } from "./consolidatedStock.ts";
 import { NOT_LISTED_PRODUCTS } from "./notListedProducts.ts";
 import type { Coverage, ProductAnalytics } from "./godownAnalytics.ts";
 import type { MailCell, MailTable } from "./consolidatedMailHtml.ts";
@@ -105,7 +105,7 @@ export function buildConsolidatedWorkbook(data: ConsolidatedExportData) {
   const [cAvg, c180, cCur, , cOrd, cQty, cBuy] = [nd + 1, nd + 2, nd + 6, nd + 7, nd + 8, nd + 9, nd + 10].map(C);
   XLSX.utils.book_append_sheet(wb, sheet([
     [H("Product"), ...dayHdr.map(H), H("Average shipping per day"), H("Stock needed for next 180 days"), H("Stock needed for next 90 days"),
-      H("Stock needed for next 45 days"), H("FC"), H("Current stock"), H("Stock Intransit"), H("Order placed"), H("Quantity to be restocked"),
+      H("Stock needed for next 45 days"), H("FBA"), H("Current stock"), H("Stock Intransit"), H("Order placed"), H("Quantity to be restocked"),
       H("Stock purchase sheet Qty to be restocked"), H("Final Qty to be restocked"), H("Stock to be purchased for Combo products"),
       H("Stock running out of stock in (days)")],
     ...data.rows.map((r, i) => {
@@ -113,7 +113,7 @@ export function buildConsolidatedWorkbook(data: ConsolidatedExportData) {
       return [s(r.product), ...dayCells(r.days),
         f(`SUM(B${x}:${C(nd)}${x})/${CONSOLIDATED_DAYS}`, r.avgPerDay, "0.0"),
         f(`${cAvg}${x}*180`, r.need180, "0.0"), f(`${cAvg}${x}*90`, r.need90, "0.0"), f(`${cAvg}${x}*45`, r.need45, "0.0"),
-        n(r.fcStock ?? 0), n(r.currentStock ?? 0), n(r.stockIntransit ?? 0), n(r.orderPlaced ?? 0),
+        n(r.fbaStock ?? 0), n(r.currentStock ?? 0), n(r.stockIntransit ?? 0), n(r.orderPlaced ?? 0),
         f(`${c180}${x}-SUM(${cCur}${x}:${cOrd}${x})`, r.qtyToRestock),
         n(r.purchaseQty ?? 0, "0.00"),
         f(`MAX(${cQty}${x},${cBuy}${x},0)`, r.finalQtyToRestock, "0.00"),
@@ -140,10 +140,12 @@ export function buildConsolidatedWorkbook(data: ConsolidatedExportData) {
   setLayout(wb, "Sales dropped products", { freeze: true, filter: tableRef(5, salesDropped(data.rows).length) });
 
   XLSX.utils.book_append_sheet(wb, sheet([
-    [H("Product"), H("Current stock"), H("Stock running out of stock in (days)")],
-    ...runningOut(data.rows).map((r) => [s(r.product), n(r.currentStock), coverCell(r.daysOfStock)]),
-  ], [58, 14, 22]), "Products running out of stock");
-  setLayout(wb, "Products running out of stock", { freeze: true, filter: tableRef(3, runningOut(data.rows).length) });
+    [H("Product"), H("QC Final warehouse stock"), H("FC opening stock"), H("Packing opening stock"), H("Stock (QC + FC + Packing)"), H("Stock running out of stock in (days)")],
+    ...runningOut(data.rows).map((r) => [
+      s(r.product), n(r.qcFinalStock ?? 0), n(r.fcStock ?? 0), n(r.packingOpeningStock ?? 0), n(r.runOutStock ?? r.currentStock), coverCell(runDays(r)),
+    ]),
+  ], [58, 16, 14, 16, 18, 22]), "Products running out of stock");
+  setLayout(wb, "Products running out of stock", { freeze: true, filter: tableRef(6, runningOut(data.rows).length) });
 
   XLSX.utils.book_append_sheet(wb, sheet([
     [H("Product Name"), H("Quantity")],
@@ -274,7 +276,7 @@ function summarySheet(data: ConsolidatedExportData, finalCol: string, statusCol:
   // product lists side by side, under the figures
   const top = lines.length + 4;
   const lists: { title: string; items: [string, string | number][] }[] = [
-    { title: "Running out (days left)", items: runningOut(rows).map((r) => [r.product, r.daysOfStock === null ? "" : Math.round(r.daysOfStock)]) },
+    { title: "Running out (days left)", items: runningOut(rows).map((r) => [r.product, runDays(r) === null ? "" : Math.round(runDays(r) as number)]) },
   ];
   if (statusCol) lists.push(
     { title: "Growing / spike (growth %)", items: a.filter((p) => p.status === "GROWING" || p.status === "SPIKE").sort((x, y) => (y.growthPct ?? Infinity) - (x.growthPct ?? Infinity)).map((p) => [p.product, p.growthPct === null ? "new" : `+${Math.round(p.growthPct)}%`]) },
@@ -365,7 +367,7 @@ function pickSheets(wb: XS.WorkBook, names: string[]): XS.WorkBook {
 
 // Columns of the Consolidated sheet shown in its mail body: the full sheet is ~24 columns, too wide for a
 // mail, so the body keeps the decision columns and the attachment carries the rest.
-const CONSOLIDATED_MAIL_COLS = ["Product", "Average shipping per day", "FC", "Current stock", "Stock Intransit", "Order placed",
+const CONSOLIDATED_MAIL_COLS = ["Product", "Average shipping per day", "FBA", "Current stock", "Stock Intransit", "Order placed",
   "Final Qty to be restocked", "Stock running out of stock in (days)"];
 
 /** One sheet as a mail table: shown text plus the sheet's fill / font colours; `cols` picks columns by header. */

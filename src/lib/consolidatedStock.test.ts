@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseGodownSheet, parseNotRestockedStock, buildConsolidated, componentNeeds, mondayOf, istToday, weeklyInputs, runningOut, salesDropped, noSales, blockDate, parseRestockRows, restockSources, mergeRestockRows, withUploadedRfq, matchUploadedRfq, matchRestockRows, dateFromFileName, withExtraProducts, onlyRestockProducts } from "./consolidatedStock.ts";
+import { parseGodownSheet, parseNotRestockedStock, buildConsolidated, componentNeeds, mondayOf, istToday, weeklyInputs, runningOut, salesDropped, noSales, blockDate, parseRestockRows, restockSources, mergeRestockRows, withUploadedRfq, matchUploadedRfq, matchRestockRows, dateFromFileName, withExtraProducts, onlyRestockProducts, parseRunOutParts, isQcTab } from "./consolidatedStock.ts";
 
 // Shape of the godown "FC Stock sheet": A Products, D master product, named stock columns, then
 // "Stock as on" blocks of Opening | Stock IN | Stock Out | Closing.
@@ -24,7 +24,7 @@ test("current stock and daily shipped are summed over a product's listing rows",
   ], [["Product Name"], ["Old thing"]]);
   assert.equal(p.snapshotDate, "2026-08-26");
   assert.equal(p.products.length, 1);
-  assert.equal(p.products[0].currentStock, 928);
+  assert.equal(p.products[0].currentStock, 922); // final stock + QC + packing (+ FBA); inbound / unfulfillable no longer count
   assert.equal(p.products[0].skuRows, 2);
   const d26 = p.daily.find((d) => d.date === "2026-08-26")!;
   assert.equal(d26.stockOut, 32);
@@ -294,13 +294,13 @@ test("Not restocked Products tab: stock per master product, #N/A as 0, missing c
     row("RMT heading", null, null, null, 9),
   ] as never);
   assert.deepEqual(warnings, []);
-  assert.deepEqual(products.map((p) => [p.product, p.currentStock, p.skuRows]), [["Nail cleaning device", 2, 2], ["Wearable lactation massager (Grey)", 5, 1]]);
+  assert.deepEqual(products.map((p) => [p.product, p.currentStock, p.skuRows]), [["Nail cleaning device", 2, 2], ["Wearable lactation massager (Grey)", 3, 1]]);
   assert.deepEqual(parseNotRestockedStock([]).products, []);
   assert.match(parseNotRestockedStock([["Products"], [null, null, "MASTER NAME"]] as never).warnings[0], /not found/);
   // On the sheet it adds to the FC Stock sheet's stock for the same product (merge sums by name).
   const { mergeGodownProducts } = await import("./godownProductAliases.ts");
   const fc = { product: "Wearable Lactation Massager-Grey", currentStock: 68, inboundShipped: 0, unfulfillable: 0, warehouse: 68, qcGodown: 0, packingGodown: 0, skuRows: 2, discontinued: false };
-  assert.deepEqual(mergeGodownProducts([fc, ...products]).map((p) => [p.product, p.currentStock]), [["Wearable Lactation Massager-Grey", 73], ["Nail cleaning device", 2]]);
+  assert.deepEqual(mergeGodownProducts([fc, ...products]).map((p) => [p.product, p.currentStock]), [["Wearable Lactation Massager-Grey", 71], ["Nail cleaning device", 2]]);
 });
 
 test("purchase sheet qty (user, 2026-10-22): the last uploaded Stock Purchase Sheet wins over the snapshot, whatever its date", () => {
@@ -398,15 +398,38 @@ test("FBA tab: each day's FBA Stock Out is added to the FC sheet's Stock Out, on
   assert.equal(parseGodownSheet([head, sub, fc]).daily.find((d) => d.date === "2026-11-24")!.stockOut, 16);
 });
 
-test("current stock includes FC = Opening Stock of the latest day", () => {
-  const products = [{ product: "Gluco", currentStock: 100, inboundShipped: 0, unfulfillable: 0, warehouse: 100, qcGodown: 0, packingGodown: 0, skuRows: 1, discontinued: false }];
-  const daily = [
-    { date: "2026-11-23", product: "Gluco", stockOut: 10, opening: 120 },
-    { date: "2026-11-24", product: "Gluco", stockOut: 20, opening: 110 },
+test("current stock excludes FC; Running out uses QC final + FC opening + Packing opening only", () => {
+  const products = [
+    { product: "Gluco", currentStock: 100, inboundShipped: 0, unfulfillable: 0, warehouse: 90, qcGodown: 0, packingGodown: 0, fba: 10, qcFinal: 30, packingOpening: 20, skuRows: 1, discontinued: false },
+    { product: "Old", currentStock: 100, inboundShipped: 0, unfulfillable: 0, warehouse: 100, qcGodown: 0, packingGodown: 0, skuRows: 1, discontinued: false },
   ];
-  const r = buildConsolidated(products, daily).rows[0];
-  assert.equal(r.fcStock, 110);
-  assert.equal(r.currentStock, 210);
-  assert.equal(r.daysOfStock, 210 / 3); // average = 30 shipped ÷ 10 days
-  assert.equal(buildConsolidated(products, [{ date: "2026-11-24", product: "Gluco", stockOut: 20 }]).rows[0].currentStock, 100); // no opening data = no FC
+  const daily = ["Gluco", "Old"].flatMap((product) => [
+    { date: "2026-11-23", product, stockOut: 10, opening: 120 },
+    { date: "2026-11-24", product, stockOut: 20, opening: 110 },
+  ]);
+  const [g, old] = buildConsolidated(products, daily).rows;
+  assert.equal(g.currentStock, 100); // FC opening is NOT added
+  assert.equal(g.fbaStock, 10);
+  assert.equal(g.fcStock, 110);
+  assert.equal(g.runOutStock, 30 + 110 + 20);
+  assert.equal(g.runOutDays, 160 / 3); // average = 30 shipped ÷ 10 days
+  assert.equal(g.daysOfStock, 100 / 3); // the Consolidated sheet's own column is still current ÷ average
+  assert.equal(old.runOutStock, 100); // upload without the QC / Packing tabs: falls back to current stock
+  assert.deepEqual(runningOut([g, old], 40).map((r) => r.product), ["Old", "Gluco"].filter((x) => x === "Old" || 160 / 3 < 40));
+  assert.deepEqual(runningOut([g, old], 60).map((r) => r.product), ["Old", "Gluco"]);
+});
+
+test("FBA column and the QC / Packing tabs are read", () => {
+  const head = [" ", "Master Data", "", "FBA", "Inbound shipped", "unfulfillable", "Final Stock in Warehouse", "QC Godown stock sheet", "Packing godown stock sheet", "FBA", "Stock as on 24.11.2026", null, null, null];
+  const sub = [null, "Master Data", null, null, null, null, null, null, null, "QTY", "Opening Stock", "Stock IN", "Stock Out", "Closing Stock"];
+  const p = parseGodownSheet([head, sub, ["a", "Gluco", "S", "FBA", 99, 99, 50, 5, 7, 12, 40, 0, 3, 37]]);
+  assert.equal(p.products[0].fba, 12);
+  assert.equal(p.products[0].currentStock, 50 + 5 + 7 + 12);
+  const qc = [["PRODUCTS", "Product Master (live)", null, "Final Stock in Warehouse", "QC Passed"], ["Product Name", "Master SKU", null, "final Stock today"], ["Gluco ", "S", null, 6], ["Other", "O", null, 1]];
+  const pack = [[null, "Product Master (live)", null, null, "25.11.2026", null, null, null, "24.11.2026"], ["Product Name", "Master SKU", null, "y", "Opening Stock", "x", "x", "x", "Opening Stock"], ["gluco", "S", null, 0, 8, 0, 0, 0, 4]];
+  assert.equal(isQcTab(qc as never), true);
+  assert.equal(isQcTab(pack as never), false);
+  const parts = parseRunOutParts(qc as never, pack as never);
+  assert.deepEqual(parts.get("gluco"), { qcFinal: 6, packingOpening: 8 }); // the latest dated block (25.11)
+  assert.deepEqual(parts.get("other"), { qcFinal: 1 });
 });

@@ -52,6 +52,12 @@ export interface GodownProduct {
   warehouse: number;
   qcGodown: number;
   packingGodown: number;
+  /** FC Stock sheet "FBA" column (user, 2026-12-03): Amazon FBA stock, part of current stock. */
+  fba?: number;
+  /** Running-out stock parts (user, 2026-12-03): QC tab "Final Stock in Warehouse" and Packing tab
+   *  "Opening Stock" of its latest day. undefined = the upload had none (older uploads). */
+  qcFinal?: number;
+  packingOpening?: number;
   skuRows: number;
   discontinued: boolean;
 }
@@ -88,7 +94,12 @@ export interface ConsolidatedRow {
   need90: number;
   need45: number;
   currentStock: number;
-  fcStock?: number | null; // "FC": the FC Stock sheet's Opening Stock of the latest godown day, already inside currentStock (null = no data)
+  fcStock?: number | null; // "FC": the FC Stock sheet's Opening Stock of the latest godown day (null = no data); part of runOutStock, not of currentStock
+  fbaStock?: number;       // the FC Stock sheet's FBA column, already inside currentStock
+  qcFinalStock?: number;   // QC tab Final Stock in Warehouse (part of runOutStock)
+  packingOpeningStock?: number; // Packing tab latest Opening Stock (part of runOutStock)
+  runOutStock?: number;    // Products running out sheet (user, 2026-12-03): QC final + FC opening + Packing opening
+  runOutDays?: number | null; // runOutStock ÷ average per day; null = not selling
   stockIntransit: number | null;
   orderPlaced: number | null;
   qtyToRestock: number;
@@ -125,7 +136,7 @@ export function parseNotRestockedStock(rows: Cell[][]): { products: GodownProduc
     inbound: find(/^inbound( shipped)?$/), unfulfillable: find(/^unfulfillable$/), warehouse: find(/^final stock in warehouse$/),
     qc: find(/^qc godown stock sheet$/), packing: find(/^packing godown stock sheet$/),
   };
-  const missing = [...(masterCol < 0 ? ["MASTER NAME"] : []), ...Object.entries(cols).filter(([, i]) => i < 0).map(([k]) => k)];
+  const missing = [...(masterCol < 0 ? ["MASTER NAME"] : []), ...Object.entries(cols).filter(([k, i]) => i < 0 && k !== "inbound" && k !== "unfulfillable").map(([k]) => k)];
   if (missing.length) return { products: [], warnings: [`"Not restocked Products" tab skipped: column ${missing.join(", ")} not found.`] };
   const by = new Map<string, GodownProduct>();
   for (const r of rows.slice(2)) {
@@ -135,7 +146,7 @@ export function parseNotRestockedStock(rows: Cell[][]): { products: GodownProduc
     const p = by.get(key) ?? { product: name, currentStock: 0, inboundShipped: 0, unfulfillable: 0, warehouse: 0, qcGodown: 0, packingGodown: 0, skuRows: 0, discontinued: false };
     p.inboundShipped += num(r[cols.inbound]); p.unfulfillable += num(r[cols.unfulfillable]); p.warehouse += num(r[cols.warehouse]);
     p.qcGodown += num(r[cols.qc]); p.packingGodown += num(r[cols.packing]);
-    p.currentStock = p.inboundShipped + p.unfulfillable + p.warehouse + p.qcGodown + p.packingGodown;
+    p.currentStock = p.warehouse + p.qcGodown + p.packingGodown;
     p.skuRows++;
     by.set(key, p);
   }
@@ -184,6 +195,9 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
     throw new Error('This does not look like the godown "FC Stock sheet" — expected "Products" in A1 or "Master Data" in B1.');
   }
   const find = (re: RegExp) => head.findIndex((h) => re.test(label(h)));
+  // "FBA" is also a marker text in a data column; the quantity column is the one whose sub-header says QTY (else the last one)
+  const fbaCols = head.map((h, i) => (label(h) === "fba" ? i : -1)).filter((i) => i >= 0);
+  const fbaCol = fbaCols.find((i) => label((rows[1] ?? [])[i]) === "qty") ?? fbaCols[fbaCols.length - 1] ?? -1;
   const cols = {
     inboundShipped: find(/^inbound shipped$/),
     unfulfillable: find(/^unfulfillable$/),
@@ -191,7 +205,7 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
     qc: find(/^qc godown stock sheet$/),
     packing: find(/^packing godown stock sheet$/),
   };
-  for (const [k, i] of Object.entries(cols)) if (i < 0) throw new Error(`Column "${k}" not found in the FC Stock sheet header.`);
+  for (const [k, i] of Object.entries(cols)) if (i < 0 && k !== "inboundShipped" && k !== "unfulfillable") throw new Error(`Column "${k}" not found in the FC Stock sheet header.`);
   const blocks: Block[] = [];
   head.forEach((h, c) => { const d = blockDate(h); if (d) blocks.push({ date: d, col: c, ...blockLayout(rows[1] ?? [], c, head) }); });
   if (!blocks.length) throw new Error('No "Stock as on DD.MM.YYYY" columns found in the FC Stock sheet.');
@@ -217,7 +231,7 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
     const key = productKey(name);
     if (!key || key === "0") continue; // section headings / rows with no master product
     const p = byProduct.get(key) ?? {
-      product: name, currentStock: 0, inboundShipped: 0, unfulfillable: 0, warehouse: 0, qcGodown: 0, packingGodown: 0,
+      product: name, currentStock: 0, inboundShipped: 0, unfulfillable: 0, warehouse: 0, qcGodown: 0, packingGodown: 0, fba: 0,
       skuRows: 0, discontinued: discontinued.has(key),
     };
     p.inboundShipped += num(r[cols.inboundShipped]);
@@ -225,7 +239,9 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
     p.warehouse += num(r[cols.warehouse]);
     p.qcGodown += num(r[cols.qc]);
     p.packingGodown += num(r[cols.packing]);
-    p.currentStock = p.inboundShipped + p.unfulfillable + p.warehouse + p.qcGodown + p.packingGodown;
+    p.fba = (p.fba ?? 0) + (fbaCol >= 0 ? num(r[fbaCol]) : 0);
+    // Current stock (user, 2026-12-03) = Final Stock in Warehouse + QC godown + Packing godown + FBA
+    p.currentStock = p.warehouse + p.qcGodown + p.packingGodown + p.fba;
     p.skuRows++;
     byProduct.set(key, p);
     for (const b of kept) {
@@ -251,6 +267,39 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
   if (!byProduct.size) warnings.push("No product rows found (master product name column is empty).");
   return { snapshotDate, products: [...byProduct.values()], daily: [...daily.values()], warnings };
 }
+
+/** Running-out stock parts (user, 2026-12-03), per product key:
+ *  qcFinal        the QC tab's (headed "Product Master (live)" with a "QC Passed" column, usually
+ *                 "Sheet1") "Final Stock in Warehouse" column;
+ *  packingOpening the "Packing Godown stock sheet" tab's "Opening Stock" of its latest dated block.
+ *  The FC part (the FC Stock sheet's Opening Stock) already comes from the godown daily rows. A product
+ *  on neither tab is absent (counts 0). */
+export function parseRunOutParts(qcRows: Cell[][], packingRows: Cell[][], warnings: string[] = []): Map<string, { qcFinal?: number; packingOpening?: number }> {
+  const out = new Map<string, { qcFinal?: number; packingOpening?: number }>();
+  const put = (key: string, k: "qcFinal" | "packingOpening", v: number) => { const o = out.get(key) ?? {}; o[k] = (o[k] ?? 0) + v; out.set(key, o); };
+  if (qcRows.length) {
+    const col = (qcRows[0] ?? []).findIndex((h) => label(h) === "final stock in warehouse");
+    if (col < 0) warnings.push('QC tab skipped: no "Final Stock in Warehouse" column.');
+    else for (const r of qcRows.slice(2)) { const k = productKey(r[0]); if (k && k !== "0") put(k, "qcFinal", num(r[col])); }
+  }
+  if (packingRows.length) {
+    const head = packingRows[0] ?? [], sub = packingRows[1] ?? [];
+    let found: { iso: string; col: number } | null = null;
+    head.forEach((h, c) => {
+      const m = String(h ?? "").trim().match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+      if (!m || label(sub[c]) !== "opening stock") return;
+      const iso = `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+      if (!found || iso > found.iso) found = { iso, col: c };
+    });
+    const f = found as { iso: string; col: number } | null;
+    if (!f) warnings.push('Packing tab skipped: no dated "Opening Stock" block found.');
+    else for (const r of packingRows.slice(2)) { const k = productKey(r[0]); if (k && k !== "0") put(k, "packingOpening", num(r[f.col])); }
+  }
+  return out;
+}
+
+/** The QC tab of the godown workbook: the one headed "Product Master (live)" with a "QC Passed" column (named "Sheet1"). */
+export const isQcTab = (rows: Cell[][]) => (rows[0] ?? []).some((h) => label(h) === "product master (live)") && (rows[0] ?? []).some((h) => label(h) === "qc passed");
 
 /** FBA tab → units shipped per `date|productKey`, for the given dates only. Master product = the column headed
  *  "Master Data" (C); blocks are read like the FC Stock sheet's (header row 1, sub-header row 2, data from row 3). */
@@ -513,14 +562,18 @@ export function buildConsolidated(
     const intransit = inp?.stockIntransit ?? null;
     const ordered = inp?.orderPlaced ?? null;
     const fc = dates.length ? opening.get(`${dates[dates.length - 1]}|${key}`) ?? null : null;
-    // Current stock (user, 2026-12-02) = inbound shipped + unfulfillable + final stock + QC + packing + FC
-    const stock = p.currentStock + (fc ?? 0);
+    // Current stock (user, 2026-12-03) = final stock in warehouse + QC godown + packing godown + FBA
+    const stock = p.currentStock;
+    // Products running out (user, 2026-12-03): QC tab final stock + FC opening + Packing opening only;
+    // an upload without those tabs falls back to current stock
+    const hasParts = p.qcFinal !== undefined || p.packingOpening !== undefined;
+    const runOutStock = hasParts ? (p.qcFinal ?? 0) + (fc ?? 0) + (p.packingOpening ?? 0) : stock;
     const need180 = avg * 180;
     const qty = need180 - (stock + (intransit ?? 0) + (ordered ?? 0));
     const purchase = inp?.purchaseQty ?? null;
     return {
       product: p.product, days, avgPerDay: avg, need180, need90: avg * 90, need45: avg * 45,
-      currentStock: stock, fcStock: fc, stockIntransit: intransit, orderPlaced: ordered,
+      currentStock: stock, fcStock: fc, fbaStock: p.fba ?? 0, qcFinalStock: p.qcFinal ?? 0, packingOpeningStock: p.packingOpening ?? 0, runOutStock, runOutDays: avg > 0 ? runOutStock / avg : null, stockIntransit: intransit, orderPlaced: ordered,
       qtyToRestock: qty, purchaseQty: purchase, finalQtyToRestock: Math.max(qty, purchase ?? 0, 0), comboQty: SHOW_COMBO_QTY ? comboBy.get(key) ?? null : 0,
       peakQty: peak.get(key)?.qty ?? null, peakDate: peak.get(key)?.date ?? null,
       daysOfStock: avg > 0 ? stock / avg : null, discontinued: p.discontinued,
@@ -530,8 +583,9 @@ export function buildConsolidated(
 }
 
 /** Selling, and the stock lasts under RUNNING_OUT_DAYS days. Soonest first. */
+export const runDays = (r: ConsolidatedRow) => (r.runOutDays !== undefined ? r.runOutDays : r.daysOfStock);
 export const runningOut = (rows: ConsolidatedRow[], limit = RUNNING_OUT_DAYS) =>
-  rows.filter((r) => r.daysOfStock !== null && r.daysOfStock < limit).sort((a, b) => (a.daysOfStock as number) - (b.daysOfStock as number));
+  rows.filter((r) => runDays(r) !== null && (runDays(r) as number) < limit).sort((a, b) => (runDays(a) as number) - (runDays(b) as number));
 
 /** Shipped less each day for the last 3 days: DAY 3 > DAY 2 > DAY 1. */
 export const salesDropped = (rows: ConsolidatedRow[]) =>

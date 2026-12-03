@@ -18,7 +18,7 @@ import { fetchAllRows } from "@/lib/amazonReportShared";
 import { checkStockMapping, keptGodownName, mergeGodownDaily, mergeGodownProducts, type StockMappingIssue } from "@/lib/godownProductAliases";
 import { chunk } from "@/lib/amazonOrderUploadRules";
 import {
-  parseGodownSheet, parseNotRestockedStock, buildConsolidated, weeklyInputs, mondayOf, istToday, parseRestockRows, restockSources, matchRestockRows, matchUploadedRfq, dateFromFileName, onlyRestockProducts, productKey, CONSOLIDATED_DAYS,
+  parseGodownSheet, parseNotRestockedStock, parseRunOutParts, isQcTab, buildConsolidated, weeklyInputs, mondayOf, istToday, parseRestockRows, restockSources, matchRestockRows, matchUploadedRfq, dateFromFileName, onlyRestockProducts, productKey, CONSOLIDATED_DAYS,
   type GodownProduct, type RfqMatchIssue, type ConsolidatedRow, type ComponentNeed, type WeeklyRfqRow, type WeeklyComponentRow,
 } from "@/lib/consolidatedStock";
 
@@ -55,11 +55,21 @@ export async function uploadGodownWorkbook(file: File) {
   if (!fc) throw new Error('No "FC Stock sheet" tab in this file — upload the Combined godown stock sheet.');
   const parsed = parseGodownSheet(rowsOf(fc), rowsOf(findSheet(wb, /^discontinued products$/i)), 31, rowsOf(findSheet(wb, /^fba$/i)));
   const now = new Date().toISOString();
-  await upsert("barm_godown_stock", parsed.products.map((p) => ({
-    snapshot_date: parsed.snapshotDate, product: p.product, current_stock: p.currentStock, inbound_shipped: p.inboundShipped,
-    unfulfillable: p.unfulfillable, warehouse: p.warehouse, qc_godown: p.qcGodown, packing_godown: p.packingGodown,
-    sku_rows: p.skuRows, discontinued: p.discontinued, uploaded_at: now,
-  })), "snapshot_date,product");
+  // Products running out (user, 2026-12-03): QC tab final stock + Packing tab latest opening, kept per product
+  const qcSheet = wb.SheetNames.map((n) => rowsOf(wb.Sheets[n])).find((r) => isQcTab(r));
+  const packingSheet = findSheet(wb, /^packing godown stock sheet$/i);
+  const runOut = parseRunOutParts(qcSheet ?? [], rowsOf(packingSheet), parsed.warnings);
+  if (!qcSheet) parsed.warnings.push('No QC tab (headed "Product Master (live)" with "QC Passed") found: Products running out has no QC final stock.');
+  if (!packingSheet) parsed.warnings.push('No "Packing Godown stock sheet" tab found: Products running out has no Packing opening stock.');
+  await upsert("barm_godown_stock", parsed.products.map((p) => {
+    const ro = runOut.get(productKey(p.product));
+    return {
+      snapshot_date: parsed.snapshotDate, product: p.product, current_stock: p.currentStock, inbound_shipped: p.inboundShipped,
+      unfulfillable: p.unfulfillable, warehouse: p.warehouse, qc_godown: p.qcGodown, packing_godown: p.packingGodown,
+      fba: p.fba ?? 0, qc_final: ro?.qcFinal ?? 0, packing_opening: ro?.packingOpening ?? 0,
+      sku_rows: p.skuRows, discontinued: p.discontinued, uploaded_at: now,
+    };
+  }), "snapshot_date,product");
   await upsert("barm_godown_daily", parsed.daily.map((d) => ({
     stock_date: d.date, product: d.product, opening: d.opening, stock_in: d.stockIn, stock_out: d.stockOut, closing: d.closing, uploaded_at: now,
   })), "stock_date,product");
@@ -282,17 +292,27 @@ export async function fetchConsolidated(asOf?: string): Promise<ConsolidatedData
     fetchRestockInputs(asOf ?? istToday()),
   ]);
   // FC Stock sheet rows plus the "Not restocked Products" tab's stock (summed per product by the merge)
-  const stock = [...fcStock, ...notRestocked.map((r) => ({ ...r, inbound_shipped: 0, unfulfillable: 0, warehouse: Number(r.current_stock) || 0, qc_godown: 0, packing_godown: 0, sku_rows: 0, discontinued: false }))];
-  const rawStock = stock.map((s) => ({ product: String(s.product), currentStock: Number(s.current_stock) || 0 }));
+  // Current stock (user, 2026-12-03) = Final Stock in Warehouse + QC godown + Packing godown + FBA, worked out here from the
+  // stored columns (so older uploads, which have no fba, follow the same rule). The "Not restocked Products" tab counts the same
+  // way, without FBA, and has no running-out parts.
+  const stock = [
+    ...fcStock.map((s) => ({ ...s, fba: Number(s.fba) || 0, hasParts: s.qc_final !== null && s.qc_final !== undefined })),
+    ...notRestocked.map((r) => ({ ...r, inbound_shipped: 0, unfulfillable: 0, fba: 0, qc_final: null, packing_opening: null, sku_rows: 0, discontinued: false, hasParts: false })),
+  ];
+  const own = (s: (typeof stock)[number]) => (Number(s.warehouse) || 0) + (Number(s.qc_godown) || 0) + (Number(s.packing_godown) || 0) + (Number(s.fba) || 0);
+  const rawStock = stock.map((s) => ({ product: String(s.product), currentStock: own(s) }));
   const godown = mergeGodownProducts(stock.map((s) => ({
-    product: s.product, currentStock: Number(s.current_stock) || 0, inboundShipped: Number(s.inbound_shipped) || 0,
+    product: s.product, currentStock: own(s), inboundShipped: Number(s.inbound_shipped) || 0,
     unfulfillable: Number(s.unfulfillable) || 0, warehouse: Number(s.warehouse) || 0, qcGodown: Number(s.qc_godown) || 0,
-    packingGodown: Number(s.packing_godown) || 0, skuRows: Number(s.sku_rows) || 0, discontinued: !!s.discontinued,
+    packingGodown: Number(s.packing_godown) || 0, fba: Number(s.fba) || 0,
+    ...(s.hasParts ? { qcFinal: Number(s.qc_final) || 0, packingOpening: Number(s.packing_opening) || 0 } : {}),
+    skuRows: Number(s.sku_rows) || 0, discontinued: !!s.discontinued,
   })));
   // A Current stock sheet decides which products are listed; without one, every godown product is.
   const listed: GodownProduct[] = live.restockNames ? onlyRestockProducts(godown, live.restockNames) : godown;
-  // the Current stock sheet's own stock total replaces the godown total for the products it covers
-  const products = listed.map((p) => (live.sheetStock.has(productKey(p.product)) ? { ...p, currentStock: live.sheetStock.get(productKey(p.product))! } : p));
+  // Current stock comes only from the godown FC Stock sheet columns (user, 2026-12-03); the Current stock
+  // sheet's own total (which includes inbound shipped + unfulfillable) no longer overrides it.
+  const products = listed;
   const { dates, rows } = buildConsolidated(
     products,
     // renamed products (src/lib/godownProductAliases.ts) count under their current name; a duplicate copy's

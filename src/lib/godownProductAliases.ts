@@ -77,7 +77,7 @@ const key = (s: string) => lower(clean(s));
  *  carries "Teething Tube Combo (Green Red Yellow)" and "IR Thermometer GP-100" only under the copy
  *  name, and dropping them showed 0 stock (user, 2026-10-16). The first row's spelling wins when two
  *  rows share a name. */
-export function mergeGodownProducts<T extends { product: string; currentStock: number; inboundShipped: number; unfulfillable: number; warehouse: number; qcGodown: number; packingGodown: number; skuRows: number; discontinued: boolean }>(rows: T[]): T[] {
+export function mergeGodownProducts<T extends { product: string; currentStock: number; inboundShipped: number; unfulfillable: number; warehouse: number; qcGodown: number; packingGodown: number; fba?: number; qcFinal?: number; packingOpening?: number; skuRows: number; discontinued: boolean }>(rows: T[]): T[] {
   const originals = new Set(rows.filter((r) => !isGodownDuplicate(r.product)).map((r) => key(currentGodownName(r.product))));
   const by = new Map<string, T>();
   for (const r of rows) {
@@ -88,6 +88,9 @@ export function mergeGodownProducts<T extends { product: string; currentStock: n
     if (!p) { by.set(k, { ...r, product: name }); continue; }
     p.currentStock += r.currentStock; p.inboundShipped += r.inboundShipped; p.unfulfillable += r.unfulfillable;
     p.warehouse += r.warehouse; p.qcGodown += r.qcGodown; p.packingGodown += r.packingGodown;
+    p.fba = (p.fba ?? 0) + (r.fba ?? 0);
+    if (r.qcFinal !== undefined) p.qcFinal = (p.qcFinal ?? 0) + r.qcFinal;
+    if (r.packingOpening !== undefined) p.packingOpening = (p.packingOpening ?? 0) + r.packingOpening;
     p.skuRows += r.skuRows; p.discontinued = p.discontinued || r.discontinued;
   }
   return [...by.values()];
