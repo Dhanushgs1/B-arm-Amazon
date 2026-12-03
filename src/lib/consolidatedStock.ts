@@ -595,7 +595,7 @@ export const salesDropped = (rows: ConsolidatedRow[]) =>
 export const NO_SALES_MIN_STOCK = 0;
 const NO_SALES_EXCLUDED = new Set(EXCLUDED_PRODUCTS.map(productKey));
 
-/** No sales (user, 2026-12-03): every product whose "Runs out in" is #DIV/0! — nothing shipped in any of the days —
+/** No sales (user, 2026-12-03): every product whose "Runs out in" is #DIV/0! (nothing shipped in any of the days) or 0 (shipped, but the running-out stock is 0) —
  *  whatever its stock, discontinued or not — except the EXCLUDED_PRODUCTS (user, 2026-12-03: those 7 stay off). Most stock first. */
 export const noSales = (rows: ConsolidatedRow[]) =>
-  rows.filter((r) => !NO_SALES_EXCLUDED.has(productKey(r.product)) && !NO_SALES_EXCLUDED.has(productKey(r.godownName)) && r.days.every((v) => !v)).sort((a, b) => b.currentStock - a.currentStock);
+  rows.filter((r) => !NO_SALES_EXCLUDED.has(productKey(r.product)) && !NO_SALES_EXCLUDED.has(productKey(r.godownName)) && (r.days.every((v) => !v) || r.daysOfStock === 0)).sort((a, b) => b.currentStock - a.currentStock);

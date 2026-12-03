@@ -21,7 +21,7 @@ const TITLE: Record<ConsolidatedMailKind, string> = {
   consolidated: "Consolidate sheet",
 };
 const WHAT: Record<ConsolidatedMailKind, string> = {
-  nosales: "the <b>No Sales products</b> (nothing shipped in the last 10 godown days — every product that shows #DIV/0! in Runs out in, except the 7 excluded products) and <b>Sales dropped products</b> (Day 3 &gt; Day 2 &gt; Day 1) sheets",
+  nosales: "the <b>No Sales products</b> (every product whose Runs out in shows #DIV/0! — nothing shipped in 10 godown days — or 0, except the 7 excluded products) and <b>Sales dropped products</b> (Day 3 &gt; Day 2 &gt; Day 1) sheets",
   runningout: "the <b>Products running out of stock</b> sheet (under 30 days of stock left at the current rate)",
   consolidated: "the <b>Consolidated</b> sheet (the table below shows its key columns; every column is in the attachment)",
 };
