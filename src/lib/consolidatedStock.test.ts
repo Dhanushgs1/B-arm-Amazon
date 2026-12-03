@@ -101,7 +101,7 @@ test("excluded products (user, 2026-10-15) stay on the sheet but are left off No
   const products = withExtraProducts([p("Lancing device", 335), p("Silicone Tip", 58), p("Blades", 10)], ["Neck traction pillow (Blue)", "Bulb Syringe IUI applicator -8cm(Pack of 5)"]);
   const { rows } = buildConsolidated(products, [{ date: "2026-10-12", product: "Other", stockOut: 1 }]);
   assert.deepEqual(rows.map((r) => r.product), ["Lancing device", "Silicone Tip", "Blades", "Neck traction pillow (Blue)", "Bulb Syringe IUI applicator -8cm(Pack of 5)"]);
-  assert.deepEqual(noSales(rows).map((r) => r.product).sort(), rows.map((r) => r.product).sort()); // 2026-12-03: nothing is left out any more
+  assert.deepEqual(noSales(rows).map((r) => r.product), ["Blades"]); // the 7 excluded products stay off No sales (user, 2026-12-03); the stock-5 floor and discontinued filter are gone
 });
 
 test("peak sales: best single day over all days given, latest date on a tie", () => {
