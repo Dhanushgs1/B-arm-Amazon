@@ -433,10 +433,3 @@ test("FBA column and the QC / Packing tabs are read", () => {
   assert.deepEqual(parts.get("gluco"), { qcFinal: 6, packingOpening: 8 }); // the latest dated block (25.11)
   assert.deepEqual(parts.get("other"), { qcFinal: 1 });
 });
-
-test("No sales also takes products that ship but whose Runs out in is 0 (user, 2026-12-03)", () => {
-  const mk = (product: string, qcFinal: number) => ({ product, currentStock: 50, inboundShipped: 0, unfulfillable: 0, warehouse: 50, qcGodown: 0, packingGodown: 0, qcFinal, packingOpening: 0, skuRows: 1, discontinued: false });
-  const daily = ["Zero", "Ok", "Idle"].flatMap((product) => [{ date: "2026-11-24", product, stockOut: product === "Idle" ? 0 : 5, opening: 0 }]);
-  const { rows } = buildConsolidated([mk("Zero", 0), mk("Ok", 40), mk("Idle", 0)], daily);
-  assert.deepEqual(noSales(rows).map((r) => r.product).sort(), ["Idle", "Zero"]); // 0 days and #DIV/0!; "Ok" has 8 days left
-});

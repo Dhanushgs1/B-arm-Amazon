@@ -276,7 +276,7 @@ export default function ConsolidatedStockPage() {
             <KPICard title="Products" value={int(data.rows.length)} subtitle={data.weekly?.transit.from === "current" ? "From the restock inputs sheet" : "From the godown sheet"} accent="purple" />
             <KPICard title={`Running out (< ${RUNNING_OUT_DAYS} days)`} value={int(lists.running.length)} subtitle="(QC final + FC + Packing opening) ÷ average per day" accent="orange" onClick={() => setView("running")} />
             <KPICard title="Sales dropped" value={int(lists.dropped.length)} subtitle="Day 3 > Day 2 > Day 1" accent="pink" onClick={() => setView("dropped")} />
-            <KPICard title={`No sales (${CONSOLIDATED_DAYS} days)`} value={int(lists.nosales.length)} subtitle="Runs out in = #DIV/0! or 0, excl. 7 products" accent="cyan" onClick={() => setView("nosales")} />
+            <KPICard title={`No sales (${CONSOLIDATED_DAYS} days)`} value={int(lists.nosales.length)} subtitle="Nothing shipped (#DIV/0!), excl. 7 products" accent="cyan" onClick={() => setView("nosales")} />
             <KPICard title="Final qty to restock" value={int(totalRestock)} subtitle="Units, for the next 180 days" accent="green" />
           </div>
 

@@ -262,7 +262,7 @@ function summarySheet(data: ConsolidatedExportData, finalCol: string, statusCol:
   );
   lines.push(
     ["Sales dropped 3 days in a row (Day 3 > Day 2 > Day 1)", f(`COUNTA(${q("Sales dropped products")}!A:A)-1`, salesDropped(rows).length), "Sales dropped products"],
-    ["No sales (Runs out in = #DIV/0! or 0; 7 excluded products left out)", f(`COUNTA(${q("No Sales products")}!A:A)-1`, noSales(rows).length), "No Sales products"],
+    ["No sales in 10 days (nothing shipped; 7 excluded products left out)", f(`COUNTA(${q("No Sales products")}!A:A)-1`, noSales(rows).length), "No Sales products"],
     ["Total final qty to restock (units)", f(`SUM(Consolidated!${finalCol}:${finalCol})`, restock, "#,##0"), "Consolidated → Final Qty to be restocked"],
   );
   if (data.seasonal) lines.push(["Unusual Stock Out days flagged (kept in totals)", f(`COUNTA(${q("Unusual Stock Out days")}!A:A)-1`, a.reduce((t, p) => t + p.unusual.length, 0)), "Unusual Stock Out days"]);
