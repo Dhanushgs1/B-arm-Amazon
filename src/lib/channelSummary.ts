@@ -1,4 +1,5 @@
 import { fetchAllRows } from "@/lib/amazonReportShared";
+import { fetchDailyFkOrders } from "@/lib/flipkartDailyOrders";
 import type { PeriodWindow } from "@/lib/amazonSkuPeriodData";
 import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
 import { loadMeeshoSkuPeriodData } from "@/lib/meeshoSkuPeriodData";
@@ -119,10 +120,14 @@ export async function fetchBarmSummary(start: string, end: string): Promise<Chan
 // Flipkart: the same loader as the Weekly / Monthly Sales Report (flipkartSkuPeriodData.ts) — fk_orders
 // only, one copy per order line at its latest status, cancelled excluded, returns from the Returns
 // report; days fk_orders hasn't reached are reported as missing data (not filled, not zero).
-export async function fetchFlipkartOrderSummary(start: string, end: string): Promise<ChannelSummary> {
+export async function fetchFlipkartOrderSummary(start: string, end: string, orderSource: "fk_orders" | "daily" = "fk_orders"): Promise<ChannelSummary> {
   const periods = periodsFor(start, end);
   const { loadFlipkartSkuPeriodData } = await import("@/lib/flipkartSkuPeriodData");
-  const data = await loadFlipkartSkuPeriodData({ periods });
+  const data = await loadFlipkartSkuPeriodData({
+    periods,
+    // the B-ARM Daily Digest passes the daily upload's lines (user, 3 Dec 2026); every other caller reads fk_orders only
+    orderRows: orderSource === "daily" ? ((await fetchDailyFkOrders(periods[0].start, periods[periods.length - 1].end)) as never) : undefined,
+  });
   // Sales = listing price × units before returns (production's Flipkart Overview basis), from the same
   // loader as the Weekly / Monthly / Historical reports, so every page agrees.
   const missing = data.returnCoverageWarnings.find((w) => w.startsWith("⚠ DATA NOT AVAILABLE"));
@@ -191,10 +196,10 @@ export interface MarketplaceSummaryRow {
 }
 
 /** Flipkart for the All tab: the Overview's order summary plus FSN-report ad spend. */
-export async function fetchFlipkartAllSummary(start: string, end: string): Promise<ChannelSummary> {
+export async function fetchFlipkartAllSummary(start: string, end: string, orderSource: "fk_orders" | "daily" = "fk_orders"): Promise<ChannelSummary> {
   const prev = previousRange(start, end);
   const [s, cur, before] = await Promise.all([
-    fetchFlipkartOrderSummary(start, end),
+    fetchFlipkartOrderSummary(start, end, orderSource),
     spendTaxIn("barm_flipkart_fsn_report", "ad_spend", start, end),
     spendTaxIn("barm_flipkart_fsn_report", "ad_spend", prev.start, prev.end),
   ]);

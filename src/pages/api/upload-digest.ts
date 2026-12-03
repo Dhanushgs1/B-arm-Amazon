@@ -42,7 +42,7 @@ export const config = { maxDuration: 300 };
 
 const MARKETS: { key: MarketKey; label: string; orders: string; ads: string; fetcher: (s: string, e: string) => Promise<ChannelSummary> }[] = [
   { key: "amazon", label: "Amazon", orders: "barm_daily_am_orders", ads: "barm_daily_am_ads", fetcher: fetchAmazonSummary },
-  { key: "flipkart", label: "Flipkart", orders: "barm_daily_fk_orders", ads: "barm_daily_fk_ads", fetcher: fetchFlipkartAllSummary },
+  { key: "flipkart", label: "Flipkart", orders: "barm_daily_fk_orders", ads: "barm_daily_fk_ads", fetcher: (s, e) => fetchFlipkartAllSummary(s, e, "daily") }, // daily upload only, never fk_orders (user, 3 Dec 2026)
   { key: "meesho", label: "Meesho", orders: "barm_daily_ms_barm_orders", ads: "barm_daily_ms_barm_ads", fetcher: fetchMeeshoSummary },
 ];
 const PAID: { key: PaidKey; label: string; source: string; table: string }[] = [

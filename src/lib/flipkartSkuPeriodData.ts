@@ -32,8 +32,10 @@ function fmtDot(iso: string): string {
   return `${d}.${m}.${y}`;
 }
 
-export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[] }> {
+export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[]; orderRows?: Awaited<ReturnType<typeof fetchMisFkOrders>> }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[] }> {
   const { periods } = opts;
+  // opts.orderRows = order lines supplied by the caller (only the B-ARM Daily Digest does, from the daily upload; 3 Dec 2026). Every report leaves it unset and reads fk_orders only.
+  const daily = !!opts.orderRows;
   if (periods.length === 0) throw new Error("loadFlipkartSkuPeriodData: no periods");
   const rangeStart = periods[0].start;
   const rangeEnd = periods[periods.length - 1].end;
@@ -42,7 +44,7 @@ export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] 
     dayIso ? periods.find((p) => dayIso.slice(0, 10) >= p.start && dayIso.slice(0, 10) <= p.end) : undefined;
 
   const [orderRowsAll, returnRowsAll, listingRows, masterSkuid, productMarketing] = await Promise.all([
-    fetchMisFkOrders((q) => q.gte("order_date", rangeStart).lte("order_date", rangeEnd)),
+    opts.orderRows ? Promise.resolve(opts.orderRows) : fetchMisFkOrders((q) => q.gte("order_date", rangeStart).lte("order_date", rangeEnd)),
     fetchMisFkReturns((q) => q.gte("return_requested_date", rangeStart).lte("return_requested_date", rangeEnd)).catch(() => []),
     fetchAllRows("barm_flipkart_listings", (q) => q).catch(() => []),
     fetchMasterSkuidMap(),
@@ -169,9 +171,9 @@ export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] 
   const lastCheckable = rangeEnd < today ? rangeEnd : new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
   const missingDays = rangeStart <= lastCheckable ? fkDaysWithoutData(orderRowsAll.map((r) => r.order_date), rangeStart, lastCheckable) : [];
   const returnCoverageWarnings = [
-    `Flipkart Sales = current listing price (barm_flipkart_listings) × valid order units — the order report carries no prices. Orders come from fk_orders only.`,
+    `Flipkart Sales = current listing price (barm_flipkart_listings) × valid order units — the order report carries no prices. Orders come from ${daily ? "the daily upload" : "fk_orders"} only.`,
     ...(missingDays.length
-      ? [`⚠ DATA NOT AVAILABLE — fk_orders has no Flipkart orders for ${missingDays.map(fmtDot).join(", ")} (not loaded yet, or missing from the load). These days are NOT zero sales: their orders and sales are simply not in this report yet. They fill in when the next fk_orders load covers them.`]
+      ? [`⚠ DATA NOT AVAILABLE — ${daily ? "the daily upload" : "fk_orders"} has no Flipkart orders for ${missingDays.map(fmtDot).join(", ")} (not loaded yet, or missing from the load). These days are NOT zero sales: their orders and sales are simply not in this report yet. They fill in when the next fk_orders load covers them.`]
       : []),
     `Flipkart de-duplication: ${stats.input} order rows read, ${stats.output} order lines kept (${stats.olderSnapshots} older copies, ${stats.exactRepeats} repeats, ${stats.skeletons} rows without an order item ID); ${returnDuplicates} repeated return rows dropped.`,
     ...(unpriced.length
@@ -180,7 +182,7 @@ export async function loadFlipkartSkuPeriodData(opts: { periods: PeriodWindow[] 
     ...(staleDays > 0 && dataThrough ? [`⚠ Flipkart orders only reach ${fmtDot(dataThrough)}, but the report runs to ${fmtDot(rangeEnd)}.`] : []),
     ...((() => {
       const erpDays = orderRowsAll.map((r) => String(r.order_date || "").slice(0, 10)).filter(Boolean).sort();
-      const lag = rangeEnd >= expectedErpThrough(today) ? erpFeedLagWarning("fk_orders", erpDays[erpDays.length - 1] ?? null, today) : null;
+      const lag = !daily && rangeEnd >= expectedErpThrough(today) ? erpFeedLagWarning("fk_orders", erpDays[erpDays.length - 1] ?? null, today) : null;
       return lag ? [lag] : [];
     })()),
     ...((() => {
