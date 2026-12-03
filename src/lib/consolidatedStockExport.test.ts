@@ -40,7 +40,7 @@ test("Excel export = page data: same days, stock, RFQ, combo, peak, and the snap
   assert.equal(ins[head.indexOf("Stock purchase sheet Qty to be restocked")], 2675);
   assert.equal(sheet.find((s) => s[0] === "Blades")![head.indexOf("Stock to be purchased for Combo products")], 0); // 0 for all (user, 2026-10-15)
   const nosales = rowsOf(wb, "No Sales products");
-  assert.deepEqual(nosales.slice(1).map((s) => s[0]), []); // Blades has 0 stock, so not "no sales with stock"
+  assert.deepEqual(nosales.slice(1).map((s) => s[0]), ["Blades"]); // nothing shipped = No sales, whatever its stock (user, 2026-12-03)
   const about = rowsOf(wb, "About");
   assert.match(String(about[1][1]), /^03-10-2026 to 12-10-2026 \(10 godown days\)$/);
   assert.equal(about[3][1], weeklyLabel(weekly));

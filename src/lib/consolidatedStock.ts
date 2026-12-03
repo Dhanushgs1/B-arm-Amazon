@@ -576,7 +576,7 @@ export function buildConsolidated(
       currentStock: stock, fcStock: fc, fbaStock: p.fba ?? 0, qcFinalStock: p.qcFinal ?? 0, packingOpeningStock: p.packingOpening ?? 0, runOutStock, runOutDays: avg > 0 ? runOutStock / avg : null, stockIntransit: intransit, orderPlaced: ordered,
       qtyToRestock: qty, purchaseQty: purchase, finalQtyToRestock: Math.max(qty, purchase ?? 0, 0), comboQty: SHOW_COMBO_QTY ? comboBy.get(key) ?? null : 0,
       peakQty: peak.get(key)?.qty ?? null, peakDate: peak.get(key)?.date ?? null,
-      daysOfStock: avg > 0 ? stock / avg : null, discontinued: p.discontinued,
+      daysOfStock: avg > 0 ? runOutStock / avg : null, discontinued: p.discontinued, // daysOfStock (user 2026-12-03): same days as the Running out list, so red (< 30) = listed there
     };
   });
   return { dates, rows };
@@ -592,11 +592,9 @@ export const salesDropped = (rows: ConsolidatedRow[]) =>
   rows.filter((r) => { const [d3, d2, d1] = r.days.slice(-3).map((v) => v ?? 0); return r.days.length >= 3 && d3 > d2 && d2 > d1; });
 
 /** No sales list leaves out products holding fewer than this many units (user, 2026-10-14). */
-export const NO_SALES_MIN_STOCK = 5;
+export const NO_SALES_MIN_STOCK = 0;
 
-const NO_SALES_EXCLUDED = new Set(EXCLUDED_PRODUCTS.map(productKey));
-
-/** Nothing shipped in any of the days, at least NO_SALES_MIN_STOCK in stock, not discontinued, not in
- *  EXCLUDED_PRODUCTS. Most stock first. */
+/** No sales (user, 2026-12-03): every product whose "Runs out in" is #DIV/0! — nothing shipped in any of the days —
+ *  whatever its stock, discontinued or not. Most stock first. (EXCLUDED_PRODUCTS and the stock-5 floor no longer apply.) */
 export const noSales = (rows: ConsolidatedRow[]) =>
-  rows.filter((r) => !NO_SALES_EXCLUDED.has(productKey(r.product)) && !NO_SALES_EXCLUDED.has(productKey(r.godownName)) && !r.discontinued && r.currentStock >= NO_SALES_MIN_STOCK && r.days.every((v) => !v)).sort((a, b) => b.currentStock - a.currentStock);
+  rows.filter((r) => r.days.every((v) => !v)).sort((a, b) => b.currentStock - a.currentStock);

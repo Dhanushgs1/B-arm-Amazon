@@ -80,7 +80,7 @@ test("lists: running out (<30 days), sales dropped (D3>D2>D1), no sales (stock, 
   const { rows } = buildConsolidated(products, daily);
   assert.deepEqual(runningOut(rows).map((r) => r.product), ["Fast"]);
   assert.deepEqual(salesDropped(rows).map((r) => r.product), ["Drop"]);
-  assert.deepEqual(noSales(rows).map((r) => r.product), ["Idle"]);
+  assert.deepEqual(noSales(rows).map((r) => r.product), ["Idle", "Gone", "Empty"]); // every product with nothing shipped (user, 2026-12-03)
 });
 
 test("combo: Σ stored required qty less max(stock) per component, blanks as 0 (the tool's Components Sheet)", () => {
@@ -101,7 +101,7 @@ test("excluded products (user, 2026-10-15) stay on the sheet but are left off No
   const products = withExtraProducts([p("Lancing device", 335), p("Silicone Tip", 58), p("Blades", 10)], ["Neck traction pillow (Blue)", "Bulb Syringe IUI applicator -8cm(Pack of 5)"]);
   const { rows } = buildConsolidated(products, [{ date: "2026-10-12", product: "Other", stockOut: 1 }]);
   assert.deepEqual(rows.map((r) => r.product), ["Lancing device", "Silicone Tip", "Blades", "Neck traction pillow (Blue)", "Bulb Syringe IUI applicator -8cm(Pack of 5)"]);
-  assert.deepEqual(noSales(rows).map((r) => r.product), ["Blades"]);
+  assert.deepEqual(noSales(rows).map((r) => r.product).sort(), rows.map((r) => r.product).sort()); // 2026-12-03: nothing is left out any more
 });
 
 test("peak sales: best single day over all days given, latest date on a tie", () => {
@@ -267,7 +267,7 @@ test("names only in the restock file become rows (0 stock, 0 sales), godown name
 test("no sales leaves out products with current stock below 5 (user, 2026-10-14)", () => {
   const p = (product: string, currentStock: number) => ({ product, currentStock, inboundShipped: 0, unfulfillable: 0, warehouse: 0, qcGodown: 0, packingGodown: 0, skuRows: 1, discontinued: false });
   const { rows } = buildConsolidated([p("Four", 4), p("Five", 5), p("Lots", 618)], [{ date: "2026-10-12", product: "Other", stockOut: 1 }]);
-  assert.deepEqual(noSales(rows).map((r) => r.product), ["Lots", "Five"]);
+  assert.deepEqual(noSales(rows).map((r) => r.product), ["Lots", "Five", "Four"]); // 2026-12-03: no stock floor
 });
 
 test("with a restock input file, only its products are listed (user, 2026-10-15)", () => {
@@ -413,7 +413,7 @@ test("current stock excludes FC; Running out uses QC final + FC opening + Packin
   assert.equal(g.fcStock, 110);
   assert.equal(g.runOutStock, 30 + 110 + 20);
   assert.equal(g.runOutDays, 160 / 3); // average = 30 shipped ÷ 10 days
-  assert.equal(g.daysOfStock, 100 / 3); // the Consolidated sheet's own column is still current ÷ average
+  assert.equal(g.daysOfStock, 160 / 3); // the Consolidated sheet's "Runs out in" uses the same days (red there = listed in Running out)
   assert.equal(old.runOutStock, 100); // upload without the QC / Packing tabs: falls back to current stock
   assert.deepEqual(runningOut([g, old], 40).map((r) => r.product), ["Old", "Gluco"].filter((x) => x === "Old" || 160 / 3 < 40));
   assert.deepEqual(runningOut([g, old], 60).map((r) => r.product), ["Old", "Gluco"]);

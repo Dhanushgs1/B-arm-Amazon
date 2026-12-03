@@ -4,7 +4,7 @@
 // days in light red with dark red text (the client's conditional formats, applied as fixed colours).
 
 import * as XS from "xlsx-js-style";
-import { runningOut, runDays, salesDropped, noSales, NO_SALES_MIN_STOCK, RUNNING_OUT_DAYS, CONSOLIDATED_DAYS, type ConsolidatedRow } from "./consolidatedStock.ts";
+import { runningOut, runDays, salesDropped, noSales, RUNNING_OUT_DAYS, CONSOLIDATED_DAYS, type ConsolidatedRow } from "./consolidatedStock.ts";
 import { NOT_LISTED_PRODUCTS } from "./notListedProducts.ts";
 import type { Coverage, ProductAnalytics } from "./godownAnalytics.ts";
 import type { MailCell, MailTable } from "./consolidatedMailHtml.ts";
@@ -118,7 +118,7 @@ export function buildConsolidatedWorkbook(data: ConsolidatedExportData) {
         n(r.purchaseQty ?? 0, "0.00"),
         f(`MAX(${cQty}${x},${cBuy}${x},0)`, r.finalQtyToRestock, "0.00"),
         n(r.comboQty ?? 0),
-        { ...runsOutCell(r.daysOfStock), f: `${cCur}${x}/${cAvg}${x}` },
+        { ...runsOutCell(r.daysOfStock), f: `${r.runOutStock ?? r.currentStock}/${cAvg}${x}` },
       ];
     }),
   ], [63, ...dayHdr.map(() => 9), 11, 13, 11, 11, 9, 11, 11, 11, 12, 14, 12, 14, 14], 62), "Consolidated");
@@ -262,7 +262,7 @@ function summarySheet(data: ConsolidatedExportData, finalCol: string, statusCol:
   );
   lines.push(
     ["Sales dropped 3 days in a row (Day 3 > Day 2 > Day 1)", f(`COUNTA(${q("Sales dropped products")}!A:A)-1`, salesDropped(rows).length), "Sales dropped products"],
-    [`No sales in 10 days (stock ${NO_SALES_MIN_STOCK}+, not discontinued)`, f(`COUNTA(${q("No Sales products")}!A:A)-1`, noSales(rows).length), "No Sales products"],
+    ["No sales in 10 days (every product with nothing shipped)", f(`COUNTA(${q("No Sales products")}!A:A)-1`, noSales(rows).length), "No Sales products"],
     ["Total final qty to restock (units)", f(`SUM(Consolidated!${finalCol}:${finalCol})`, restock, "#,##0"), "Consolidated → Final Qty to be restocked"],
   );
   if (data.seasonal) lines.push(["Unusual Stock Out days flagged (kept in totals)", f(`COUNTA(${q("Unusual Stock Out days")}!A:A)-1`, a.reduce((t, p) => t + p.unusual.length, 0)), "Unusual Stock Out days"]);
