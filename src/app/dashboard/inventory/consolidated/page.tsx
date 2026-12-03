@@ -14,7 +14,7 @@ import { KPICard } from "@/components/KPICard";
 import { QueryErrorState } from "@/components/QueryErrorState";
 import { exportConsolidatedWorkbook, consolidatedMailFiles, CONSOLIDATED_MAIL_TITLE, weeklyLabel, type ConsolidatedMailKind } from "@/lib/consolidatedStockExport";
 import { fetchConsolidated, uploadGodownWorkbook, uploadRestockWorkbook, type ConsolidatedData } from "@/lib/consolidatedStockUpload";
-import { runningOut, salesDropped, noSales, RUNNING_OUT_DAYS, CONSOLIDATED_DAYS, type ConsolidatedRow } from "@/lib/consolidatedStock";
+import { runningOut, salesDropped, noSales, NO_SALES_MIN_STOCK, RUNNING_OUT_DAYS, CONSOLIDATED_DAYS, type ConsolidatedRow } from "@/lib/consolidatedStock";
 import { NOT_LISTED_PRODUCTS, NOT_LISTED_AS_OF } from "@/lib/notListedProducts";
 import { readDaily } from "@/lib/godownAnalyticsData";
 import { analyzeGodown } from "@/lib/godownAnalytics";
@@ -276,7 +276,7 @@ export default function ConsolidatedStockPage() {
             <KPICard title="Products" value={int(data.rows.length)} subtitle={data.weekly?.transit.from === "current" ? "From the restock inputs sheet" : "From the godown sheet"} accent="purple" />
             <KPICard title={`Running out (< ${RUNNING_OUT_DAYS} days)`} value={int(lists.running.length)} subtitle="(QC final + FC + Packing opening) ÷ average per day" accent="orange" onClick={() => setView("running")} />
             <KPICard title="Sales dropped" value={int(lists.dropped.length)} subtitle="Day 3 > Day 2 > Day 1" accent="pink" onClick={() => setView("dropped")} />
-            <KPICard title={`No sales (${CONSOLIDATED_DAYS} days)`} value={int(lists.nosales.length)} subtitle="Nothing shipped (#DIV/0!), excl. 7 products" accent="cyan" onClick={() => setView("nosales")} />
+            <KPICard title={`No sales (${CONSOLIDATED_DAYS} days)`} value={int(lists.nosales.length)} subtitle={`Stock ${NO_SALES_MIN_STOCK}+, not discontinued`} accent="cyan" onClick={() => setView("nosales")} />
             <KPICard title="Final qty to restock" value={int(totalRestock)} subtitle="Units, for the next 180 days" accent="green" />
           </div>
 
