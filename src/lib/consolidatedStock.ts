@@ -184,7 +184,30 @@ function blockLayout(sub: Cell[], col: number, head: Cell[]): Omit<Block, "date"
 
 /** Parse the godown workbook's "FC Stock sheet" rows (header row first) and the discontinued list.
  *  dailyDays: how many of the latest dated blocks to keep (the sheet carries ~2 years of them). */
-export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = [], dailyDays = 31, fbaRows: Cell[][] = []): GodownParse {
+/** Packing tab → "FINAL STOCK TODAY" per product key (the column the FC Stock sheet's packing VLOOKUP reads,
+ *  C:G index 5). Used only when that VLOOKUP came back #N/A (a name typed with a double space in the Packing
+ *  tab, e.g. "Human  Anatomy Cube", makes the exact-match lookup fail). Names are matched through productKey,
+ *  which folds repeated spaces and case; column A (name) and C (the lookup key) are both indexed. */
+export function packingFinalByProduct(packingRows: Cell[][]): Map<string, number> {
+  const out = new Map<string, number>();
+  const head = packingRows[0] ?? [], sub = packingRows[1] ?? [];
+  let col = -1;
+  for (let c = 0; c < Math.min(12, Math.max(head.length, sub.length)); c++) {
+    if (label(head[c]) === "final stock today" || label(sub[c]) === "final stock today") { col = c; break; }
+  }
+  if (col < 0) return out;
+  for (const r of packingRows.slice(2)) {
+    const v = r[col];
+    if (v === null || v === undefined || v === "" || !Number.isFinite(Number(v))) continue;
+    for (const nameCol of [0, 2]) {
+      const k = productKey(r[nameCol]);
+      if (k && k !== "0" && !out.has(k)) out.set(k, num(v));
+    }
+  }
+  return out;
+}
+
+export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = [], dailyDays = 31, fbaRows: Cell[][] = [], packingRows: Cell[][] = []): GodownParse {
   const warnings: string[] = [];
   const head = rows[0] ?? [];
   // Master product name: column D in the old layout ("Products" in A1), column B in the client's
@@ -226,6 +249,8 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
   const discontinued = new Set(discontinuedRows.slice(1).map((r) => productKey(r[0])).filter(Boolean));
   const byProduct = new Map<string, GodownProduct>();
   const daily = new Map<string, GodownDay>();
+  const packingFinal = packingFinalByProduct(packingRows);
+  const packingFallback = new Map<string, string>();
   for (const r of rows.slice(2)) {
     const name = String(r[masterCol] ?? "").trim();
     const key = productKey(name);
@@ -238,7 +263,12 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
     p.unfulfillable += num(r[cols.unfulfillable]);
     p.warehouse += num(r[cols.warehouse]);
     p.qcGodown += num(r[cols.qc]);
-    p.packingGodown += num(r[cols.packing]);
+    // A failed VLOOKUP (#N/A) reads as an empty cell; a real 0 is a number. Empty → take the Packing tab's value.
+    const pk = r[cols.packing];
+    if ((pk === null || pk === undefined || pk === "" || !Number.isFinite(Number(pk))) && packingFinal.has(key)) {
+      p.packingGodown += packingFinal.get(key)!;
+      if (!packingFallback.has(key)) packingFallback.set(key, p.product);
+    } else p.packingGodown += num(pk);
     p.fba = (p.fba ?? 0) + (fbaCol >= 0 ? num(r[fbaCol]) : 0);
     // Current stock (user, 2026-12-03) = Final Stock in Warehouse + QC godown + Packing godown + FBA
     p.currentStock = p.warehouse + p.qcGodown + p.packingGodown + p.fba;
@@ -265,6 +295,7 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
   }
   if (fbaUnmatched) warnings.push(`FBA tab: ${fbaUnmatched} product-day(s) of sales not added — the master product is not on the FC Stock sheet.`);
   if (!byProduct.size) warnings.push("No product rows found (master product name column is empty).");
+  if (packingFallback.size) warnings.push(`Packing godown: the FC Stock sheet's lookup failed (#N/A) for ${[...packingFallback.values()].join(", ")} — read from the Packing tab's FINAL STOCK TODAY instead (check the name spelling in the Packing tab).`);
   return { snapshotDate, products: [...byProduct.values()], daily: [...daily.values()], warnings };
 }
 

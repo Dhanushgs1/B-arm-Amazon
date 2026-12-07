@@ -433,3 +433,21 @@ test("FBA column and the QC / Packing tabs are read", () => {
   assert.deepEqual(parts.get("gluco"), { qcFinal: 6, packingOpening: 8 }); // the latest dated block (25.11)
   assert.deepEqual(parts.get("other"), { qcFinal: 1 });
 });
+
+test("packing #N/A (name typed with a double space in the Packing tab) falls back to the Packing tab's FINAL STOCK TODAY", () => {
+  const cube = row("Human Anatomy Cube", "Human Anatomy Cube", [0, 0, 19, 0, 0], [0, 0, 0]);
+  cube[10] = null; // the VLOOKUP came back #N/A → reads as an empty cell
+  const real0 = row("Real Zero", "Real Zero", [0, 0, 5, 0, 0], [0, 0, 0]); // a genuine 0 stays 0
+  const packing = [
+    [null, null, null, "yesterday Stock", "STOCK IN", "STOCK OUT", "FINAL STOCK TODAY"],
+    [null, null, null],
+    ["Human Anatomy Cube", "B-HUMAN-CUBE", "Human  Anatomy Cube", 76, null, null, 76],
+    ["Real Zero", "X", "Real Zero", 9, null, null, 9],
+  ];
+  const p = parseGodownSheet([HEAD, SUB, cube, real0], [], 31, [], packing);
+  assert.equal(p.products.find((x) => x.product === "Human Anatomy Cube")!.currentStock, 95); // 19 warehouse + 76 packing
+  assert.equal(p.products.find((x) => x.product === "Real Zero")!.currentStock, 5);
+  assert.ok(p.warnings.some((w) => w.includes("Human Anatomy Cube") && w.includes("#N/A")));
+  // without a Packing tab nothing changes
+  assert.equal(parseGodownSheet([HEAD, SUB, cube], []).products[0].currentStock, 19);
+});

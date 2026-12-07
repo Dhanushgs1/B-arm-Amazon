@@ -53,7 +53,7 @@ export async function uploadGodownWorkbook(file: File) {
   const wb = XLSX.read(await file.arrayBuffer(), { type: "array" });
   const fc = findSheet(wb, /^fc stock sheet$/i);
   if (!fc) throw new Error('No "FC Stock sheet" tab in this file — upload the Combined godown stock sheet.');
-  const parsed = parseGodownSheet(rowsOf(fc), rowsOf(findSheet(wb, /^discontinued products$/i)), 31, rowsOf(findSheet(wb, /^fba$/i)));
+  const parsed = parseGodownSheet(rowsOf(fc), rowsOf(findSheet(wb, /^discontinued products$/i)), 31, rowsOf(findSheet(wb, /^fba$/i)), rowsOf(findSheet(wb, /^packing godown stock sheet$/i)));
   const now = new Date().toISOString();
   // Products running out (user, 2026-12-03): QC tab final stock + Packing tab latest opening, kept per product
   const qcSheet = wb.SheetNames.map((n) => rowsOf(wb.Sheets[n])).find((r) => isQcTab(r));
