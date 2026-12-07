@@ -251,6 +251,7 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
   const daily = new Map<string, GodownDay>();
   const packingFinal = packingFinalByProduct(packingRows);
   const packingFallback = new Map<string, string>();
+  const packingSeen = new Set<string>(); // products with at least one SKU row whose packing lookup worked
   for (const r of rows.slice(2)) {
     const name = String(r[masterCol] ?? "").trim();
     const key = productKey(name);
@@ -263,12 +264,10 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
     p.unfulfillable += num(r[cols.unfulfillable]);
     p.warehouse += num(r[cols.warehouse]);
     p.qcGodown += num(r[cols.qc]);
-    // A failed VLOOKUP (#N/A) reads as an empty cell; a real 0 is a number. Empty → take the Packing tab's value.
+    // A failed VLOOKUP (#N/A) reads as an empty cell; a real number (0 included) means the lookup worked.
     const pk = r[cols.packing];
-    if ((pk === null || pk === undefined || pk === "" || !Number.isFinite(Number(pk))) && packingFinal.has(key)) {
-      p.packingGodown += packingFinal.get(key)!;
-      if (!packingFallback.has(key)) packingFallback.set(key, p.product);
-    } else p.packingGodown += num(pk);
+    p.packingGodown += num(pk);
+    if (pk !== null && pk !== undefined && pk !== "" && Number.isFinite(Number(pk))) packingSeen.add(key);
     p.fba = (p.fba ?? 0) + (fbaCol >= 0 ? num(r[fbaCol]) : 0);
     // Current stock (user, 2026-12-03) = Final Stock in Warehouse + QC godown + Packing godown + FBA
     p.currentStock = p.warehouse + p.qcGodown + p.packingGodown + p.fba;
@@ -295,6 +294,14 @@ export function parseGodownSheet(rows: Cell[][], discontinuedRows: Cell[][] = []
   }
   if (fbaUnmatched) warnings.push(`FBA tab: ${fbaUnmatched} product-day(s) of sales not added — the master product is not on the FC Stock sheet.`);
   if (!byProduct.size) warnings.push("No product rows found (master product name column is empty).");
+  // The Packing tab has ONE line per master product, while the FC Stock sheet has one row per SKU: add its
+  // figure once per product, and only when no SKU row's own lookup worked (else it would be counted twice).
+  for (const [key, p] of byProduct) {
+    if (packingSeen.has(key) || !packingFinal.has(key)) continue;
+    p.packingGodown += packingFinal.get(key)!;
+    p.currentStock = p.warehouse + p.qcGodown + p.packingGodown + (p.fba ?? 0);
+    packingFallback.set(key, p.product);
+  }
   if (packingFallback.size) warnings.push(`Packing godown: the FC Stock sheet's lookup failed (#N/A) for ${[...packingFallback.values()].join(", ")} — read from the Packing tab's FINAL STOCK TODAY instead (check the name spelling in the Packing tab).`);
   return { snapshotDate, products: [...byProduct.values()], daily: [...daily.values()], warnings };
 }

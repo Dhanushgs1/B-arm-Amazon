@@ -451,3 +451,18 @@ test("packing #N/A (name typed with a double space in the Packing tab) falls bac
   // without a Packing tab nothing changes
   assert.equal(parseGodownSheet([HEAD, SUB, cube], []).products[0].currentStock, 19);
 });
+
+test("packing fallback is added once per product, not once per SKU row; a worked lookup on any row blocks it", () => {
+  const a1 = row("Human Anatomy Cube", "Human Anatomy Cube", [0, 0, 19, 0, 0], [0, 0, 0]); a1[10] = null;
+  const a2 = row("Human Anatomy Cube (FBA)", "Human Anatomy Cube", [0, 0, 0, 0, 0], [0, 0, 0]); a2[10] = null; // 2nd SKU row, #N/A too
+  const b1 = row("Kit", "Kit", [0, 0, 10, 0, 42], [0, 0, 0]); // lookup worked on the master row
+  const b2 = row("Kit (FBA)", "Kit", [0, 0, 0, 0, 0], [0, 0, 0]); b2[10] = null; // other SKU row #N/A
+  const packing = [
+    [null, null, null, "yesterday Stock", "STOCK IN", "STOCK OUT", "FINAL STOCK TODAY"], [null],
+    ["Human Anatomy Cube", "x", "Human  Anatomy Cube", 76, null, null, 76],
+    ["Kit", "x", "Kit", 42, null, null, 42],
+  ];
+  const p = parseGodownSheet([HEAD, SUB, a1, a2, b1, b2], [], 31, [], packing);
+  assert.equal(p.products.find((x) => x.product === "Human Anatomy Cube")!.currentStock, 95);
+  assert.equal(p.products.find((x) => x.product === "Kit")!.currentStock, 52); // 10 + 42, not 94
+});
