@@ -659,7 +659,7 @@ Write 6 tagged insight lines now:`;
         <div className="flex items-center gap-2 flex-wrap">
           <span className="text-[10px] font-extrabold bg-indigo-500/10 text-indigo-500 px-3 py-1.5 rounded-full">
             {useUploaded
-              ? `Orders to ${formatDayLabel(uploadedTotals.ordersThrough)} · Ads to ${formatDayLabel(uploadedTotals.adsThrough)}`
+              ? `Orders to ${formatDayLabel(uploadedTotals.ordersThrough)}${uploadedTotals.ordersFilledFrom ? ` (from ${formatDayLabel(uploadedTotals.ordersFilledFrom)}: daily upload)` : ""} · Ads to ${formatDayLabel(uploadedTotals.adsThrough)}`
               : "Synced just now"}
           </span>
           <button onClick={() => window.location.reload()} className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-full text-xs font-bold transition-all shadow-md shadow-indigo-600/20">

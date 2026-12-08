@@ -1,8 +1,12 @@
 import { supabasePublic } from "@/lib/amazonReportUpload";
+import { combineAmazonOrders } from "@/lib/amazonOverviewOrderRules";
+import { dailyFallbackStart } from "@/lib/dailyOrderFallbackRules";
 
 // Amazon Overview totals read straight from the uploaded Supabase tables (not from SellerMate's
 // live API), so the cards match what was uploaded and can say how far the data goes.
-//   - Sales and units: barm_amazon_am_orders, non-cancelled lines. Non-standard "S02-" order ids
+//   - Sales and units: barm_amazon_am_orders, non-cancelled lines; for the days after its last load, the daily
+//     "AM ord" upload (barm_daily_am_orders) — see amazonOverviewOrderRules.ts (2026-12-08: the Orders card was last
+//     loaded 26 Oct, so the Overview read ₹0 after 25 Oct). Non-standard "S02-" order ids
 //     are excluded: they carry zero price and quantities in the hundreds (confirmed 1–25 Oct).
 //   - Ad spend: barm_daily_am_ads.
 //   - Ad sales: barm_daily_am_ads sales_7d + barm_amazon_sb_campaign sales + barm_amazon_sd_campaign
@@ -17,15 +21,14 @@ async function fetchAllRows<T>(
   dateColumn: string,
   start: string,
   end: string,
+  order?: string[],
 ): Promise<T[]> {
   const out: T[] = [];
   for (let from = 0; ; from += PAGE) {
-    const { data, error } = await supabasePublic
-      .from(table)
-      .select(columns)
-      .gte(dateColumn, start)
-      .lte(dateColumn, end)
-      .range(from, from + PAGE - 1);
+    let q = supabasePublic.from(table).select(columns).gte(dateColumn, start).lte(dateColumn, end);
+    // A stable order (date, then id) so paging never skips or repeats a row when a table has no default order.
+    for (const o of order ?? []) q = q.order(o);
+    const { data, error } = await q.range(from, from + PAGE - 1);
     if (error) throw new Error(`${table}: ${error.message}`);
     const rows = (data ?? []) as unknown as T[];
     out.push(...rows);
@@ -51,6 +54,8 @@ export interface UploadedAmazonTotals {
   organicSales: number;
   /** Last day with uploaded order lines. */
   ordersThrough: string | null;
+  /** First day read from the daily upload because the Orders table stops earlier; null = no fill needed. */
+  ordersFilledFrom: string | null;
   /** Last day with uploaded ad rows (daily ads). */
   adsThrough: string | null;
 }
@@ -58,7 +63,7 @@ export interface UploadedAmazonTotals {
 const STANDARD_ORDER_ID = /^\d{3}-/;
 
 export async function fetchUploadedAmazonTotals(start: string, end: string): Promise<UploadedAmazonTotals> {
-  const [orderRows, adRows, sbRows, sdRows, ordersThrough, adsThrough] = await Promise.all([
+  const [orderRows, adRows, sbRows, sdRows, ordersTableThrough, adsThrough] = await Promise.all([
     fetchAllRows<{ amazon_order_id: string; order_status: string; quantity: number; item_price: number | string }>(
       "barm_amazon_am_orders",
       "amazon_order_id,order_status,quantity,item_price",
@@ -73,16 +78,24 @@ export async function fetchUploadedAmazonTotals(start: string, end: string): Pro
     latestDate("barm_daily_am_ads", "report_date"),
   ]);
 
-  let totalSales = 0;
-  let totalUnits = 0;
-  let totalOrderItems = 0;
-  for (const r of orderRows) {
-    if (/^cancel/i.test(r.order_status ?? "")) continue;
-    if (!STANDARD_ORDER_ID.test(r.amazon_order_id ?? "")) continue;
-    totalSales += Number(r.item_price) || 0;
-    totalUnits += Number(r.quantity) || 0;
-    totalOrderItems += 1;
-  }
+  // Days after the Orders table's last day come from the daily upload (never both for one day).
+  const fillFrom = dailyFallbackStart(ordersTableThrough, start, end);
+  const [dailyRows, dailyThrough] = fillFrom
+    ? await Promise.all([
+        fetchAllRows<{ order_id: string; order_status: string; quantity: number; item_price: number | string }>(
+          "barm_daily_am_orders", "order_id,order_status,quantity,item_price", "report_date", fillFrom, end, ["report_date", "id"]),
+        latestDate("barm_daily_am_orders", "report_date"),
+      ])
+    : [[], null];
+  const ordersThrough = fillFrom && dailyThrough && (!ordersTableThrough || dailyThrough > ordersTableThrough) ? dailyThrough : ordersTableThrough;
+
+  const orders = combineAmazonOrders(
+    orderRows.map((r) => ({ order_id: r.amazon_order_id, status: r.order_status, qty: r.quantity, price: Number(r.item_price) })),
+    dailyRows.map((r) => ({ order_id: r.order_id, status: r.order_status, qty: r.quantity, price: Number(r.item_price) })),
+  );
+  const totalSales = orders.sales;
+  const totalUnits = orders.units;
+  const totalOrderItems = orders.items;
 
   const totalAdSpend = adRows.reduce((sum, r) => sum + (Number(r.spend) || 0), 0);
   const totalAdSales =
@@ -98,6 +111,7 @@ export async function fetchUploadedAmazonTotals(start: string, end: string): Pro
     totalAdSales,
     organicSales: Math.max(0, totalSales - totalAdSales),
     ordersThrough,
+    ordersFilledFrom: orders.fillItems > 0 ? fillFrom : null,
     adsThrough,
   };
 }
