@@ -1,9 +1,10 @@
 "use client";
 
 // FC Forecast — the client's weekly "FC forecast sheet" (min stock per product for B-ARM's own warehouse),
-// rebuilt from Supabase instead of pasted by hand (2026-11-20, docs/superpowers/specs/2026-11-20-fc-forecast-design.md).
-// Min stock = MAX(ROUND(MAX(peak of the last 3 complete calendar months, last 30 days) x 1.5), 5), as of yesterday (IST),
-// the rule of the client sheet's "HOW TO DO" tab (calendar months since 2026-12-08; rolling 30-day blocks before).
+// done the way its HOW TO DO tab says, without the pasting (2026-11-20; rebuilt on src/lib/fcEngine.ts 2026-12-08):
+// five channels' self-ship sales → ALL IN ONE → VLOOKUP to SKUID,NAME → PIVOT 3 MONTHS (calendar months) and
+// PIVOT 30 days → FORECAST SHEET  B = peak month, C = last 30 days, D = MAX(B,C), E = MAX(ROUND(D×1.5,0),5).
+// The same engine builds the xlsx download and passed the 186/186 reconciliation against the 18.11 workbook.
 
 import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -11,35 +12,66 @@ import { InventoryTabs } from "@/components/InventoryTabs";
 import { KPICard } from "@/components/KPICard";
 import { QueryErrorState } from "@/components/QueryErrorState";
 import { supabasePublic } from "@/lib/amazonReportUpload";
-import { FC_KEYS, fetchFcForecast, fetchFcProductNames, fetchFcSourceDates, fetchFcUnmapped, saveSkuMapping } from "@/lib/fcForecastData";
-import { blocks, last30Range, monthLabel, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL, type FcRow, type FcUnmapped } from "@/lib/fcForecastRules";
-import { exportFcWorkbook } from "@/lib/fcForecastExport";
+import { FC_KEYS, fetchFcLines, fetchFcMap, fetchFcProductList, fetchFcProductNames, fetchFcSourceDates, saveSkuMapping } from "@/lib/fcForecastData";
+import { blocks, fcFileName, last30Range, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL } from "@/lib/fcForecastRules";
+import { CHANNEL_LABEL, NA, compareModes, runFcEngine, type FcEngineResult, type FcForecastRow, type FcUnmappedRow, type LookupMode } from "@/lib/fcEngine";
+import { buildFcWorkbook } from "@/lib/fcWorkbook";
 import { uploadSellerFlexCsv } from "@/lib/sellerFlexUpload";
 import { Loader2, Upload, Download, Search, CheckCircle2, AlertTriangle } from "lucide-react";
 
 const int = (v: number | null | undefined) => new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Math.round(v ?? 0));
+const cellNum = (v: number | typeof NA) => (v === NA ? NA : int(v));
 const dateLong = (iso: string | null | undefined) =>
   iso ? new Date(iso + "T00:00:00Z").toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : "no data";
 
-type SortKey = "product" | "block3" | "block2" | "block1" | "peak" | "last30" | "max_units" | "min_stock" | "ch_amazon" | "ch_flipkart" | "ch_meesho" | "ch_website" | "ch_sellerflex";
+type SortKey = "product" | "m0" | "m1" | "m2" | "peak" | "last30" | "max" | "minStock" | "ch_amazon" | "ch_flipkart" | "ch_meesho" | "ch_website" | "ch_sellerflex";
+const sortVal = (r: FcForecastRow, k: SortKey): number | string => {
+  if (k === "product") return r.product;
+  if (k === "m0" || k === "m1" || k === "m2") return r.months[Number(k[1])];
+  if (k.startsWith("ch_")) return r.channels[k.slice(3) as keyof FcForecastRow["channels"]];
+  const v = r[k as "peak" | "last30" | "max" | "minStock"];
+  return v === NA ? -1 : v;
+};
 
 export default function FcForecastPage() {
   const qc = useQueryClient();
   const yesterday = yesterdayIst();
   const [asOf, setAsOf] = useState(yesterday);
+  const [mode, setMode] = useState<LookupMode>("excel");
   const [search, setSearch] = useState("");
-  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "min_stock", desc: true });
+  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "minStock", desc: true });
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<[number, number] | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const forecast = useQuery({ queryKey: FC_KEYS.forecast(asOf), queryFn: () => fetchFcForecast(asOf) });
-  const unmapped = useQuery({ queryKey: FC_KEYS.unmapped(asOf), queryFn: () => fetchFcUnmapped(asOf) });
+  const b = blocks(asOf);
+  const months: [[string, string], [string, string], [string, string]] = [b.b3, b.b2, b.b1];
+  const l30 = last30Range(asOf);
+  const from = months[0][0] < l30[0] ? months[0][0] : l30[0];
+
+  const lines = useQuery({
+    queryKey: FC_KEYS.lines(from, asOf),
+    queryFn: () => fetchFcLines(from, asOf, (d, t) => setProgress([d, t])),
+    staleTime: 5 * 60 * 1000,
+  });
+  const map = useQuery({ queryKey: FC_KEYS.map, queryFn: fetchFcMap });
+  const productList = useQuery({ queryKey: FC_KEYS.productList, queryFn: fetchFcProductList });
   const sources = useQuery({ queryKey: FC_KEYS.sources, queryFn: fetchFcSourceDates });
   const productNames = useQuery({ queryKey: FC_KEYS.products, queryFn: fetchFcProductNames, staleTime: 10 * 60 * 1000 });
 
-  const b = blocks(asOf);
-  const l30 = last30Range(asOf);
+  // Both lookups from the same data: "excel" is what the manual sheet does, "cleaned" is shown beside it.
+  const runs = useMemo(() => {
+    if (!lines.data || !map.data || !productList.data) return null;
+    const input = { lines: lines.data, map: map.data, products: productList.data, months, last30: l30, addMissingProducts: true };
+    const excel = runFcEngine({ ...input, mode: "excel" });
+    const cleaned = runFcEngine({ ...input, mode: "cleaned" });
+    return { excel, cleaned, diffs: compareModes(excel, cleaned) };
+    // months / l30 are derived from asOf
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lines.data, map.data, productList.data, asOf]);
+  const result: FcEngineResult | null = runs ? runs[mode] : null;
+
   const stale = useMemo(() => staleChannels(sources.data ?? [], asOf), [sources.data, asOf]);
   const newestByChannel = useMemo(() => {
     const m = new Map<string, string | null>();
@@ -52,26 +84,37 @@ export default function FcForecastPage() {
 
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = (forecast.data ?? []).filter((r) => !q || r.product.toLowerCase().includes(q));
+    const list = (result?.forecast ?? []).filter((r) => !q || r.product.toLowerCase().includes(q));
     const { key, desc } = sort;
     return [...list].sort((x, y) => {
-      const c = key === "product" ? x.product.localeCompare(y.product) : (x[key] as number) - (y[key] as number);
-      return (desc ? -c : c) || x.product.localeCompare(y.product);
+      const a = sortVal(x, key), c = sortVal(y, key);
+      const d = typeof a === "string" ? a.localeCompare(String(c)) : a - (c as number);
+      return (desc ? -d : d) || x.product.localeCompare(y.product);
     });
-  }, [forecast.data, search, sort]);
+  }, [result, search, sort]);
 
-  const totalMin = (forecast.data ?? []).reduce((a, r) => a + r.min_stock, 0);
-  const unmappedUnits = (unmapped.data ?? []).reduce((a, u) => a + u.units_90d, 0);
-  const umKpi = unmappedKpi(unmapped.data, unmapped.isError);
+  const loading = lines.isLoading || map.isLoading || productList.isLoading;
+  const failed = lines.error ?? map.error ?? productList.error;
+  const totalMin = (result?.forecast ?? []).reduce((a, r) => a + (r.minStock === NA ? 0 : r.minStock), 0);
+  const naRows = (result?.allInOne3m ?? []).filter((r) => r.name === NA);
+  const umKpi = unmappedKpi(result?.unmapped, !!failed);
   const sourceNotice = sourceCheckNotice(sources.isError, stale);
+  const changed = runs ? [...new Set(runs.diffs.filter((d) => d.field === "minStock" || d.field === "missing").map((d) => d.product))] : [];
 
   const refreshAll = async () => {
     await Promise.all([
-      qc.invalidateQueries({ queryKey: ["fc_forecast"] }),
-      qc.invalidateQueries({ queryKey: ["fc_unmapped_skus"] }),
+      qc.invalidateQueries({ queryKey: ["fc_sales_lines"] }),
+      qc.invalidateQueries({ queryKey: FC_KEYS.map }),
+      qc.invalidateQueries({ queryKey: FC_KEYS.productList }),
       qc.invalidateQueries({ queryKey: FC_KEYS.sources }),
       qc.invalidateQueries({ queryKey: FC_KEYS.products }),
     ]);
+  };
+
+  const download = async () => {
+    if (!result || !map.data || !runs) return;
+    const XLSX = await import("xlsx");
+    XLSX.writeFile(buildFcWorkbook({ result, map: map.data, modeDiffs: runs.diffs, asOf }), fcFileName(asOf));
   };
 
   const uploadSellerFlex = async (file: File | undefined) => {
@@ -97,14 +140,19 @@ export default function FcForecastPage() {
   const head = (k: SortKey, label: string, sub?: string, className = th) => (
     <th key={k} className={className} onClick={() => sortBy(k)}>{label}{arrow(k)}{sub && <div className="font-normal normal-case">{sub}</div>}</th>
   );
+  const modeBtn = (m: LookupMode, label: string, title: string) => (
+    <button key={m} onClick={() => setMode(m)} title={title}
+      className={`rounded-md px-2.5 py-1 text-xs font-bold ${mode === m ? "bg-indigo-600 text-white" : "text-muted-foreground hover:text-foreground"}`}>{label}</button>
+  );
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-extrabold tracking-tight">FC Forecast</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Minimum stock for our own warehouse = MAX(ROUND(MAX(highest month of the last 3 complete months, last 30 days) × 1.5), 5), as in the FC forecast sheet&apos;s HOW TO DO. Self-ship orders only (no FBA / FBF), cancelled orders left out.
+          <p className="mt-1 max-w-4xl text-sm text-muted-foreground">
+            The FC forecast sheet, step by step as its HOW TO DO says: self-ship sales of the five channels (no FBA / FBF, cancelled left out) → ALL IN ONE →
+            SKUID,NAME → monthly pivot of the last 3 complete months and the last 30 days → minimum stock = MAX(ROUND(MAX(peak month, last 30 days) × 1.5, 0), 5).
           </p>
         </div>
         <InventoryTabs />
@@ -115,12 +163,12 @@ export default function FcForecastPage() {
           As of
           <input id="fc-as-of" type="date" value={asOf} max={yesterday} onChange={(e) => e.target.value && setAsOf(e.target.value)} className="bg-transparent text-xs font-semibold outline-none" />
         </label>
-        <button
-          onClick={() => forecast.data && unmapped.data && exportFcWorkbook(forecast.data, unmapped.data, asOf)}
-          disabled={!forecast.data?.length || !unmapped.data}
-          title={unmapped.isError ? "The unmapped-SKU list failed to load; reload before downloading" : undefined}
-          className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60"
-        >
+        <div id="fc-lookup-mode" className="flex items-center gap-1 rounded-lg border border-border bg-background p-1">
+          <span className="px-1.5 text-[11px] font-bold uppercase text-muted-foreground">SKU lookup</span>
+          {modeBtn("excel", "As the Excel sheet", "VLOOKUP exactly as the manual sheet: case-insensitive, first row wins, spaces and hidden characters count")}
+          {modeBtn("cleaned", "Cleaned", "Same, after removing hidden characters and leading/trailing spaces from SKUs and names")}
+        </div>
+        <button onClick={download} disabled={!result} className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60">
           <Download className="h-3.5 w-3.5" /> Download xlsx
         </button>
         <input ref={fileRef} id="sellerflex-file" type="file" accept=".csv" className="hidden" onChange={(e) => uploadSellerFlex(e.target.files?.[0])} />
@@ -155,18 +203,29 @@ export default function FcForecastPage() {
         </div>
       )}
 
-      {forecast.isLoading ? (
-        <div className="flex items-center gap-2 py-16 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> Building the forecast…</div>
-      ) : forecast.isError ? (
-        <QueryErrorState message={`The FC forecast couldn't load: ${(forecast.error as Error)?.message ?? "unknown error"}`} onRetry={() => forecast.refetch()} />
-      ) : (
+      {loading ? (
+        <div className="flex items-center gap-2 py-16 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" /> Reading sales {progress ? `(${progress[0]} of ${progress[1]} two-day batches)` : ""}…
+        </div>
+      ) : failed ? (
+        <QueryErrorState message={`The FC forecast couldn't load: ${(failed as Error)?.message ?? "unknown error"}`} onRetry={() => { lines.refetch(); map.refetch(); productList.refetch(); }} />
+      ) : result && runs ? (
         <>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-            <KPICard title="Products" value={int(forecast.data?.length)} subtitle="Client list + any product sold in the 3 months" accent="purple" />
+            <KPICard title="Products" value={int(result.forecast.length)} subtitle={`Product list${result.forecast.some((r) => r.added) ? ` + ${result.forecast.filter((r) => r.added).length} sold, not in the list (step 7)` : ""}`} accent="purple" />
             <KPICard title="Total minimum stock" value={int(totalMin)} subtitle="Units, all products" accent="green" />
-            <KPICard title="Last 30 days sold" value={int((forecast.data ?? []).reduce((a, r) => a + r.last30, 0))} subtitle={rangeLabel(l30)} accent="blue" />
-            <KPICard title="Unmapped SKUs" value={umKpi.value} subtitle={unmapped.isError ? "Couldn't load the unmapped list" : `${int(unmappedUnits)} units in the 3 months + last 30 days not in any product`} accent="orange" />
+            <KPICard title="Last 30 days sold" value={int(result.allInOne30.reduce((a, r) => a + r.qty, 0))} subtitle={rangeLabel(l30)} accent="blue" />
+            <KPICard title="#N/A SKUs" value={umKpi.value} subtitle={`${int(naRows.reduce((a, r) => a + r.qty, 0))} units in the 3 months not in SKUID,NAME`} accent="orange" />
           </div>
+
+          <StagePanel result={result} />
+
+          {changed.length > 0 && (
+            <div id="fc-mode-diff" className="rounded-xl border border-sky-300 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-900 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200">
+              <b>{changed.length} product{changed.length === 1 ? "" : "s"}</b> get a different minimum stock with the cleaned lookup (hidden characters or spaces in SKUs, or a sold product missing from the list):{" "}
+              {changed.slice(0, 8).join(", ")}{changed.length > 8 ? ` and ${changed.length - 8} more` : ""}. The download lists them on the EXCEL VS CLEANED sheet.
+            </div>
+          )}
 
           <div className="relative max-w-sm">
             <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
@@ -178,32 +237,28 @@ export default function FcForecastPage() {
               <thead className="bg-muted/60 text-[11px] font-bold uppercase tracking-wide text-muted-foreground">
                 <tr>
                   {head("product", "Product", undefined, "sticky left-0 z-10 bg-muted px-2.5 py-2.5 text-left cursor-pointer select-none")}
-                  {head("block3", monthLabel(b.b3), rangeLabel(b.b3))}
-                  {head("block2", monthLabel(b.b2), rangeLabel(b.b2))}
-                  {head("block1", monthLabel(b.b1), rangeLabel(b.b1))}
-                  {head("peak", "Peak month")}
-                  {head("last30", "Last 30 days", rangeLabel(l30))}
-                  {head("max_units", "Max")}
-                  {head("min_stock", "Min stock")}
+                  {head("m0", result.monthLabels[0], rangeLabel(months[0]))}
+                  {head("m1", result.monthLabels[1], rangeLabel(months[1]))}
+                  {head("m2", result.monthLabels[2], rangeLabel(months[2]))}
+                  {head("peak", "Peak (B)", "highest month")}
+                  {head("last30", "Last 30 days (C)", rangeLabel(l30))}
+                  {head("max", "Max (D)")}
+                  {head("minStock", "Min stock (E)")}
                   {FC_CHANNELS.map((c) => head(`ch_${c}` as SortKey, FC_CHANNEL_LABEL[c], "last 30 days"))}
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r: FcRow) => (
+                {rows.map((r) => (
                   <tr key={r.product} className="border-t border-border hover:bg-muted/40">
-                    <td className="sticky left-0 z-10 bg-background px-2.5 py-2 font-semibold">{r.product}</td>
-                    <td className={td}>{int(r.block3)}</td>
-                    <td className={td}>{int(r.block2)}</td>
-                    <td className={td}>{int(r.block1)}</td>
-                    <td className={td}>{int(r.peak)}</td>
+                    <td className="sticky left-0 z-10 bg-background px-2.5 py-2 font-semibold">
+                      {r.product}{r.added && <span className="ml-1.5 rounded bg-amber-100 px-1 text-[10px] font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300" title="Sold in the window but not in the product list; added as HOW TO DO step 7 says">new</span>}
+                    </td>
+                    {r.months.map((m, i) => <td key={i} className={td}>{int(m)}</td>)}
+                    <td className={`${td} ${r.peak === NA ? "text-red-600" : ""}`}>{cellNum(r.peak)}</td>
                     <td className={td}>{int(r.last30)}</td>
-                    <td className={td}>{int(r.max_units)}</td>
-                    <td className={`${td} font-extrabold text-indigo-700 dark:text-indigo-300`}>{int(r.min_stock)}</td>
-                    <td className={td}>{int(r.ch_amazon)}</td>
-                    <td className={td}>{int(r.ch_flipkart)}</td>
-                    <td className={td}>{int(r.ch_meesho)}</td>
-                    <td className={td}>{int(r.ch_website)}</td>
-                    <td className={td}>{int(r.ch_sellerflex)}</td>
+                    <td className={td}>{cellNum(r.max)}</td>
+                    <td className={`${td} font-extrabold text-indigo-700 dark:text-indigo-300`}>{cellNum(r.minStock)}</td>
+                    {FC_CHANNELS.map((c) => <td key={c} className={td}>{int(r.channels[c as keyof FcForecastRow["channels"]])}</td>)}
                   </tr>
                 ))}
                 {!rows.length && (
@@ -213,19 +268,55 @@ export default function FcForecastPage() {
             </table>
           </div>
 
-          <UnmappedPanel items={unmapped.data ?? []} loading={unmapped.isLoading} error={unmapped.isError ? ((unmapped.error as Error)?.message ?? "unknown error") : null} onRetry={() => unmapped.refetch()} names={productNames.data ?? []} onSaved={refreshAll} />
+          <UnmappedPanel items={result.unmapped} cleaned={runs.cleaned} mode={mode} names={productNames.data ?? []} onSaved={refreshAll} />
         </>
-      )}
+      ) : null}
     </div>
   );
 }
 
-function UnmappedPanel({ items, loading, error, onRetry, names, onSaved }: { items: FcUnmapped[]; loading: boolean; error: string | null; onRetry: () => void; names: string[]; onSaved: () => Promise<void> }) {
+/** HOW TO DO steps 1–2 as numbers: what went into ALL IN ONE per channel, and what found no product. */
+function StagePanel({ result }: { result: FcEngineResult }) {
+  const tot = (k: "lines3m" | "qty3m" | "lines30" | "qty30") => result.channels.reduce((a, c) => a + c[k], 0);
+  const na = (rows: FcEngineResult["allInOne3m"]) => rows.filter((r) => r.name === NA);
+  const c = "px-2.5 py-1.5 text-right tabular-nums";
+  return (
+    <details id="fc-stages" className="glass rounded-2xl border border-border p-4">
+      <summary className="cursor-pointer text-sm font-extrabold">
+        Sales read for this forecast <span className="font-normal text-muted-foreground">— {int(tot("lines3m"))} order lines in {result.monthLabels.join(", ")}; {int(tot("lines30"))} in the last 30 days</span>
+      </summary>
+      <table className="mt-3 w-full max-w-3xl text-xs">
+        <thead className="text-[11px] font-bold uppercase tracking-wide text-muted-foreground">
+          <tr><th className="px-2.5 py-1.5 text-left">Channel (ALL IN ONE label)</th><th className={c}>Lines, 3 months</th><th className={c}>Units, 3 months</th><th className={c}>Lines, 30 days</th><th className={c}>Units, 30 days</th></tr>
+        </thead>
+        <tbody>
+          {result.channels.map((x) => (
+            <tr key={x.channel} className="border-t border-border">
+              <td className="px-2.5 py-1.5">{FC_CHANNEL_LABEL[x.channel]} <span className="text-muted-foreground">({CHANNEL_LABEL[x.channel]})</span></td>
+              <td className={c}>{int(x.lines3m)}</td><td className={c}>{int(x.qty3m)}</td><td className={c}>{int(x.lines30)}</td><td className={c}>{int(x.qty30)}</td>
+            </tr>
+          ))}
+          <tr className="border-t border-border font-bold"><td className="px-2.5 py-1.5">Total</td><td className={c}>{int(tot("lines3m"))}</td><td className={c}>{int(tot("qty3m"))}</td><td className={c}>{int(tot("lines30"))}</td><td className={c}>{int(tot("qty30"))}</td></tr>
+          <tr className="border-t border-border text-red-700 dark:text-red-400"><td className="px-2.5 py-1.5">#N/A (SKU not in SKUID,NAME)</td>
+            <td className={c}>{int(na(result.allInOne3m).length)}</td><td className={c}>{int(na(result.allInOne3m).reduce((a, r) => a + r.qty, 0))}</td>
+            <td className={c}>{int(na(result.allInOne30).length)}</td><td className={c}>{int(na(result.allInOne30).reduce((a, r) => a + r.qty, 0))}</td></tr>
+        </tbody>
+      </table>
+    </details>
+  );
+}
+
+function UnmappedPanel({ items, cleaned, mode, names, onSaved }: { items: FcUnmappedRow[]; cleaned: FcEngineResult; mode: LookupMode; names: string[]; onSaved: () => Promise<void> }) {
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const cleanedName = (u: FcUnmappedRow) => {
+    if (mode === "cleaned") return null;
+    const r = cleaned.allInOne3m.find((x) => x.sku === u.sku && x.channel === u.channel) ?? cleaned.allInOne30.find((x) => x.sku === u.sku && x.channel === u.channel);
+    return r && r.name !== NA ? r.name : null;
+  };
 
-  const save = async (u: FcUnmapped) => {
+  const save = async (u: FcUnmappedRow) => {
     const key = `${u.sku}|${u.channel}`;
     setSaving(key);
     setMsg(null);
@@ -244,40 +335,44 @@ function UnmappedPanel({ items, loading, error, onRetry, names, onSaved }: { ite
     <div id="fc-unmapped" className="glass rounded-2xl border border-border p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-sm font-extrabold">Unmapped SKUs (3 months + last 30 days)</h2>
-          <p className="text-xs text-muted-foreground">These sales are not in any product above. Pick a product (or type a new name) and save; the forecast updates.</p>
+          <h2 className="text-sm font-extrabold">#N/A — SKUs not in SKUID,NAME</h2>
+          <p className="text-xs text-muted-foreground">These sales are in no product above (HOW TO DO step 2: add the SKU and its product). Pick a product or type a new name and save; the forecast updates.</p>
         </div>
         {msg && <span className={`text-xs font-semibold ${msg.ok ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400"}`}>{msg.text}</span>}
       </div>
       <datalist id="fc-product-names">{names.map((n) => <option key={n} value={n} />)}</datalist>
-      {loading ? (
-        <p className="mt-3 flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading…</p>
-      ) : error ? (
-        <div className="mt-3"><QueryErrorState message={`The unmapped-SKU list couldn't load: ${error}`} onRetry={onRetry} /></div>
-      ) : !items.length ? (
-        <p className="mt-3 flex items-center gap-1.5 text-xs font-semibold text-green-700 dark:text-green-400"><CheckCircle2 className="h-3.5 w-3.5" /> Every SKU sold in the 3 months and the last 30 days is mapped to a product.</p>
+      {!items.length ? (
+        <p className="mt-3 flex items-center gap-1.5 text-xs font-semibold text-green-700 dark:text-green-400"><CheckCircle2 className="h-3.5 w-3.5" /> Every SKU sold in the window is in SKUID,NAME.</p>
       ) : (
         <div className="mt-3 overflow-x-auto">
           <table className="w-full text-xs">
             <thead className="text-[11px] font-bold uppercase tracking-wide text-muted-foreground">
-              <tr><th className="px-2 py-2 text-left">SKU</th><th className="px-2 py-2 text-left">Channel</th><th className="px-2 py-2 text-right">Units</th><th className="px-2 py-2 text-left">Title</th><th className="px-2 py-2 text-left">Product</th></tr>
+              <tr><th className="px-2 py-2 text-left">SKU</th><th className="px-2 py-2 text-left">Channel</th><th className="px-2 py-2 text-right">Lines</th><th className="px-2 py-2 text-right">Units</th><th className="px-2 py-2 text-left">Title</th><th className="px-2 py-2 text-left">Product</th></tr>
             </thead>
             <tbody>
               {items.map((u) => {
                 const key = `${u.sku}|${u.channel}`;
+                const hint = cleanedName(u);
                 return (
                   <tr key={key} className="border-t border-border">
-                    <td className="px-2 py-2 font-mono font-semibold">{u.sku}</td>
+                    <td className="px-2 py-2 font-mono font-semibold">{JSON.stringify(u.sku).slice(1, -1)}</td>
                     <td className="px-2 py-2">{FC_CHANNEL_LABEL[u.channel] ?? u.channel}</td>
-                    <td className="px-2 py-2 text-right tabular-nums">{int(u.units_90d)}</td>
-                    <td className="max-w-xs truncate px-2 py-2 text-muted-foreground" title={u.sample_title ?? ""}>{u.sample_title ?? ""}</td>
+                    <td className="px-2 py-2 text-right tabular-nums">{int(u.lines)}</td>
+                    <td className="px-2 py-2 text-right tabular-nums">{int(u.qty)}</td>
+                    <td className="max-w-xs truncate px-2 py-2 text-muted-foreground" title={u.title ?? ""}>{u.title ?? ""}</td>
                     <td className="px-2 py-2">
-                      <div className="flex items-center gap-1.5">
-                        <input list="fc-product-names" value={draft[key] ?? ""} onChange={(e) => setDraft((d) => ({ ...d, [key]: e.target.value }))} placeholder="Product name" className="w-64 rounded-md border border-border bg-background px-2 py-1 text-xs" />
-                        <button onClick={() => save(u)} disabled={saving !== null || !(draft[key] ?? "").trim()} className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60">
-                          {saving === key ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Save"}
-                        </button>
-                      </div>
+                      {hint ? (
+                        <span className="text-[11px] text-sky-800 dark:text-sky-300" title="The SKU has a hidden character or a space; the saved map can't hold that spelling">
+                          Matches <b>{hint}</b> with the cleaned lookup
+                        </span>
+                      ) : (
+                        <div className="flex items-center gap-1.5">
+                          <input list="fc-product-names" value={draft[key] ?? ""} onChange={(e) => setDraft((d) => ({ ...d, [key]: e.target.value }))} placeholder="Product name" className="w-64 rounded-md border border-border bg-background px-2 py-1 text-xs" />
+                          <button onClick={() => save(u)} disabled={saving !== null || !(draft[key] ?? "").trim()} className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60">
+                            {saving === key ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Save"}
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );

@@ -1,35 +1,85 @@
-// FC Forecast tab (2026-11-20) — data access. Every number comes from the SQL functions in
-// supabase/migrations/20261120130000_fc_forecast_functions.sql (+ 20261120140000), one small RPC each.
+// FC Forecast tab — data access (2026-11-20; 2026-12-08: the page computes everything with src/lib/fcEngine.ts).
+// The engine gets what the team pastes by hand: the five channels' self-ship sales lines (fc_sales_lines(),
+// supabase/migrations/20261120150000_fc_forecast_review_fixes.sql), the SKUID,NAME map and the product list.
 
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import { normalizeSku } from "@/lib/sellerFlexShipments";
-import type { FcRow, FcSourceDate, FcUnmapped } from "@/lib/fcForecastRules";
+import type { FcSourceDate } from "@/lib/fcForecastRules";
+import type { FcChannel, FcLine, FcMapRow } from "@/lib/fcEngine";
 
 export const FC_KEYS = {
-  forecast: (asOf: string) => ["fc_forecast", asOf] as const,
-  unmapped: (asOf: string) => ["fc_unmapped_skus", asOf] as const,
+  lines: (from: string, to: string) => ["fc_sales_lines", from, to] as const,
+  map: ["fc_sku_product_map"] as const,
+  productList: ["fc_products_active"] as const,
   sources: ["fc_source_dates"] as const,
   products: ["fc_product_names"] as const,
 };
 
-const num = (v: unknown) => (v === null || v === undefined ? 0 : Number(v));
+const CHANNELS = new Set<FcChannel>(["amazon", "flipkart", "meesho", "website", "sellerflex"]);
+/** The API answers at most this many rows per request (Supabase default). */
+export const API_ROW_LIMIT = 1000;
 
-export async function fetchFcForecast(asOf: string): Promise<FcRow[]> {
-  const { data, error } = await supabasePublic.rpc("fc_forecast", { p_as_of: asOf }, { get: true });
-  if (error) throw new Error(error.message);
-  return (data ?? []).map((r: Record<string, unknown>) => ({
-    ...(r as unknown as FcRow),
-    block1: num(r.block1), block2: num(r.block2), block3: num(r.block3),
-    peak: num(r.peak), last30: num(r.last30), max_units: num(r.max_units), min_stock: num(r.min_stock),
-    ch_amazon: num(r.ch_amazon), ch_flipkart: num(r.ch_flipkart), ch_meesho: num(r.ch_meesho),
-    ch_website: num(r.ch_website), ch_sellerflex: num(r.ch_sellerflex),
-  }));
+const addDay = (d: string, n: number) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+
+async function linesFor(from: string, to: string): Promise<FcLine[]> {
+  const { data, error } = await supabasePublic.rpc("fc_sales_lines", { p_from: from, p_to: to }, { get: true });
+  if (error) throw new Error(`Sales lines ${from} – ${to}: ${error.message}`);
+  const rows = (data ?? []) as { day: string; channel: string; sku: string | null; title: string | null; units: number | string | null }[];
+  if (rows.length >= API_ROW_LIMIT) throw new RangeError(`${from}…${to}`);
+  return rows.map((r) => {
+    if (!CHANNELS.has(r.channel as FcChannel)) throw new Error(`Unknown channel "${r.channel}" in fc_sales_lines`);
+    return { date: String(r.day).slice(0, 10), channel: r.channel as FcChannel, sku: r.sku, title: r.title, qty: Number(r.units ?? 0) };
+  });
 }
 
-export async function fetchFcUnmapped(asOf: string): Promise<FcUnmapped[]> {
-  const { data, error } = await supabasePublic.rpc("fc_unmapped_skus", { p_as_of: asOf }, { get: true });
-  if (error) throw new Error(error.message);
-  return (data ?? []).map((r: Record<string, unknown>) => ({ ...(r as unknown as FcUnmapped), units_90d: num(r.units_90d) }));
+/**
+ * Every self-ship sales line from `from` to `to`, fetched two days at a time (one day when two days pass the API's
+ * row limit). No paging with offsets, so a line can never be read twice or skipped; a single day over the limit
+ * stops with an error rather than coming back short.
+ */
+export async function fetchFcLines(from: string, to: string, onProgress?: (done: number, total: number) => void): Promise<FcLine[]> {
+  const chunks: [string, string][] = [];
+  for (let d = from; d <= to; d = addDay(d, 2)) chunks.push([d, addDay(d, 1) > to ? to : addDay(d, 1)]);
+  const out: FcLine[][] = new Array(chunks.length);
+  const get = async (a: string, b: string): Promise<FcLine[]> => {
+    try {
+      return await linesFor(a, b);
+    } catch (e) {
+      if (!(e instanceof RangeError)) throw e;
+      if (a === b) throw new Error(`More than ${API_ROW_LIMIT - 1} sales lines on ${a}; the forecast can't load that day safely.`);
+      return [...(await get(a, a)), ...(await get(b, b))];
+    }
+  };
+  let next = 0, done = 0;
+  const worker = async () => {
+    while (next < chunks.length) {
+      const i = next++;
+      out[i] = await get(chunks[i][0], chunks[i][1]);
+      onProgress?.(++done, chunks.length);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, chunks.length) }, worker));
+  // Date order, then a fixed order within the day, so the same data always gives the same ALL IN ONE.
+  return out.flat().sort((x, y) => x.date.localeCompare(y.date) || x.channel.localeCompare(y.channel) || (x.sku ?? "").localeCompare(y.sku ?? "") || (x.title ?? "").localeCompare(y.title ?? "") || x.qty - y.qty);
+}
+
+/** SKUID,NAME as stored (one row per SKU, the workbook's first match; seeded from the 18.11 sheet). */
+export async function fetchFcMap(): Promise<FcMapRow[]> {
+  const out: FcMapRow[] = [];
+  for (let from = 0; ; from += API_ROW_LIMIT) {
+    const m = await supabasePublic.from("fc_sku_product_map").select("sku, product").order("sku").range(from, from + API_ROW_LIMIT - 1);
+    if (m.error) throw new Error(m.error.message);
+    out.push(...(m.data ?? []).map((r: { sku: string; product: string }) => ({ sku: r.sku, product: r.product })));
+    if ((m.data ?? []).length < API_ROW_LIMIT) break;
+  }
+  return out;
+}
+
+/** FORECAST SHEET column A: the active products, in name order. */
+export async function fetchFcProductList(): Promise<string[]> {
+  const p = await supabasePublic.from("fc_products").select("product").eq("active", true).order("product");
+  if (p.error) throw new Error(p.error.message);
+  return (p.data ?? []).map((r: { product: unknown }) => String(r.product));
 }
 
 export async function fetchFcSourceDates(): Promise<FcSourceDate[]> {

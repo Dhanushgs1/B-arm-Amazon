@@ -62,21 +62,6 @@ test("fcFileName follows the client's naming", () => {
   assert.equal(fcFileName("2026-11-19"), "FC forecast sheet on 19-11-2026.xlsx");
 });
 
-test("fcWorkbook writes the client's FORECAST SHEET columns plus DETAIL and UNMAPPED SKUS", async () => {
-  const XLSX = await import("xlsx");
-  const { fcWorkbook } = await import("./fcForecastExport.ts");
-  const row = { product: "MRD white", block1: 9, block2: 4, block3: 2, peak: 9, last30: 9, max_units: 9, min_stock: 14,
-    ch_amazon: 5, ch_flipkart: 4, ch_meesho: 0, ch_website: 0, ch_sellerflex: 0,
-    b1_from: "2026-10-21", b1_to: "2026-11-19", b2_from: "2026-09-21", b2_to: "2026-10-20", b3_from: "2026-08-22", b3_to: "2026-09-20" };
-  const wb = fcWorkbook([row], [{ sku: "X-1", channel: "meesho", units_90d: 3, sample_title: "t" }], "2026-11-19");
-  assert.deepEqual(wb.SheetNames, ["FORECAST SHEET", "DETAIL", "UNMAPPED SKUS"]);
-  const fc = XLSX.utils.sheet_to_json(wb.Sheets["FORECAST SHEET"], { header: 1 });
-  assert.deepEqual(fc[0], ["PRODUCT NAME", "peak data in 3 months", "last 30 days", "max", "Minimum stock needed"]);
-  assert.deepEqual(fc[1], ["MRD white", 9, 9, 9, 14]);
-  const um = XLSX.utils.sheet_to_json(wb.Sheets["UNMAPPED SKUS"], { header: 1 });
-  assert.deepEqual(um[1], ["X-1", "Meesho", 3, "t"]);
-});
-
 test("unmappedKpi shows a dash, not 0, when the unmapped list failed to load", async () => {
   const { unmappedKpi } = await import("./fcForecastRules.ts");
   assert.deepEqual(unmappedKpi(undefined, true), { value: "–", ok: false });

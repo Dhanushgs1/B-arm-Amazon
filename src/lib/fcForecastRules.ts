@@ -1,18 +1,10 @@
-// FC Forecast tab (2026-11-20) — pure rules shared by the page and the xlsx export. The numbers themselves
-// come from the SQL function fc_forecast(); minStock() mirrors its rule for display checks and tests.
+// FC Forecast tab (2026-11-20) — date windows and page helpers. The numbers come from src/lib/fcEngine.ts
+// (2026-12-08), the one engine behind the page, the xlsx download and the reconciliation script.
 // Rule (client's FC forecast sheet, "HOW TO DO" tab): min stock = MAX(ROUND(MAX(peak month, last 30 days) x 1.5), 5).
 // Windows (2026-12-08, matches the sheet's PIVOT 3 MONTHS): block1/2/3 = the latest/previous/oldest of the last
 // 3 COMPLETE calendar months up to as_of (as_of on a month's last day counts that month); last 30 days =
 // as_of−29…as_of. Same windows as fc_month_windows() in supabase/migrations/20261208120000_fc_forecast_calendar_months.sql.
 
-export type FcRow = {
-  product: string;
-  block1: number; block2: number; block3: number;
-  peak: number; last30: number; max_units: number; min_stock: number;
-  ch_amazon: number; ch_flipkart: number; ch_meesho: number; ch_website: number; ch_sellerflex: number;
-  b1_from: string; b1_to: string; b2_from: string; b2_to: string; b3_from: string; b3_to: string;
-};
-export type FcUnmapped = { sku: string; channel: string; units_90d: number; sample_title: string | null };
 export type FcSourceDate = { channel: string; source: string; max_day: string | null };
 
 export const FC_CHANNELS = ["amazon", "flipkart", "meesho", "website", "sellerflex"] as const;
@@ -54,10 +46,8 @@ export function monthLabel([from]: [string, string]): string {
   return new Date(`${from}T00:00:00Z`).toLocaleDateString("en-GB", { month: "short", year: "numeric", timeZone: "UTC" });
 }
 
-/** MAX(ROUND(units x 1.5), 5), rounding half up like Excel/Postgres numeric round(). */
-export function minStock(maxUnits: number): number {
-  return Math.max(Math.floor(maxUnits * 1.5 + 0.5), 5);
-}
+/** MAX(ROUND(units x 1.5), 5) — the engine's rule (fcEngine.minStockOf), kept here for older callers. */
+export { minStockOf as minStock } from "./fcEngine.ts";
 
 /** Channels whose newest data (newest of their sources) is before asOf, or that have no data. */
 export function staleChannels(dates: FcSourceDate[], asOf: string): string[] {
@@ -81,7 +71,7 @@ export function rangeLabel([from, to]: [string, string]): string {
 }
 
 /** Unmapped-SKU KPI: a failed load shows "–" and never reads as "all mapped" (review fix, 2026-11-20). */
-export function unmappedKpi(items: FcUnmapped[] | undefined, failed: boolean): { value: string; ok: boolean } {
+export function unmappedKpi(items: readonly unknown[] | undefined, failed: boolean): { value: string; ok: boolean } {
   if (failed || !items) return { value: "–", ok: false };
   return { value: String(items.length), ok: items.length === 0 };
 }

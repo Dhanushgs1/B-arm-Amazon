@@ -7,7 +7,7 @@ import { parseGodownSheet, parseNotRestockedStock, buildConsolidated, componentN
 const HEAD = ["Products", null, null, null, "SKU", "FBA", "Inbound shipped", "unfulfillable", "Final Stock in Warehouse", "QC Godown stock sheet", "Packing godown stock sheet",
   "Stock as on 26.08.2026", null, null, null, "Stock as on 25.08.2026", null, null, null, "Stock as on 24.08.2026", null, null, null];
 const SUB = [null, "Product", null, "Qty"];
-const row = (listing: string, master: string, stock: [number, number, number, number, number], outs: [number, number, number]) =>
+const row = (listing: string, master: string, stock: [number, number, number, number, number], outs: [number, number, number]): (string | number | null)[] =>
   [listing, "A", "1", master, "", "", ...stock, 0, 0, outs[0], 0, 0, 0, outs[1], 0, 0, 0, outs[2], 0];
 
 test("blockDate reads the godown's date headers", () => {

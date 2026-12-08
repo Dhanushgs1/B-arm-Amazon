@@ -8,7 +8,7 @@ import { FileSpreadsheet, Radio, Layers, ClipboardList } from "lucide-react";
 //   Inventory          = uploaded Amazon FBA Inventory report (barm_amazon_fba_inventory)
 //   Live Inventory     = SellerMate API
 //   Consolidated Stock = uploaded godown stock sheet (barm_godown_stock / barm_godown_daily)
-//   FC Forecast        = min stock for our own warehouse from self-ship sales (fc_forecast(), 2026-11-20)
+//   FC Forecast        = min stock for our own warehouse from self-ship sales (src/lib/fcEngine.ts, 2026-12-08)
 // (Godown Analytics was removed from the dashboard, user 2026-10-16.)
 export function InventoryTabs() {
   const pathname = usePathname();
