@@ -16,6 +16,7 @@ import { readEmailSettings } from "@/lib/emailSettingsStore";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
 import { emailSendingPaused } from "@/lib/emailPause";
+import { fcWeeklyCronEnabled } from "@/lib/fcWeeklySwitch";
 import { fetchFcLines, fetchFcMap, fetchFcProductList, fetchFcSourceDates } from "@/lib/fcForecastData";
 import { yesterdayIst } from "@/lib/fcForecastRules";
 import { buildFcWorkbook } from "@/lib/fcWorkbook";
@@ -75,6 +76,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const body = req.body || {};
   // B-ARM only: the FC sheet, its tables and its recipients belong to slot B.
   if (internal && body.slot && body.slot !== "B") return res.status(200).json({ status: "skipped", reason: "FC forecast is B-ARM only" });
+  // The scheduled run stays off until FC_WEEKLY_EMAILS_ENABLED is set (src/lib/fcWeeklySwitch.ts): no read, no snapshot, no mail.
+  if (internal && !fcWeeklyCronEnabled()) return res.status(200).json({ status: "disabled", reason: "FC weekly emails are switched off (FC_WEEKLY_EMAILS_ENABLED is not set)" });
   const s = await readEmailSettings("B");
   const trigger = internal ? "cron" : "manual";
   const now = new Date();
