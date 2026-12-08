@@ -333,23 +333,24 @@ function UnmappedPanel({ items, cleaned, mode, names, mapRows, onSaved }: {
   const pending = items.length;
   const pendingUnits = items.reduce((a, u) => a + u.qty, 0);
 
-  const save = async (u: FcUnmappedRow) => {
+  const save = async (u: FcUnmappedRow, exactProduct?: string) => {
+    const exact = exactProduct !== undefined;
     const key = keyOf(u);
-    const product = (draft[key] ?? "").trim();
+    const product = (exactProduct ?? draft[key] ?? "").trim();
     const fail = (text: string) => setErrs((e) => ({ ...e, [key]: text }));
     setErrs((e) => ({ ...e, [key]: "" }));
     setMsg(null);
     if (!product) return fail("Type a product name or choose one from the list.");
     if (product.length > 200) return fail("The product name is too long (200 characters at most).");
-    const sku = normalizeSku(u.sku ?? "");
-    const clash = mapRows.find((m) => normalizeSku(m.sku ?? "") === sku);
+    const sku = exact ? (u.sku ?? "").toLowerCase() : normalizeSku(u.sku ?? "");
+    const clash = mapRows.find((m) => (exact ? (m.sku ?? "").toLowerCase() : normalizeSku(m.sku ?? "")) === sku);
     if (clash) return fail(`Already mapped to "${clash.product}". Not changed.`);
     setSavingKey(key);
     try {
-      await saveSkuMappings([{ sku: u.sku, product }]);
+      await saveSkuMappings([{ sku: u.sku, product, exact }]);
       await onSaved();
       setDraft((d) => { const n = { ...d }; delete n[key]; return n; });
-      setMsg(`Saved: ${sku} → ${product}. The forecast is recalculated.`);
+      setMsg(`Saved: ${JSON.stringify(sku).slice(1, -1)} → ${product}. The forecast is recalculated.`);
     } catch (e) {
       fail(e instanceof Error ? e.message : "Save failed");
     } finally {
@@ -393,9 +394,15 @@ function UnmappedPanel({ items, cleaned, mode, names, mapRows, onSaved }: {
                       {!normalizeSku(u.sku) ? (
                         <span className="text-[11px] text-amber-800 dark:text-amber-300">No SKU on these orders — fix the order data at the source; a blank SKU can&apos;t be mapped</span>
                       ) : hint ? (
-                        <span className="text-[11px] text-sky-800 dark:text-sky-300" title="The SKU has a hidden character or a space; the saved map can't hold that spelling">
-                          Matches <b>{hint}</b> with the cleaned lookup
-                        </span>
+                        <div className="text-[11px] text-sky-800 dark:text-sky-300">
+                          Hidden character or space in this SKU. It matches <b>{hint}</b> with the cleaned lookup.
+                          <button onClick={() => save(u, hint)} disabled={savingKey !== null} aria-label={`Map exact SKU ${u.sku} to ${hint}`}
+                            title="Saves this exact spelling (with the hidden character) in SKUID,NAME, so the Excel lookup finds it"
+                            className="ml-2 inline-flex items-center gap-1 rounded-md border border-sky-400 bg-background px-2 py-0.5 font-bold text-sky-800 hover:bg-sky-50 disabled:opacity-50 dark:text-sky-200 dark:hover:bg-sky-950">
+                            {savingKey === key && <Loader2 className="h-3 w-3 animate-spin" />} Map exact SKU to {hint}
+                          </button>
+                          {errs[key] && <p role="alert" className="mt-1 font-semibold text-red-700 dark:text-red-400">{errs[key]}</p>}
+                        </div>
                       ) : (
                         <>
                           <div className="flex items-center gap-1.5">

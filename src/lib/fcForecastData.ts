@@ -170,8 +170,9 @@ export async function fetchFcProductNames(map: FcMapRow[]): Promise<string[]> {
  * whole batch if any SKU already has a mapping: an existing SKUID,NAME row is never changed from the page.
  * Returns how many were saved. The next forecast load picks them up.
  */
-export async function saveSkuMappings(items: { sku: string; product: string }[]): Promise<number> {
-  const rows = items.map((i) => ({ sku: normalizeSku(i.sku), product: i.product.trim() }));
+export async function saveSkuMappings(items: { sku: string; product: string; exact?: boolean }[]): Promise<number> {
+  // exact = the user approved mapping the SKU with its hidden characters / spaces as sold (the Excel lookup matches that spelling only).
+  const rows = items.map((i) => ({ sku: i.exact ? i.sku.toLowerCase() : normalizeSku(i.sku), product: i.product.trim() }));
   if (!rows.length) return 0;
   if (rows.some((r) => !r.sku || !r.product)) throw new Error("Every mapping needs a SKU and a product name.");
   if (new Set(rows.map((r) => r.sku)).size !== rows.length) throw new Error("The same SKU is proposed twice; keep one.");
@@ -182,8 +183,9 @@ export async function saveSkuMappings(items: { sku: string; product: string }[])
   } catch (e) {
     throw new Error(`Checking existing mappings failed: ${e instanceof Error ? e.message : "unknown error"}`);
   }
-  const bySku = new Map(saved.map((m) => [normalizeSku(m.sku ?? ""), m]));
-  const clash = rows.map((r) => ({ r, m: bySku.get(r.sku) })).filter((x) => x.m);
+  const bySku = new Map(saved.map((m) => [(m.sku ?? "").toLowerCase(), m]));
+  const bySkuClean = new Map(saved.map((m) => [normalizeSku(m.sku ?? ""), m]));
+  const clash = rows.map((r, i) => ({ r, m: items[i].exact ? bySku.get(r.sku) : bySkuClean.get(r.sku) })).filter((x) => x.m);
   if (clash.length) throw new Error(`Already mapped, not changed: ${clash.map((x) => `${x.m!.sku} → ${x.m!.product}`).join("; ")}`);
   const now = new Date().toISOString();
   const { error } = await supabasePublic.from("fc_sku_product_map").insert(rows.map((r) => ({ ...r, source: "dashboard", updated_at: now })));
