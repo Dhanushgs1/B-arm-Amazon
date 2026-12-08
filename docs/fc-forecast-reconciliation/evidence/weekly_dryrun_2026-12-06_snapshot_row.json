@@ -1,0 +1,102 @@
+[
+ {
+  "as_of": "2026-12-06",
+  "trigger": "cron",
+  "recipients": "to: dry-run@example.invalid",
+  "months": [
+   [
+    "2026-09-01",
+    "2026-09-30"
+   ],
+   [
+    "2026-10-01",
+    "2026-10-31"
+   ],
+   [
+    "2026-11-01",
+    "2026-11-30"
+   ]
+  ],
+  "last30": [
+   "2026-11-07",
+   "2026-12-06"
+  ],
+  "checks": [
+   {
+    "name": "Every channel has data up to the as-of date (Seller Flex: within 6 days)",
+    "ok": false,
+    "blocking": true,
+    "detail": "Not up to date: Seller Flex (data to 2026-11-17) — upload the Seller Flex shipments CSV"
+   },
+   {
+    "name": "Every channel has sales in each month and in the last 30 days",
+    "ok": true,
+    "blocking": true,
+    "detail": "Sales in all 4 windows for all 5 channels"
+   },
+   {
+    "name": "No marketplace gap of 5 days or more",
+    "ok": true,
+    "blocking": true,
+    "detail": "Amazon, Flipkart and Meesho have sales on every stretch of 5 days"
+   },
+   {
+    "name": "SKU map and product list loaded",
+    "ok": true,
+    "blocking": true,
+    "detail": "1515 SKUs, 186 active products"
+   },
+   {
+    "name": "#N/A SKUs (sold, not in SKUID,NAME)",
+    "ok": false,
+    "blocking": false,
+    "detail": "16 SKUs, 28 units in the 3 months — map them on the FC Forecast page"
+   }
+  ],
+  "summary": {
+   "products": 191,
+   "addedProducts": 5,
+   "totalMinStock": 17743,
+   "naProducts": 7,
+   "unmappedSkus": 16,
+   "unmappedUnits3m": 28,
+   "linesPerChannel": {
+    "amazon": {
+     "lines3m": 7745,
+     "units3m": 8353,
+     "lines30": 2382,
+     "units30": 2576
+    },
+    "flipkart": {
+     "lines3m": 14551,
+     "units3m": 14911,
+     "lines30": 4224,
+     "units30": 4317
+    },
+    "meesho": {
+     "lines3m": 1962,
+     "units3m": 1962,
+     "lines30": 646,
+     "units30": 646
+    },
+    "website": {
+     "lines3m": 306,
+     "units3m": 371,
+     "lines30": 198,
+     "units30": 264
+    },
+    "sellerflex": {
+     "lines3m": 1208,
+     "units3m": 1321,
+     "lines30": 167,
+     "units30": 188
+    }
+   },
+   "cleanedLookupChanges": 1
+  },
+  "status": "waiting",
+  "forecast": null,
+  "xlsx_storage_path": null,
+  "error": "Not sent — data for 2026-12-06 is not complete: Every channel has data up to the as-of date (Seller Flex: within 6 days): Not up to date: Seller Flex (data to 2026-11-17) — upload the Seller Flex shipments CSV. Tries again on the next daily run."
+ }
+]

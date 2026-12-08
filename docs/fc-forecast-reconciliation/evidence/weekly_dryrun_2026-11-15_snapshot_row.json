@@ -1,0 +1,102 @@
+[
+ {
+  "as_of": "2026-11-15",
+  "trigger": "cron",
+  "recipients": "to: dry-run@example.invalid",
+  "months": [
+   [
+    "2026-08-01",
+    "2026-08-31"
+   ],
+   [
+    "2026-09-01",
+    "2026-09-30"
+   ],
+   [
+    "2026-10-01",
+    "2026-10-31"
+   ]
+  ],
+  "last30": [
+   "2026-10-17",
+   "2026-11-15"
+  ],
+  "checks": [
+   {
+    "name": "Every channel has data up to the as-of date",
+    "ok": true,
+    "blocking": true,
+    "detail": "All five channels reach 2026-11-15"
+   },
+   {
+    "name": "Every channel has sales in each month and in the last 30 days",
+    "ok": true,
+    "blocking": true,
+    "detail": "Sales in all 4 windows for all 5 channels"
+   },
+   {
+    "name": "No marketplace gap of 5 days or more",
+    "ok": false,
+    "blocking": true,
+    "detail": "Days with no sales: Flipkart 11 days from 2026-08-01; Meesho 12 days from 2026-08-01"
+   },
+   {
+    "name": "SKU map and product list loaded",
+    "ok": true,
+    "blocking": true,
+    "detail": "1515 SKUs, 186 active products"
+   },
+   {
+    "name": "#N/A SKUs (sold, not in SKUID,NAME)",
+    "ok": false,
+    "blocking": false,
+    "detail": "10 SKUs, 11 units in the 3 months — map them on the FC Forecast page"
+   }
+  ],
+  "summary": {
+   "products": 190,
+   "addedProducts": 4,
+   "totalMinStock": 17750,
+   "naProducts": 3,
+   "unmappedSkus": 10,
+   "unmappedUnits3m": 11,
+   "linesPerChannel": {
+    "amazon": {
+     "lines3m": 7459,
+     "units3m": 8020,
+     "lines30": 2536,
+     "units30": 2703
+    },
+    "flipkart": {
+     "lines3m": 13604,
+     "units3m": 13938,
+     "lines30": 4011,
+     "units30": 4104
+    },
+    "meesho": {
+     "lines3m": 1750,
+     "units3m": 1750,
+     "lines30": 543,
+     "units30": 543
+    },
+    "website": {
+     "lines3m": 214,
+     "units3m": 223,
+     "lines30": 130,
+     "units30": 186
+    },
+    "sellerflex": {
+     "lines3m": 1302,
+     "units3m": 1417,
+     "lines30": 508,
+     "units30": 567
+    }
+   },
+   "cleanedLookupChanges": 1
+  },
+  "status": "waiting",
+  "forecast": null,
+  "xlsx_storage_path": null,
+  "error": "Not sent — data for 2026-11-15 is not complete: No marketplace gap of 5 days or more: Days with no sales: Flipkart 11 days from 2026-08-01; Meesho 12 days from 2026-08-01. Tries again on the next daily run."
+ }
+]
