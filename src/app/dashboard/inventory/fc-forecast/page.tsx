@@ -2,7 +2,8 @@
 
 // FC Forecast — the client's weekly "FC forecast sheet" (min stock per product for B-ARM's own warehouse),
 // rebuilt from Supabase instead of pasted by hand (2026-11-20, docs/superpowers/specs/2026-11-20-fc-forecast-design.md).
-// Min stock = MAX(ROUND(MAX(peak of three rolling 30-day blocks, last 30 days) x 1.5), 5), as of yesterday (IST).
+// Min stock = MAX(ROUND(MAX(peak of the last 3 complete calendar months, last 30 days) x 1.5), 5), as of yesterday (IST),
+// the rule of the client sheet's "HOW TO DO" tab (calendar months since 2026-12-08; rolling 30-day blocks before).
 
 import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -11,7 +12,7 @@ import { KPICard } from "@/components/KPICard";
 import { QueryErrorState } from "@/components/QueryErrorState";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import { FC_KEYS, fetchFcForecast, fetchFcProductNames, fetchFcSourceDates, fetchFcUnmapped, saveSkuMapping } from "@/lib/fcForecastData";
-import { blocks, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL, type FcRow, type FcUnmapped } from "@/lib/fcForecastRules";
+import { blocks, last30Range, monthLabel, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL, type FcRow, type FcUnmapped } from "@/lib/fcForecastRules";
 import { exportFcWorkbook } from "@/lib/fcForecastExport";
 import { uploadSellerFlexCsv } from "@/lib/sellerFlexUpload";
 import { Loader2, Upload, Download, Search, CheckCircle2, AlertTriangle } from "lucide-react";
@@ -20,7 +21,7 @@ const int = (v: number | null | undefined) => new Intl.NumberFormat("en-IN", { m
 const dateLong = (iso: string | null | undefined) =>
   iso ? new Date(iso + "T00:00:00Z").toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : "no data";
 
-type SortKey = "product" | "block3" | "block2" | "block1" | "peak" | "max_units" | "min_stock" | "ch_amazon" | "ch_flipkart" | "ch_meesho" | "ch_website" | "ch_sellerflex";
+type SortKey = "product" | "block3" | "block2" | "block1" | "peak" | "last30" | "max_units" | "min_stock" | "ch_amazon" | "ch_flipkart" | "ch_meesho" | "ch_website" | "ch_sellerflex";
 
 export default function FcForecastPage() {
   const qc = useQueryClient();
@@ -38,6 +39,7 @@ export default function FcForecastPage() {
   const productNames = useQuery({ queryKey: FC_KEYS.products, queryFn: fetchFcProductNames, staleTime: 10 * 60 * 1000 });
 
   const b = blocks(asOf);
+  const l30 = last30Range(asOf);
   const stale = useMemo(() => staleChannels(sources.data ?? [], asOf), [sources.data, asOf]);
   const newestByChannel = useMemo(() => {
     const m = new Map<string, string | null>();
@@ -102,7 +104,7 @@ export default function FcForecastPage() {
         <div>
           <h1 className="text-2xl font-extrabold tracking-tight">FC Forecast</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Minimum stock for our own warehouse = MAX(ROUND(highest 30-day block of the last 90 days × 1.5), 5). Self-ship orders only (no FBA / FBF), cancelled orders left out.
+            Minimum stock for our own warehouse = MAX(ROUND(MAX(highest month of the last 3 complete months, last 30 days) × 1.5), 5), as in the FC forecast sheet&apos;s HOW TO DO. Self-ship orders only (no FBA / FBF), cancelled orders left out.
           </p>
         </div>
         <InventoryTabs />
@@ -160,10 +162,10 @@ export default function FcForecastPage() {
       ) : (
         <>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-            <KPICard title="Products" value={int(forecast.data?.length)} subtitle="Client list + any product sold in 90 days" accent="purple" />
+            <KPICard title="Products" value={int(forecast.data?.length)} subtitle="Client list + any product sold in the 3 months" accent="purple" />
             <KPICard title="Total minimum stock" value={int(totalMin)} subtitle="Units, all products" accent="green" />
-            <KPICard title="Last 30 days sold" value={int((forecast.data ?? []).reduce((a, r) => a + r.last30, 0))} subtitle={rangeLabel(b.b1)} accent="blue" />
-            <KPICard title="Unmapped SKUs" value={umKpi.value} subtitle={unmapped.isError ? "Couldn't load the unmapped list" : `${int(unmappedUnits)} units in 90 days not in any product`} accent="orange" />
+            <KPICard title="Last 30 days sold" value={int((forecast.data ?? []).reduce((a, r) => a + r.last30, 0))} subtitle={rangeLabel(l30)} accent="blue" />
+            <KPICard title="Unmapped SKUs" value={umKpi.value} subtitle={unmapped.isError ? "Couldn't load the unmapped list" : `${int(unmappedUnits)} units in the 3 months + last 30 days not in any product`} accent="orange" />
           </div>
 
           <div className="relative max-w-sm">
@@ -176,10 +178,11 @@ export default function FcForecastPage() {
               <thead className="bg-muted/60 text-[11px] font-bold uppercase tracking-wide text-muted-foreground">
                 <tr>
                   {head("product", "Product", undefined, "sticky left-0 z-10 bg-muted px-2.5 py-2.5 text-left cursor-pointer select-none")}
-                  {head("block3", "Block 3", rangeLabel(b.b3))}
-                  {head("block2", "Block 2", rangeLabel(b.b2))}
-                  {head("block1", "Last 30 days", rangeLabel(b.b1))}
-                  {head("peak", "Peak")}
+                  {head("block3", monthLabel(b.b3), rangeLabel(b.b3))}
+                  {head("block2", monthLabel(b.b2), rangeLabel(b.b2))}
+                  {head("block1", monthLabel(b.b1), rangeLabel(b.b1))}
+                  {head("peak", "Peak month")}
+                  {head("last30", "Last 30 days", rangeLabel(l30))}
                   {head("max_units", "Max")}
                   {head("min_stock", "Min stock")}
                   {FC_CHANNELS.map((c) => head(`ch_${c}` as SortKey, FC_CHANNEL_LABEL[c], "last 30 days"))}
@@ -193,6 +196,7 @@ export default function FcForecastPage() {
                     <td className={td}>{int(r.block2)}</td>
                     <td className={td}>{int(r.block1)}</td>
                     <td className={td}>{int(r.peak)}</td>
+                    <td className={td}>{int(r.last30)}</td>
                     <td className={td}>{int(r.max_units)}</td>
                     <td className={`${td} font-extrabold text-indigo-700 dark:text-indigo-300`}>{int(r.min_stock)}</td>
                     <td className={td}>{int(r.ch_amazon)}</td>
@@ -203,7 +207,7 @@ export default function FcForecastPage() {
                   </tr>
                 ))}
                 {!rows.length && (
-                  <tr><td colSpan={12} className="px-3 py-10 text-center text-muted-foreground">No products match.</td></tr>
+                  <tr><td colSpan={13} className="px-3 py-10 text-center text-muted-foreground">No products match.</td></tr>
                 )}
               </tbody>
             </table>
@@ -240,7 +244,7 @@ function UnmappedPanel({ items, loading, error, onRetry, names, onSaved }: { ite
     <div id="fc-unmapped" className="glass rounded-2xl border border-border p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-sm font-extrabold">Unmapped SKUs (last 90 days)</h2>
+          <h2 className="text-sm font-extrabold">Unmapped SKUs (3 months + last 30 days)</h2>
           <p className="text-xs text-muted-foreground">These sales are not in any product above. Pick a product (or type a new name) and save; the forecast updates.</p>
         </div>
         {msg && <span className={`text-xs font-semibold ${msg.ok ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400"}`}>{msg.text}</span>}
@@ -251,7 +255,7 @@ function UnmappedPanel({ items, loading, error, onRetry, names, onSaved }: { ite
       ) : error ? (
         <div className="mt-3"><QueryErrorState message={`The unmapped-SKU list couldn't load: ${error}`} onRetry={onRetry} /></div>
       ) : !items.length ? (
-        <p className="mt-3 flex items-center gap-1.5 text-xs font-semibold text-green-700 dark:text-green-400"><CheckCircle2 className="h-3.5 w-3.5" /> Every SKU sold in the last 90 days is mapped to a product.</p>
+        <p className="mt-3 flex items-center gap-1.5 text-xs font-semibold text-green-700 dark:text-green-400"><CheckCircle2 className="h-3.5 w-3.5" /> Every SKU sold in the 3 months and the last 30 days is mapped to a product.</p>
       ) : (
         <div className="mt-3 overflow-x-auto">
           <table className="w-full text-xs">

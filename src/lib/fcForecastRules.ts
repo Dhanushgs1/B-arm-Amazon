@@ -1,7 +1,9 @@
 // FC Forecast tab (2026-11-20) — pure rules shared by the page and the xlsx export. The numbers themselves
 // come from the SQL function fc_forecast(); minStock() mirrors its rule for display checks and tests.
-// Rule (client's FC forecast sheet): min stock = MAX(ROUND(MAX(peak of 3 blocks, last 30 days) x 1.5), 5).
-// Windows (user, 2026-11-20): rolling, up to yesterday — B1 = as_of−29…as_of, B2 = −59…−30, B3 = −89…−60.
+// Rule (client's FC forecast sheet, "HOW TO DO" tab): min stock = MAX(ROUND(MAX(peak month, last 30 days) x 1.5), 5).
+// Windows (2026-12-08, matches the sheet's PIVOT 3 MONTHS): block1/2/3 = the latest/previous/oldest of the last
+// 3 COMPLETE calendar months up to as_of (as_of on a month's last day counts that month); last 30 days =
+// as_of−29…as_of. Same windows as fc_month_windows() in supabase/migrations/20261208120000_fc_forecast_calendar_months.sql.
 
 export type FcRow = {
   product: string;
@@ -31,12 +33,25 @@ export function yesterdayIst(now: Date = new Date()): string {
   return addDays(new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10), -1);
 }
 
+/** The last 3 complete calendar months up to asOf: b1 = latest, b3 = oldest. */
 export function blocks(asOf: string): { b1: [string, string]; b2: [string, string]; b3: [string, string] } {
-  return {
-    b1: [addDays(asOf, -29), asOf],
-    b2: [addDays(asOf, -59), addDays(asOf, -30)],
-    b3: [addDays(asOf, -89), addDays(asOf, -60)],
+  const next = new Date(`${addDays(asOf, 1)}T00:00:00Z`);
+  const month = (back: number): [string, string] => {
+    const from = new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() - 1 - back, 1));
+    const to = new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() - back, 0));
+    return [from.toISOString().slice(0, 10), to.toISOString().slice(0, 10)];
   };
+  return { b1: month(0), b2: month(1), b3: month(2) };
+}
+
+/** Rolling last 30 days ending asOf. */
+export function last30Range(asOf: string): [string, string] {
+  return [addDays(asOf, -29), asOf];
+}
+
+/** "Oct 2026" style label for a month block. */
+export function monthLabel([from]: [string, string]): string {
+  return new Date(`${from}T00:00:00Z`).toLocaleDateString("en-GB", { month: "short", year: "numeric", timeZone: "UTC" });
 }
 
 /** MAX(ROUND(units x 1.5), 5), rounding half up like Excel/Postgres numeric round(). */
