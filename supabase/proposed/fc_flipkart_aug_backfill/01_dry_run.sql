@@ -1,0 +1,7 @@
+-- 01_dry_run.sql (read-only). Paste the same VALUES list as 02_apply.sql into a temp table `panel_stage` first, then:
+--   insert candidates : select count(*) from panel_stage s where not exists (select 1 from public.barm_flipkart_order_report r where r.order_item_id = s.oi);   -- 2305
+--   skip (exists)     : the rest of the panel rows (3,408 of 5,713 Aug rows)
+--   status updates    : select s.oi, r.order_item_status, s.st from panel_stage s join public.barm_flipkart_order_report r on r.order_item_id = s.oi
+--                       where s.st = 'CANCELLED' and r.order_item_status <> 'CANCELLED';   -- 1 row (338477675417868101 APPROVAL_HOLD -> CANCELLED)
+--   conflicts         : 0 (no existing row is overwritten except that one status)
+-- FC effect (non-FBF, non-cancelled): +2,176 lines / +2,247 units.
