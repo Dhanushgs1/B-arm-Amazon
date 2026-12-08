@@ -75,6 +75,7 @@ async function runForSlot(req: NextApiRequest, slot: string, isMonday: boolean, 
         searchTermMonthly: !!(s.searchTermMonthly ?? slot === "B"),
         ratingDrop: isMonday && !!(s.ratingDropAlerts ?? slot === "B"),
         weekly: isMonday && !!s.weeklySummary,
+        fcForecastWeekly: slot === "B" ? (isMonday ? "Monday run (as of Sunday) if the data checks pass" : "retries a week still waiting") : false,
         monthly: isFirstOfMonth && !!s.monthlySummary,
       },
     };
@@ -143,6 +144,12 @@ async function runForSlot(req: NextApiRequest, slot: string, isMonday: boolean, 
   // most once per period (search-term-monthly-mail.ts). On by default for B-ARM.
   if (s.searchTermMonthly ?? slot === "B") {
     results.searchTermMonthly = await callReportEndpoint(req, "/api/search-term-monthly-mail", acct, `[${slot}] Search terms monthly`);
+  }
+  // FC Forecast weekly — B-ARM only. Monday: the FC forecast sheet as of Sunday (same engine as the FC Forecast
+  // page), mailed with the complete workbook once the data checks pass; a week whose data is not complete is
+  // retried on the following daily runs and mailed once. The route decides; see fc-forecast-weekly.ts.
+  if (slot === "B") {
+    results.fcForecastWeekly = await callReportEndpoint(req, "/api/fc-forecast-weekly", { slot, to: acct.to, cc: acct.cc }, `[${slot}] FC forecast weekly`);
   }
   if (isMonday && s.weeklySummary) {
     results.weekly = await callReportEndpoint(req, "/api/weekly-report", acct, `[${slot}] Weekly report`);

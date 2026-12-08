@@ -12,9 +12,11 @@ import { InventoryTabs } from "@/components/InventoryTabs";
 import { KPICard } from "@/components/KPICard";
 import { QueryErrorState } from "@/components/QueryErrorState";
 import { supabasePublic } from "@/lib/amazonReportUpload";
-import { FC_KEYS, fetchFcLines, fetchFcMap, fetchFcProductList, fetchFcProductNames, fetchFcSourceDates, saveSkuMapping } from "@/lib/fcForecastData";
-import { blocks, fcFileName, last30Range, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL } from "@/lib/fcForecastRules";
-import { CHANNEL_LABEL, NA, compareModes, runFcEngine, type FcEngineResult, type FcForecastRow, type FcUnmappedRow, type LookupMode } from "@/lib/fcEngine";
+import { FC_KEYS, fetchFcLines, fetchFcMap, fetchFcProductList, fetchFcProductNames, fetchFcSourceDates, saveSkuMappings } from "@/lib/fcForecastData";
+import { fcFileName, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL } from "@/lib/fcForecastRules";
+import { CHANNEL_LABEL, NA, runFcEngine, type FcEngineResult, type FcForecastRow, type FcMapRow, type FcUnmappedRow, type LookupMode } from "@/lib/fcEngine";
+import { runFcForecast, fcWindows } from "@/lib/fcForecastRun";
+import { normalizeSku } from "@/lib/sellerFlexShipments";
 import { buildFcWorkbook } from "@/lib/fcWorkbook";
 import { uploadSellerFlexCsv } from "@/lib/sellerFlexUpload";
 import { Loader2, Upload, Download, Search, CheckCircle2, AlertTriangle } from "lucide-react";
@@ -45,10 +47,8 @@ export default function FcForecastPage() {
   const [progress, setProgress] = useState<[number, number] | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const b = blocks(asOf);
-  const months: [[string, string], [string, string], [string, string]] = [b.b3, b.b2, b.b1];
-  const l30 = last30Range(asOf);
-  const from = months[0][0] < l30[0] ? months[0][0] : l30[0];
+  // The same windows and run as the weekly job and the download (src/lib/fcForecastRun.ts).
+  const { months, last30: l30, from } = fcWindows(asOf);
 
   const lines = useQuery({
     queryKey: FC_KEYS.lines(from, asOf),
@@ -58,17 +58,12 @@ export default function FcForecastPage() {
   const map = useQuery({ queryKey: FC_KEYS.map, queryFn: fetchFcMap });
   const productList = useQuery({ queryKey: FC_KEYS.productList, queryFn: fetchFcProductList });
   const sources = useQuery({ queryKey: FC_KEYS.sources, queryFn: fetchFcSourceDates });
-  const productNames = useQuery({ queryKey: FC_KEYS.products, queryFn: fetchFcProductNames, staleTime: 10 * 60 * 1000 });
+  const productNames = useQuery({ queryKey: FC_KEYS.products, queryFn: () => fetchFcProductNames(map.data ?? []), enabled: !!map.data, staleTime: 10 * 60 * 1000 });
 
   // Both lookups from the same data: "excel" is what the manual sheet does, "cleaned" is shown beside it.
   const runs = useMemo(() => {
     if (!lines.data || !map.data || !productList.data) return null;
-    const input = { lines: lines.data, map: map.data, products: productList.data, months, last30: l30, addMissingProducts: true };
-    const excel = runFcEngine({ ...input, mode: "excel" });
-    const cleaned = runFcEngine({ ...input, mode: "cleaned" });
-    return { excel, cleaned, diffs: compareModes(excel, cleaned) };
-    // months / l30 are derived from asOf
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return runFcForecast({ asOf, lines: lines.data, map: map.data, products: productList.data });
   }, [lines.data, map.data, productList.data, asOf]);
   const result: FcEngineResult | null = runs ? runs[mode] : null;
 
@@ -205,7 +200,7 @@ export default function FcForecastPage() {
 
       {loading ? (
         <div className="flex items-center gap-2 py-16 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" /> Reading sales {progress ? `(${progress[0]} of ${progress[1]} two-day batches)` : ""}…
+          <Loader2 className="h-4 w-4 animate-spin" /> Reading sales {progress ? `(${progress[0]} of ${progress[1]} months)` : ""}…
         </div>
       ) : failed ? (
         <QueryErrorState message={`The FC forecast couldn't load: ${(failed as Error)?.message ?? "unknown error"}`} onRetry={() => { lines.refetch(); map.refetch(); productList.refetch(); }} />
@@ -268,7 +263,11 @@ export default function FcForecastPage() {
             </table>
           </div>
 
-          <UnmappedPanel items={result.unmapped} cleaned={runs.cleaned} mode={mode} names={productNames.data ?? []} onSaved={refreshAll} />
+          <UnmappedPanel items={result.unmapped} cleaned={runs.cleaned} mode={mode} names={productNames.data ?? []} onSaved={refreshAll}
+            preview={(extra) => runFcEngine({ lines: lines.data ?? [], map: [...(map.data ?? []), ...extra], products: productList.data ?? [], months, last30: l30, mode: "excel", addMissingProducts: true })}
+            base={runs.excel} />
+
+          <WeeklyPanel />
         </>
       ) : null}
     </div>
@@ -306,37 +305,66 @@ function StagePanel({ result }: { result: FcEngineResult }) {
   );
 }
 
-function UnmappedPanel({ items, cleaned, mode, names, onSaved }: { items: FcUnmappedRow[]; cleaned: FcEngineResult; mode: LookupMode; names: string[]; onSaved: () => Promise<void> }) {
+
+type Proposal = { sku: string; channel: string; qty: number; product: string };
+
+/**
+ * #N/A SKUs → SKUID,NAME. Nothing is written while choosing: "Review" shows every proposed mapping with its effect on
+ * minimum stock (the engine re-run with the proposals), and only "Approve and save" writes them to fc_sku_product_map,
+ * all together. A SKU that already has a mapping is never overwritten from here.
+ */
+function UnmappedPanel({ items, cleaned, mode, names, onSaved, preview, base }: {
+  items: FcUnmappedRow[]; cleaned: FcEngineResult; mode: LookupMode; names: string[]; onSaved: () => Promise<void>;
+  preview: (extra: FcMapRow[]) => FcEngineResult; base: FcEngineResult;
+}) {
   const [draft, setDraft] = useState<Record<string, string>>({});
-  const [saving, setSaving] = useState<string | null>(null);
+  const [review, setReview] = useState<Proposal[] | null>(null);
+  const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const known = useMemo(() => new Set(names.map((n) => n.toLowerCase())), [names]);
   const cleanedName = (u: FcUnmappedRow) => {
     if (mode === "cleaned") return null;
     const r = cleaned.allInOne3m.find((x) => x.sku === u.sku && x.channel === u.channel) ?? cleaned.allInOne30.find((x) => x.sku === u.sku && x.channel === u.channel);
     return r && r.name !== NA ? r.name : null;
   };
+  const keyOf = (u: FcUnmappedRow) => `${u.sku}|${u.channel}`;
+  const proposals: Proposal[] = items.filter((u) => normalizeSku(u.sku) && !cleanedName(u) && (draft[keyOf(u)] ?? "").trim())
+    .map((u) => ({ sku: u.sku, channel: u.channel, qty: u.qty, product: draft[keyOf(u)].trim() }));
 
-  const save = async (u: FcUnmappedRow) => {
-    const key = `${u.sku}|${u.channel}`;
-    setSaving(key);
+  // Effect of the proposals on minimum stock (Excel lookup, as the weekly mail uses).
+  const impact = useMemo(() => {
+    if (!review) return [];
+    const after = preview(review.map((p) => ({ sku: normalizeSku(p.sku), product: p.product })));
+    const before = new Map(base.forecast.map((r) => [r.product.toLowerCase(), r.minStock]));
+    return after.forecast
+      .map((r) => ({ product: r.product, before: before.has(r.product.toLowerCase()) ? before.get(r.product.toLowerCase())! : null, after: r.minStock }))
+      .filter((r) => r.before !== r.after);
+  }, [review, preview, base]);
+
+  const approve = async () => {
+    if (!review) return;
+    setSaving(true);
     setMsg(null);
     try {
-      await saveSkuMapping(u.sku, draft[key] ?? "");
-      setMsg({ ok: true, text: `${u.sku} → ${(draft[key] ?? "").trim()} saved.` });
+      const n = await saveSkuMappings(review.map((p) => ({ sku: p.sku, product: p.product })));
+      setMsg({ ok: true, text: `${n} mapping${n === 1 ? "" : "s"} approved and saved to SKUID,NAME.` });
+      setReview(null);
+      setDraft({});
       await onSaved();
     } catch (e) {
       setMsg({ ok: false, text: e instanceof Error ? e.message : "Save failed" });
     } finally {
-      setSaving(null);
+      setSaving(false);
     }
   };
 
+  const cell = (v: number | typeof NA | null) => (v === null ? "not listed" : cellNum(v));
   return (
     <div id="fc-unmapped" className="glass rounded-2xl border border-border p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-sm font-extrabold">#N/A — SKUs not in SKUID,NAME</h2>
-          <p className="text-xs text-muted-foreground">These sales are in no product above (HOW TO DO step 2: add the SKU and its product). Pick a product or type a new name and save; the forecast updates.</p>
+          <p className="text-xs text-muted-foreground">These sales are in no product above (HOW TO DO step 2). Choose a product for each SKU, review the effect on minimum stock, then approve: only approved mappings are saved.</p>
         </div>
         {msg && <span className={`text-xs font-semibold ${msg.ok ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400"}`}>{msg.text}</span>}
       </div>
@@ -351,26 +379,28 @@ function UnmappedPanel({ items, cleaned, mode, names, onSaved }: { items: FcUnma
             </thead>
             <tbody>
               {items.map((u) => {
-                const key = `${u.sku}|${u.channel}`;
+                const key = keyOf(u);
                 const hint = cleanedName(u);
+                const v = (draft[key] ?? "").trim();
                 return (
                   <tr key={key} className="border-t border-border">
-                    <td className="px-2 py-2 font-mono font-semibold">{JSON.stringify(u.sku).slice(1, -1)}</td>
+                    <td className="px-2 py-2 font-mono font-semibold">{u.sku ? JSON.stringify(u.sku).slice(1, -1) : <i className="font-sans font-normal text-muted-foreground">(blank)</i>}</td>
                     <td className="px-2 py-2">{FC_CHANNEL_LABEL[u.channel] ?? u.channel}</td>
                     <td className="px-2 py-2 text-right tabular-nums">{int(u.lines)}</td>
                     <td className="px-2 py-2 text-right tabular-nums">{int(u.qty)}</td>
                     <td className="max-w-xs truncate px-2 py-2 text-muted-foreground" title={u.title ?? ""}>{u.title ?? ""}</td>
                     <td className="px-2 py-2">
-                      {hint ? (
-                        <span className="text-[11px] text-sky-800 dark:text-sky-300" title="The SKU has a hidden character or a space; the saved map can't hold that spelling">
+                      {!normalizeSku(u.sku) ? (
+                        <span className="text-[11px] text-amber-800 dark:text-amber-300">No SKU on these orders — fix the order data at the source; a blank SKU can&apos;t be mapped</span>
+                      ) : hint ? (
+                        <span className="text-[11px] text-sky-800 dark:text-sky-300" title="The SKU has a hidden character or a space; the saved map can&apos;t hold that spelling">
                           Matches <b>{hint}</b> with the cleaned lookup
                         </span>
                       ) : (
                         <div className="flex items-center gap-1.5">
-                          <input list="fc-product-names" value={draft[key] ?? ""} onChange={(e) => setDraft((d) => ({ ...d, [key]: e.target.value }))} placeholder="Product name" className="w-64 rounded-md border border-border bg-background px-2 py-1 text-xs" />
-                          <button onClick={() => save(u)} disabled={saving !== null || !(draft[key] ?? "").trim()} className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60">
-                            {saving === key ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Save"}
-                          </button>
+                          <input list="fc-product-names" value={draft[key] ?? ""} disabled={!!review}
+                            onChange={(e) => setDraft((d) => ({ ...d, [key]: e.target.value }))} placeholder="Product name" className="w-64 rounded-md border border-border bg-background px-2 py-1 text-xs" />
+                          {v && !known.has(v.toLowerCase()) && <span className="rounded bg-amber-100 px-1 text-[10px] font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300">new product</span>}
                         </div>
                       )}
                     </td>
@@ -379,7 +409,112 @@ function UnmappedPanel({ items, cleaned, mode, names, onSaved }: { items: FcUnma
               })}
             </tbody>
           </table>
+          {!review ? (
+            <button id="fc-review-mappings" onClick={() => setReview(proposals)} disabled={!proposals.length}
+              className="mt-3 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60">
+              Review {proposals.length || ""} mapping{proposals.length === 1 ? "" : "s"}
+            </button>
+          ) : (
+            <div id="fc-mapping-review" className="mt-3 rounded-xl border border-indigo-300 bg-indigo-50/60 p-3 dark:border-indigo-800 dark:bg-indigo-950/40">
+              <p className="text-xs font-bold">To be saved in SKUID,NAME ({review.length}):</p>
+              <ul className="mt-1 list-disc pl-5 text-xs">
+                {review.map((p) => <li key={`${p.sku}|${p.channel}`}><span className="font-mono">{normalizeSku(p.sku)}</span> → <b>{p.product}</b>{!known.has(p.product.toLowerCase()) && " (new product name)"} — {int(p.qty)} units in the window</li>)}
+              </ul>
+              <p className="mt-2 text-xs font-bold">Effect on minimum stock (Excel lookup):</p>
+              {impact.length ? (
+                <table className="mt-1 text-xs">
+                  <thead className="text-[11px] font-bold uppercase text-muted-foreground"><tr><th className="px-2 py-1 text-left">Product</th><th className="px-2 py-1 text-right">Now</th><th className="px-2 py-1 text-right">After</th></tr></thead>
+                  <tbody>{impact.map((r) => <tr key={r.product}><td className="px-2 py-1">{r.product}</td><td className="px-2 py-1 text-right tabular-nums">{cell(r.before)}</td><td className="px-2 py-1 text-right font-bold tabular-nums">{cell(r.after)}</td></tr>)}</tbody>
+                </table>
+              ) : <p className="text-xs text-muted-foreground">No minimum stock changes (the units stay under the 5-unit floor or the product&apos;s peak).</p>}
+              <div className="mt-3 flex gap-2">
+                <button id="fc-approve-mappings" onClick={approve} disabled={saving} className="flex items-center gap-1.5 rounded-lg bg-green-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-green-800 disabled:opacity-60">
+                  {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Approve and save
+                </button>
+                <button onClick={() => setReview(null)} disabled={saving} className="rounded-lg border border-border px-3.5 py-2 text-xs font-bold">Back</button>
+              </div>
+            </div>
+          )}
         </div>
+      )}
+    </div>
+  );
+}
+
+type Snapshot = { id: number; as_of: string; trigger: string; status: string; summary: { products?: number; totalMinStock?: number; unmappedSkus?: number }; xlsx_storage_path: string | null; error: string | null; created_at: string };
+
+/** The weekly Monday runs (fc_forecast_snapshots): status, checks outcome and the stored workbook of each week. */
+function WeeklyPanel() {
+  const snaps = useQuery({
+    queryKey: ["fc_forecast_snapshots"],
+    queryFn: async () => {
+      const { data, error } = await supabasePublic.from("fc_forecast_snapshots")
+        .select("id, as_of, trigger, status, summary, xlsx_storage_path, error, created_at").order("created_at", { ascending: false }).limit(10);
+      if (error) throw new Error(error.message);
+      return (data ?? []) as Snapshot[];
+    },
+    retry: false,
+  });
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const generate = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await fetch("/api/fc-forecast-weekly", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trigger: "manual", noMail: true }) });
+      const j = await r.json();
+      setMsg(`${j.asOf ?? ""}: ${j.status}${j.reason ? ` — ${j.reason}` : ""}`);
+      await snaps.refetch();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const download = async (s: Snapshot) => {
+    if (!s.xlsx_storage_path) return;
+    const { data, error } = await supabasePublic.storage.from("fba-forecast-reports").download(s.xlsx_storage_path, { cacheNonce: String(s.id) }, { cache: "no-store" });
+    if (error || !data) return setMsg(error?.message ?? "Download failed");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(data);
+    a.download = fcFileName(s.as_of);
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  return (
+    <div id="fc-weekly" className="glass rounded-2xl border border-border p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-extrabold">Weekly Monday forecast</h2>
+          <p className="text-xs text-muted-foreground">Every Monday 9:00 AM IST: the forecast as of Sunday, checked for complete data, stored with its workbook and mailed to the B-ARM Settings recipients. Incomplete data waits and is retried daily.</p>
+        </div>
+        <button id="fc-weekly-generate" onClick={generate} disabled={busy} className="flex items-center gap-1.5 rounded-lg border border-indigo-300 px-3.5 py-2 text-xs font-bold text-indigo-700 hover:bg-indigo-50 disabled:opacity-60 dark:border-indigo-700 dark:text-indigo-300">
+          {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Generate this week&apos;s snapshot (no mail)
+        </button>
+      </div>
+      {msg && <p className="mt-2 text-xs font-semibold">{msg}</p>}
+      {snaps.isError ? (
+        <p className="mt-3 text-xs text-amber-800 dark:text-amber-300">Weekly snapshots are not available yet: {(snaps.error as Error).message}. They need migration 20261208130000 (awaiting approval).</p>
+      ) : (
+        <table className="mt-3 w-full max-w-4xl text-xs">
+          <thead className="text-[11px] font-bold uppercase tracking-wide text-muted-foreground">
+            <tr><th className="px-2 py-1.5 text-left">As of</th><th className="px-2 py-1.5 text-left">Run</th><th className="px-2 py-1.5 text-left">Status</th><th className="px-2 py-1.5 text-right">Products</th><th className="px-2 py-1.5 text-right">Total min stock</th><th className="px-2 py-1.5 text-right">#N/A SKUs</th><th className="px-2 py-1.5 text-left">Workbook / reason</th></tr>
+          </thead>
+          <tbody>
+            {(snaps.data ?? []).map((s) => (
+              <tr key={s.id} className="border-t border-border">
+                <td className="px-2 py-1.5">{dateLong(s.as_of)}</td>
+                <td className="px-2 py-1.5">{s.trigger} · {new Date(s.created_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "short", timeStyle: "short" })}</td>
+                <td className={`px-2 py-1.5 font-bold ${s.status === "sent" || s.status === "generated" ? "text-green-700 dark:text-green-400" : s.status === "waiting" ? "text-amber-700 dark:text-amber-300" : "text-red-700 dark:text-red-400"}`}>{s.status}</td>
+                <td className="px-2 py-1.5 text-right tabular-nums">{s.summary?.products != null ? int(s.summary.products) : "—"}</td>
+                <td className="px-2 py-1.5 text-right tabular-nums">{s.summary?.totalMinStock != null ? int(s.summary.totalMinStock) : "—"}</td>
+                <td className="px-2 py-1.5 text-right tabular-nums">{s.summary?.unmappedSkus != null ? int(s.summary.unmappedSkus) : "—"}</td>
+                <td className="px-2 py-1.5">{s.xlsx_storage_path ? <button onClick={() => download(s)} className="font-bold text-indigo-700 underline dark:text-indigo-300">Download</button> : <span className="text-muted-foreground">{s.error}</span>}</td>
+              </tr>
+            ))}
+            {snaps.data && !snaps.data.length && <tr><td colSpan={7} className="px-2 py-4 text-center text-muted-foreground">No weekly run yet.</td></tr>}
+          </tbody>
+        </table>
       )}
     </div>
   );
