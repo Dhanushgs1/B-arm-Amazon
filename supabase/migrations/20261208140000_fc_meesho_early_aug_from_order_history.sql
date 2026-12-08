@@ -13,7 +13,7 @@
 -- It only adds rows for days BEFORE the first day in barm_daily_ms_barm_orders, so the two
 -- sources can never count the same day twice.
 -- Rollback: supabase/proposed/fc_meesho_early_aug/01_rollback.sql
--- NOT APPLIED. Needs approval.
+-- APPLIED 2026-12-08 to project zslujuqitousvywjzqwc (B ARM) after user approval; verified.
 
 create or replace function public.fc_sales_lines(p_from date, p_to date)
  returns table(day date, channel text, sku text, title text, units numeric)

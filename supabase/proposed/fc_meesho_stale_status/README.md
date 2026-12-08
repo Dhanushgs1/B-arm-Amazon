@@ -1,4 +1,4 @@
-# Meesho stale-status correction plan (NOT APPLIED — needs approval)
+# Meesho stale-status correction plan (APPLIED 2026-12-08)
 
 Table: `barm_daily_ms_barm_orders` (B-ARM, project `zslujuqitousvywjzqwc`).
 
