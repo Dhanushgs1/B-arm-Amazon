@@ -14,7 +14,7 @@ import { QueryErrorState } from "@/components/QueryErrorState";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import { FC_KEYS, fetchFcLines, fetchFcMap, fetchFcProductList, fetchFcProductNames, fetchFcSourceDates, saveSkuMappings } from "@/lib/fcForecastData";
 import { fcFileName, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL } from "@/lib/fcForecastRules";
-import { CHANNEL_LABEL, NA, runFcEngine, type FcEngineResult, type FcForecastRow, type FcMapRow, type FcUnmappedRow, type LookupMode } from "@/lib/fcEngine";
+import { CHANNEL_LABEL, NA, type FcEngineResult, type FcForecastRow, type FcMapRow, type FcUnmappedRow, type LookupMode } from "@/lib/fcEngine";
 import { runFcForecast, fcWindows } from "@/lib/fcForecastRun";
 import { normalizeSku } from "@/lib/sellerFlexShipments";
 import { buildFcWorkbook } from "@/lib/fcWorkbook";
@@ -104,6 +104,11 @@ export default function FcForecastPage() {
       qc.invalidateQueries({ queryKey: FC_KEYS.sources }),
       qc.invalidateQueries({ queryKey: FC_KEYS.products }),
     ]);
+  };
+
+  /** After a mapping is saved: re-read the map and product names; the forecast recalculates from them (the sales lines are unchanged). */
+  const refreshMap = async () => {
+    await Promise.all([qc.refetchQueries({ queryKey: FC_KEYS.map }), qc.invalidateQueries({ queryKey: FC_KEYS.products })]);
   };
 
   const download = async () => {
@@ -213,6 +218,8 @@ export default function FcForecastPage() {
             <KPICard title="#N/A SKUs" value={umKpi.value} subtitle={`${int(naRows.reduce((a, r) => a + r.qty, 0))} units in the 3 months not in SKUID,NAME`} accent="orange" />
           </div>
 
+          <UnmappedPanel items={result.unmapped} cleaned={runs.cleaned} mode={mode} names={productNames.data ?? []} mapRows={map.data ?? []} onSaved={refreshMap} />
+
           <StagePanel result={result} />
 
           {changed.length > 0 && (
@@ -263,9 +270,6 @@ export default function FcForecastPage() {
             </table>
           </div>
 
-          <UnmappedPanel items={result.unmapped} cleaned={runs.cleaned} mode={mode} names={productNames.data ?? []} onSaved={refreshAll}
-            preview={(extra) => runFcEngine({ lines: lines.data ?? [], map: [...(map.data ?? []), ...extra], products: productList.data ?? [], months, last30: l30, mode: "excel", addMissingProducts: true })}
-            base={runs.excel} />
 
           <WeeklyPanel />
         </>
@@ -306,21 +310,19 @@ function StagePanel({ result }: { result: FcEngineResult }) {
 }
 
 
-type Proposal = { sku: string; channel: string; qty: number; product: string };
-
 /**
- * #N/A SKUs → SKUID,NAME. Nothing is written while choosing: "Review" shows every proposed mapping with its effect on
- * minimum stock (the engine re-run with the proposals), and only "Approve and save" writes them to fc_sku_product_map,
- * all together. A SKU that already has a mapping is never overwritten from here.
+ * Unmapped SKUs → SKUID,NAME. One Save button per SKU: it checks the name, re-reads the saved map (a SKU that already
+ * has a mapping, in any letter case, is never overwritten), inserts the row in fc_sku_product_map, and only after the
+ * database confirms does it show the success message. The forecast then recalculates from the refreshed map, so the
+ * SKU leaves this list and its sales appear under the product (dashboard, download and the weekly job read the same map).
  */
-function UnmappedPanel({ items, cleaned, mode, names, onSaved, preview, base }: {
-  items: FcUnmappedRow[]; cleaned: FcEngineResult; mode: LookupMode; names: string[]; onSaved: () => Promise<void>;
-  preview: (extra: FcMapRow[]) => FcEngineResult; base: FcEngineResult;
+function UnmappedPanel({ items, cleaned, mode, names, mapRows, onSaved }: {
+  items: FcUnmappedRow[]; cleaned: FcEngineResult; mode: LookupMode; names: string[]; mapRows: FcMapRow[]; onSaved: () => Promise<void>;
 }) {
   const [draft, setDraft] = useState<Record<string, string>>({});
-  const [review, setReview] = useState<Proposal[] | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [errs, setErrs] = useState<Record<string, string>>({});
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
   const known = useMemo(() => new Set(names.map((n) => n.toLowerCase())), [names]);
   const cleanedName = (u: FcUnmappedRow) => {
     if (mode === "cleaned") return null;
@@ -328,45 +330,43 @@ function UnmappedPanel({ items, cleaned, mode, names, onSaved, preview, base }: 
     return r && r.name !== NA ? r.name : null;
   };
   const keyOf = (u: FcUnmappedRow) => `${u.sku}|${u.channel}`;
-  const proposals: Proposal[] = items.filter((u) => normalizeSku(u.sku) && !cleanedName(u) && (draft[keyOf(u)] ?? "").trim())
-    .map((u) => ({ sku: u.sku, channel: u.channel, qty: u.qty, product: draft[keyOf(u)].trim() }));
+  const pending = items.length;
+  const pendingUnits = items.reduce((a, u) => a + u.qty, 0);
 
-  // Effect of the proposals on minimum stock (Excel lookup, as the weekly mail uses).
-  const impact = useMemo(() => {
-    if (!review) return [];
-    const after = preview(review.map((p) => ({ sku: normalizeSku(p.sku), product: p.product })));
-    const before = new Map(base.forecast.map((r) => [r.product.toLowerCase(), r.minStock]));
-    return after.forecast
-      .map((r) => ({ product: r.product, before: before.has(r.product.toLowerCase()) ? before.get(r.product.toLowerCase())! : null, after: r.minStock }))
-      .filter((r) => r.before !== r.after);
-  }, [review, preview, base]);
-
-  const approve = async () => {
-    if (!review) return;
-    setSaving(true);
+  const save = async (u: FcUnmappedRow) => {
+    const key = keyOf(u);
+    const product = (draft[key] ?? "").trim();
+    const fail = (text: string) => setErrs((e) => ({ ...e, [key]: text }));
+    setErrs((e) => ({ ...e, [key]: "" }));
     setMsg(null);
+    if (!product) return fail("Type a product name or choose one from the list.");
+    if (product.length > 200) return fail("The product name is too long (200 characters at most).");
+    const sku = normalizeSku(u.sku ?? "");
+    const clash = mapRows.find((m) => normalizeSku(m.sku ?? "") === sku);
+    if (clash) return fail(`Already mapped to "${clash.product}". Not changed.`);
+    setSavingKey(key);
     try {
-      const n = await saveSkuMappings(review.map((p) => ({ sku: p.sku, product: p.product })));
-      setMsg({ ok: true, text: `${n} mapping${n === 1 ? "" : "s"} approved and saved to SKUID,NAME.` });
-      setReview(null);
-      setDraft({});
+      await saveSkuMappings([{ sku: u.sku, product }]);
       await onSaved();
+      setDraft((d) => { const n = { ...d }; delete n[key]; return n; });
+      setMsg(`Saved: ${sku} → ${product}. The forecast is recalculated.`);
     } catch (e) {
-      setMsg({ ok: false, text: e instanceof Error ? e.message : "Save failed" });
+      fail(e instanceof Error ? e.message : "Save failed");
     } finally {
-      setSaving(false);
+      setSavingKey(null);
     }
   };
 
-  const cell = (v: number | typeof NA | null) => (v === null ? "not listed" : cellNum(v));
   return (
     <div id="fc-unmapped" className="glass rounded-2xl border border-border p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-sm font-extrabold">#N/A — SKUs not in SKUID,NAME</h2>
-          <p className="text-xs text-muted-foreground">These sales are in no product above (HOW TO DO step 2). Choose a product for each SKU, review the effect on minimum stock, then approve: only approved mappings are saved.</p>
+          <h2 className="text-sm font-extrabold">
+            Unmapped SKUs <span id="fc-unmapped-count" className="ml-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300">{pending} pending{pending ? ` · ${int(pendingUnits)} units (3 months + last 30 days)` : ""}</span>
+          </h2>
+          <p className="text-xs text-muted-foreground">These sold SKUs are not in SKUID,NAME (#N/A). Type a product name or pick an existing one, then Save: the mapping is stored permanently and the forecast recalculates.</p>
         </div>
-        {msg && <span className={`text-xs font-semibold ${msg.ok ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400"}`}>{msg.text}</span>}
+        {msg && <span id="fc-save-success" className="flex items-center gap-1.5 text-xs font-semibold text-green-700 dark:text-green-400"><CheckCircle2 className="h-3.5 w-3.5" />{msg}</span>}
       </div>
       <datalist id="fc-product-names">{names.map((n) => <option key={n} value={n} />)}</datalist>
       {!items.length ? (
@@ -375,33 +375,46 @@ function UnmappedPanel({ items, cleaned, mode, names, onSaved, preview, base }: 
         <div className="mt-3 overflow-x-auto">
           <table className="w-full text-xs">
             <thead className="text-[11px] font-bold uppercase tracking-wide text-muted-foreground">
-              <tr><th className="px-2 py-2 text-left">SKU</th><th className="px-2 py-2 text-left">Channel</th><th className="px-2 py-2 text-right">Lines</th><th className="px-2 py-2 text-right">Units</th><th className="px-2 py-2 text-left">Title</th><th className="px-2 py-2 text-left">Product</th></tr>
+              <tr><th className="px-2 py-2 text-left">SKU ID</th><th className="px-2 py-2 text-left">Marketplace</th><th className="px-2 py-2 text-left">Original product title</th><th className="px-2 py-2 text-right">Units sold (both windows)</th><th className="px-2 py-2 text-left">Product name</th><th className="px-2 py-2" /></tr>
             </thead>
             <tbody>
               {items.map((u) => {
                 const key = keyOf(u);
                 const hint = cleanedName(u);
                 const v = (draft[key] ?? "").trim();
+                const mappable = !!normalizeSku(u.sku) && !hint;
                 return (
-                  <tr key={key} className="border-t border-border">
+                  <tr key={key} className="border-t border-border align-top">
                     <td className="px-2 py-2 font-mono font-semibold">{u.sku ? JSON.stringify(u.sku).slice(1, -1) : <i className="font-sans font-normal text-muted-foreground">(blank)</i>}</td>
                     <td className="px-2 py-2">{FC_CHANNEL_LABEL[u.channel] ?? u.channel}</td>
-                    <td className="px-2 py-2 text-right tabular-nums">{int(u.lines)}</td>
-                    <td className="px-2 py-2 text-right tabular-nums">{int(u.qty)}</td>
                     <td className="max-w-xs truncate px-2 py-2 text-muted-foreground" title={u.title ?? ""}>{u.title ?? ""}</td>
+                    <td className="px-2 py-2 text-right tabular-nums">{int(u.qty)}</td>
                     <td className="px-2 py-2">
                       {!normalizeSku(u.sku) ? (
                         <span className="text-[11px] text-amber-800 dark:text-amber-300">No SKU on these orders — fix the order data at the source; a blank SKU can&apos;t be mapped</span>
                       ) : hint ? (
-                        <span className="text-[11px] text-sky-800 dark:text-sky-300" title="The SKU has a hidden character or a space; the saved map can&apos;t hold that spelling">
+                        <span className="text-[11px] text-sky-800 dark:text-sky-300" title="The SKU has a hidden character or a space; the saved map can't hold that spelling">
                           Matches <b>{hint}</b> with the cleaned lookup
                         </span>
                       ) : (
-                        <div className="flex items-center gap-1.5">
-                          <input list="fc-product-names" value={draft[key] ?? ""} disabled={!!review}
-                            onChange={(e) => setDraft((d) => ({ ...d, [key]: e.target.value }))} placeholder="Product name" className="w-64 rounded-md border border-border bg-background px-2 py-1 text-xs" />
-                          {v && !known.has(v.toLowerCase()) && <span className="rounded bg-amber-100 px-1 text-[10px] font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300">new product</span>}
-                        </div>
+                        <>
+                          <div className="flex items-center gap-1.5">
+                            <input list="fc-product-names" value={draft[key] ?? ""} disabled={savingKey !== null}
+                              onChange={(e) => { setDraft((d) => ({ ...d, [key]: e.target.value })); setErrs((x) => ({ ...x, [key]: "" })); }}
+                              onKeyDown={(e) => { if (e.key === "Enter") void save(u); }}
+                              placeholder="Product name" aria-label={`Product name for ${u.sku}`} className="w-72 rounded-md border border-border bg-background px-2 py-1 text-xs" />
+                            {v && !known.has(v.toLowerCase()) && <span className="rounded bg-amber-100 px-1 text-[10px] font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300">new product</span>}
+                          </div>
+                          {errs[key] && <p role="alert" className="mt-1 text-[11px] font-semibold text-red-700 dark:text-red-400">{errs[key]}</p>}
+                        </>
+                      )}
+                    </td>
+                    <td className="px-2 py-2">
+                      {mappable && (
+                        <button onClick={() => save(u)} disabled={savingKey !== null || !v} aria-label={`Save mapping for ${u.sku}`}
+                          className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50">
+                          {savingKey === key && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Save
+                        </button>
                       )}
                     </td>
                   </tr>
@@ -409,32 +422,6 @@ function UnmappedPanel({ items, cleaned, mode, names, onSaved, preview, base }: 
               })}
             </tbody>
           </table>
-          {!review ? (
-            <button id="fc-review-mappings" onClick={() => setReview(proposals)} disabled={!proposals.length}
-              className="mt-3 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60">
-              Review {proposals.length || ""} mapping{proposals.length === 1 ? "" : "s"}
-            </button>
-          ) : (
-            <div id="fc-mapping-review" className="mt-3 rounded-xl border border-indigo-300 bg-indigo-50/60 p-3 dark:border-indigo-800 dark:bg-indigo-950/40">
-              <p className="text-xs font-bold">To be saved in SKUID,NAME ({review.length}):</p>
-              <ul className="mt-1 list-disc pl-5 text-xs">
-                {review.map((p) => <li key={`${p.sku}|${p.channel}`}><span className="font-mono">{normalizeSku(p.sku)}</span> → <b>{p.product}</b>{!known.has(p.product.toLowerCase()) && " (new product name)"} — {int(p.qty)} units in the window</li>)}
-              </ul>
-              <p className="mt-2 text-xs font-bold">Effect on minimum stock (Excel lookup):</p>
-              {impact.length ? (
-                <table className="mt-1 text-xs">
-                  <thead className="text-[11px] font-bold uppercase text-muted-foreground"><tr><th className="px-2 py-1 text-left">Product</th><th className="px-2 py-1 text-right">Now</th><th className="px-2 py-1 text-right">After</th></tr></thead>
-                  <tbody>{impact.map((r) => <tr key={r.product}><td className="px-2 py-1">{r.product}</td><td className="px-2 py-1 text-right tabular-nums">{cell(r.before)}</td><td className="px-2 py-1 text-right font-bold tabular-nums">{cell(r.after)}</td></tr>)}</tbody>
-                </table>
-              ) : <p className="text-xs text-muted-foreground">No minimum stock changes (the units stay under the 5-unit floor or the product&apos;s peak).</p>}
-              <div className="mt-3 flex gap-2">
-                <button id="fc-approve-mappings" onClick={approve} disabled={saving} className="flex items-center gap-1.5 rounded-lg bg-green-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-green-800 disabled:opacity-60">
-                  {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Approve and save
-                </button>
-                <button onClick={() => setReview(null)} disabled={saving} className="rounded-lg border border-border px-3.5 py-2 text-xs font-bold">Back</button>
-              </div>
-            </div>
-          )}
         </div>
       )}
     </div>

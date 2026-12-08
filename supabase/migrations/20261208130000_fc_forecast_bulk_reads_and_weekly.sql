@@ -1,5 +1,5 @@
 -- FC Forecast: fewer reads per page load, and the weekly Monday snapshot (2026-12-08).
--- NOT APPLIED — needs approval before it runs on the B-ARM project. B-ARM only.
+-- APPLIED to the B-ARM project on 2026-12-08 (approved by the owner). Purely additive; rollback: drop function fc_sales_lines_json(date,date); drop function fc_sku_product_map_json(); drop table fc_forecast_snapshots; B-ARM only.
 --
 -- 1. fc_sales_lines_json(p_from, p_to): the same rows as fc_sales_lines(), as ONE json array. The API's
 --    1,000-row cap applies to rows, so the page needed one call per two days (~60 per load). One call per

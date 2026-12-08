@@ -166,7 +166,7 @@ export async function fetchFcProductNames(map: FcMapRow[]): Promise<string[]> {
 }
 
 /**
- * Saves approved SKU → product mappings (the Unmapped panel's "Approve and save"), all in one request. Refuses the
+ * Saves approved SKU → product mappings (the Unmapped panel's Save button), all in one request. Refuses the
  * whole batch if any SKU already has a mapping: an existing SKUID,NAME row is never changed from the page.
  * Returns how many were saved. The next forecast load picks them up.
  */
@@ -175,9 +175,16 @@ export async function saveSkuMappings(items: { sku: string; product: string }[])
   if (!rows.length) return 0;
   if (rows.some((r) => !r.sku || !r.product)) throw new Error("Every mapping needs a SKU and a product name.");
   if (new Set(rows.map((r) => r.sku)).size !== rows.length) throw new Error("The same SKU is proposed twice; keep one.");
-  const { data: existing, error: readErr } = await supabasePublic.from("fc_sku_product_map").select("sku, product").in("sku", rows.map((r) => r.sku));
-  if (readErr) throw new Error(`Checking existing mappings failed: ${readErr.message}`);
-  if (existing?.length) throw new Error(`Already mapped, not changed: ${existing.map((e: { sku: string; product: string }) => `${e.sku} → ${e.product}`).join("; ")}`);
+  // Fresh read of the saved map, compared without regard to letter case (the Excel lookup is case-insensitive too).
+  let saved: FcMapRow[];
+  try {
+    saved = await fetchFcMap();
+  } catch (e) {
+    throw new Error(`Checking existing mappings failed: ${e instanceof Error ? e.message : "unknown error"}`);
+  }
+  const bySku = new Map(saved.map((m) => [normalizeSku(m.sku ?? ""), m]));
+  const clash = rows.map((r) => ({ r, m: bySku.get(r.sku) })).filter((x) => x.m);
+  if (clash.length) throw new Error(`Already mapped, not changed: ${clash.map((x) => `${x.m!.sku} → ${x.m!.product}`).join("; ")}`);
   const now = new Date().toISOString();
   const { error } = await supabasePublic.from("fc_sku_product_map").insert(rows.map((r) => ({ ...r, source: "dashboard", updated_at: now })));
   if (error) throw new Error(`Saving the mappings failed: ${error.message}`);
