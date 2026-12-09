@@ -1,7 +1,7 @@
 import * as XLSX from "xlsx-js-style";
 import { fetchAllRows, isCancelledOrder, isStandardOrderId, istDayWindowUtc } from "@/lib/amazonReportShared";
 import { spCampaignDays, isSplitCoveredCampaignRow, unmappedCampaignSpend, campaignsMissingOnDay } from "@/lib/amazonSpendRules";
-import { amazonAdRowsForReports } from "@/lib/amazonAdSourceRules";
+import { amazonAdRowsForReports, amazonSpendSheetRows, dedupeDailyAmAdsRows } from "@/lib/amazonAdSourceRules";
 import { refreshOrderStatuses, historyRowAsOrderLine } from "@/lib/historicalReportRules";
 import { fetchMisAmazonOrders } from "@/lib/misAdapters";
 import { addDaysIso } from "@/lib/amazonOrderTimeRules";
@@ -17,7 +17,7 @@ import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/product
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, fetchMasterSkuidAmazonCatalog, fetchMasterSkuidsByName, gstMultiplierFromTax, DEFAULT_GST_MULTIPLIER } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 import { SITE_URL } from "@/lib/siteUrl";
-import { acos as acosRule, tacos as tacosRule, overallAcos as overallAcosRule, ratioCell, ratioJson, extractEstimatedCells, applyEstimatedFormats, NA, type Ratio, type RatioJson } from "@/lib/acosTacosRules";
+import { acos as acosRule, tacos as tacosRule, overallAcos as overallAcosRule, overallTacos as overallTacosRule, cpc as cpcRule, ratioCell, ratioJson, auditAoa, missingPriceRows, AUDIT_SHEET_NAME, BLANK, type AuditRow, type Ratio, type RatioBasis, type RatioJson } from "@/lib/acosTacosRules";
 
 // ── Ad Spend Report ──────────────────────────────────────────────────────────
 // Cross-marketplace (Amazon + Flipkart + Meesho) ad-spend snapshot: which
@@ -41,7 +41,7 @@ import { acos as acosRule, tacos as tacosRule, overallAcos as overallAcosRule, r
 //                      per-SKU Tax column (most products are 5%, not the flat 18%
 //                      every report assumed before this was wired in); a SKU with
 //                      no Tax on file falls back to DEFAULT_GST_MULTIPLIER (18%).
-//   CPC  = Spend(with tax) / Orders        (Orders = 0 -> CPC = Spend(with tax))
+//   CPC  = Spend(with tax) / AD orders     (ad orders = 0 -> CPC = Spend(with tax)); shared cpc(), 9 Dec 2026
 //   ACOS = Spend (WITHOUT tax) / that SKU's own ad-attributed sales figure, when one is on
 //          file for this window — Amazon's raw Sponsored Products Spend / "7 Day Total Sales"
 //          straight off the ad platform's own export whenever that SKU has a Sponsored Products
@@ -148,7 +148,10 @@ function num(v: unknown): number {
 export interface WindowAgg { spend: number; units: number; gstMultiplier?: number; adAttributedSpend?: number; adAttributedSales?: number; revenue?: number; adOrders?: number; adSales?: number; totalSales?: number; revenueEstimated?: number; }
 const emptyAgg = (): WindowAgg => ({ spend: 0, units: 0 });
 export const spendTax = (a: WindowAgg): number => a.spend * (a.gstMultiplier ?? DEFAULT_GST_MULTIPLIER);
-export const computeCpc = (a: WindowAgg): number => (a.units > 0 ? spendTax(a) / a.units : spendTax(a));
+// CPC (approved B-ARM rule, 9 Dec 2026) = Spend WITH GST / the ad platform's own ad orders (adOrders:
+// Amazon "7 Day Total Orders", Flipkart ads units sold, Meesho "Orders by ad"); Spend with GST when there
+// are none. It used to divide by total units sold.
+export const computeCpc = (a: WindowAgg): number => cpcRule(spendTax(a), a.adOrders);
 // Summary / Ad spend report "Sell price" and "Ad orders" columns (26 Nov 2026, seller's request).
 // Sell price = the window's real order revenue ÷ units sold ("–" with no sale). Ad orders = the ad
 // platform's own ad-attributed orders (Amazon "7 Day Total Orders", Flipkart ads units sold, Meesho
@@ -156,8 +159,7 @@ export const computeCpc = (a: WindowAgg): number => (a.units > 0 ? spendTax(a) /
 export const sellPriceCell = (a: WindowAgg): number | string =>
   a.units > 0 && (a.revenue ?? 0) > 0 ? Math.round(((a.revenue ?? 0) / a.units) * 100) / 100 : "–";
 export const adOrdersCell = (a: WindowAgg): number | string => (a.adOrders !== undefined ? a.adOrders : "–");
-// Meta / Google ACOS with no attributed sales = Spend ÷ 1, shown as a percentage of the spend amount:
-// ₹315.59 -> "316%" (seller, 27 Nov 2026). Stored as spend ÷ 100 so it formats like every other ACOS cell.
+/** @deprecated Spend ÷ 1 is no longer used anywhere (9 Dec 2026 shared rule); kept for old imports only. */
 export const noSalesAcos = (spend: number): number => Math.round((spend / 100) * 10000) / 10000;
 // Ad Status Report's per-platform 1/0 indicator: real ad Spend (with tax) this range window,
 // strictly — per the seller's later, explicit instruction, confirmed a second time after review:
@@ -174,11 +176,11 @@ export const adStatusHasSpend = (a: WindowAgg): boolean => spendTax(a) > 0;
 //                             adAttributedSales — the rows that carry SKU-level ad revenue, SP and the
 //                             seller's per-SKU SB/SD split, so spend and revenue share one scope);
 //                    Flipkart Spend ÷ the ads export's "Total Revenue" (adSales).
-//   Estimated ACOS = no ad revenue but spend: Spend ÷ Selling Price — Meesho (ad export has an
-//                    "Orders by ad" count but no ₹ revenue) uses Spend ÷ (ad orders × price).
-//   N/A            = no spend and no ad revenue, or no price for the estimate. Never Spend ÷ 1.
-//   TACOS          = Spend ÷ total sales revenue of the product in the window (every order). Estimated
-//                    when any of that revenue is a listing-price fallback (revenueEstimated > 0).
+//   No ad revenue  = ad orders × Selling Price (Meesho always: "Orders by ad"); ad orders 0 with spend ->
+//                    Spend ÷ Selling Price; no spend -> 0%; no valid price where one is needed -> blank cell
+//                    (listed on the Calculation audit sheet). Never Spend ÷ 1.
+//   TACOS          = Spend ÷ total sales revenue of the product in the window (every order); no revenue ->
+//                    order qty × price, else Spend ÷ price; no spend -> 0%.
 export function windowAcos(a: WindowAgg, price: number): Ratio {
   if (a.adAttributedSales !== undefined && a.adAttributedSales > 0) {
     return acosRule({ spend: a.adAttributedSpend ?? 0, adRevenue: a.adAttributedSales });
@@ -197,16 +199,18 @@ export function windowAcosSpend(a: WindowAgg): number {
 }
 /** Total sales revenue of the window: real order revenue, else units × price only as an estimate. */
 export function windowTotalSales(a: WindowAgg, price: number): { value: number; estimated: boolean } {
+  // `estimated` kept for older callers: true when part of the figure is listing price × units.
   if (a.totalSales !== undefined) return { value: a.totalSales, estimated: (a.revenueEstimated ?? 0) > 0 };
   if (a.revenue !== undefined) return { value: a.revenue, estimated: (a.revenueEstimated ?? 0) > 0 };
   return { value: a.units * price, estimated: a.units * price > 0 };
 }
 export function windowTacos(a: WindowAgg, price: number): Ratio {
   const t = windowTotalSales(a, price);
-  const r = tacosRule(a.spend, t.value);
-  return r.value !== null && t.estimated ? { ...r, basis: "Estimated" } : r;
+  // Meesho's ad view keeps every order in totalSales while its units are ad orders, so the order qty is
+  // only passed where units are real order units (shared tacos(): qty × price / Spend ÷ price fallbacks).
+  return tacosRule({ spend: a.spend, totalRevenue: t.value, orders: a.totalSales !== undefined ? 0 : a.units, sellingPrice: price });
 }
-/** Back-compat number form: fraction, or null when N/A. */
+/** Back-compat number form: fraction, or null when uncomputable (missing price). */
 export function realAcos(a: WindowAgg, price: number): number | null {
   return windowAcos(a, price).value;
 }
@@ -214,8 +218,8 @@ export function realTacos(a: WindowAgg, price: number): number | null {
   return windowTacos(a, price).value;
 }
 // Internal comparisons (worst-ACOS-first sorting, the Action Sheet's >14% threshold) want a number:
-// "spent with nothing to divide by" (N/A with spend) is the worst case, so it maps to this
-// very-high-but-finite sentinel. User-visible cells never show it — they say "N/A".
+// "spent with nothing to divide by" (missing price with spend) is the worst case, so it maps to this
+// very-high-but-finite sentinel. User-visible cells never show it — they are left blank.
 export const ACOS_UNDEFINED_SENTINEL = 9.99;
 export const computeAcos = (a: WindowAgg, price: number, _listingPrice?: number): number => {
   const v = realAcos(a, price);
@@ -551,9 +555,14 @@ export async function fetchAmazonProducts(
   reportDates: Set<string>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   spRows: any[];
-  /** Every fetched SP row, unfiltered — only for the raw "Amazon Spend" dump sheet. */
+  /** Every fetched SP row, unfiltered. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   spRowsRaw: any[];
+  /** The raw "Amazon Spend" sheet: every ad line behind the Amazon totals (amazonSpendSheetRows), with
+   *  Σ spend / Σ sales of those lines for the Notes reconciliation line. */
+  spendSheet: { rows: { raw: Record<string, unknown> }[]; spend: number; sales: number };
+  /** Ad sales of the unmapped SB/SD campaign rows over the range (in no product's Ad Sales). */
+  unmappedSales: number;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   orderRows: any[];
   revenueRangeBySku: Map<string, number>;
@@ -654,7 +663,7 @@ export async function fetchAmazonProducts(
   priceRows.forEach((r: any) => { if (r.seller_sku && num(r.price) > 0) priceBySku.set(r.seller_sku, num(r.price)); });
   // Every listing with a Selling Price or an M.R.P. stays in the product list (Ad Status Report etc.),
   // also when its Selling Price is empty: since 26 Nov 2026 the M.R.P. is no longer stored as the price
-  // (price listing upload), and those listings must not drop out. Their price stays unknown (shown N/A).
+  // (price listing upload), and those listings must not drop out. Their price stays unknown (blank cell).
   const listedSkus = new Set<string>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   priceRows.forEach((r: any) => { if (r.seller_sku && (num(r.price) > 0 || num(r.mrp) > 0)) listedSkus.add(r.seller_sku); });
@@ -676,6 +685,7 @@ export async function fetchAmazonProducts(
     return a;
   };
   let unmappedSpend = 0;
+  let unmappedSales = 0;
 
   const campaignSpendByDay = new Map<string, number>();
   const addCampaignSpend = (campaign: string, spend: number) => {
@@ -747,7 +757,7 @@ export async function fetchAmazonProducts(
     if (r.report_date === endDate) addCampaignSpend(r.campaign_name || "", spend);
     if (spend <= 0 && sbSdSales(r) <= 0) return;
     const shares = campaignShares(r.campaign_name || "");
-    if (!shares) { unmappedSpend += spend; return; }
+    if (!shares) { unmappedSpend += spend; unmappedSales += sbSdSales(r); return; }
     const sales = sbSdSales(r);
     shares.forEach(({ sku, share }) => {
       ensureSpend(sku).spend += spend * share;
@@ -886,7 +896,10 @@ export async function fetchAmazonProducts(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   [...spRows, ...sbRows, ...sdRows].forEach((r: any) => { if (r.report_date) reportDates.add(r.report_date); });
 
-  return { products, overallDay, overallRange, campaigns, unmappedSpend, unmappedSpendDay, unmappedCampaigns, campaignsMissingOnEndDate, reportDates, spRows, spRowsRaw, orderRows, revenueRangeBySku: revenueBySku };
+  // Raw "Amazon Spend" sheet (9 Dec 2026): every line the totals above count, so Σ sheet = Amazon spend.
+  const spendSheet = amazonSpendSheetRows(spRows, sbRows, sdRows, (r) => !isSplitCoveredCampaignRow(r, splitDays), dedupeDailyAmAdsRows(dailyAdRows).rows);
+
+  return { products, overallDay, overallRange, campaigns, unmappedSpend, unmappedSales, unmappedSpendDay, unmappedCampaigns, campaignsMissingOnEndDate, reportDates, spRows, spRowsRaw, spendSheet, orderRows, revenueRangeBySku: revenueBySku };
 }
 
 // Amazon's current live listing price, straight off barm_amazon_price_listing (scripts/
@@ -1168,6 +1181,20 @@ export async function fetchFlipkartListingPriceMap(): Promise<Map<string, number
 // failed fetch doesn't take down the Amazon/Flipkart report, but it is never
 // passed off as "no Meesho data" either: each failure is kept in loadErrors and
 // shown on the Summary, the Meesho sheets, Notes, the dashboard and the email.
+/**
+ * The range's Meesho order rows for the raw "Meesho (B Arm) orders" sheet, which dumps each row's `raw`
+ * (rawRowsToSheet). The source row is kept; a merged row whose raw is empty gets its flat fields instead.
+ * Until 9 Dec 2026 `raw` was stripped here, so the sheet read "(no data in range)" while its leaderboard
+ * listed 140 units (8 Dec workbook).
+ */
+export function meeshoRawSheetRows<T extends { raw?: Record<string, unknown> | null }>(rows: T[]): (T & { raw: Record<string, unknown> })[] {
+  return rows.map((r) => {
+    if (r.raw && typeof r.raw === "object" && Object.keys(r.raw).length) return r as T & { raw: Record<string, unknown> };
+    const { raw: _raw, ...flat } = r as T & Record<string, unknown>;
+    return { ...r, raw: flat as Record<string, unknown> };
+  });
+}
+
 export async function fetchMeeshoProducts(
   range: { start: string; end: string },
   endDate: string
@@ -1201,10 +1228,8 @@ export async function fetchMeeshoProducts(
   ]);
   const isCancelled = (status: unknown) => isMeeshoCancelled(status);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const orderRows: any[] = (allOrderRows as MeeshoOrderRow[])
-    .filter((r) => r.order_date && r.order_date >= range.start && r.order_date <= endDate)
-    // Flat rows for the raw "Meesho (B Arm) orders" sheet (the source row itself stays in meesho_barm_ord / the upload).
-    .map(({ raw: _raw, ...r }) => r);
+  const orderRows: any[] = meeshoRawSheetRows((allOrderRows as MeeshoOrderRow[])
+    .filter((r) => r.order_date && r.order_date >= range.start && r.order_date <= endDate));
 
   const nameBySku = new Map<string, string>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1683,7 +1708,7 @@ function blockDivider(ws: XLSX.WorkSheet, col: number, rows: number[]): void {
   });
 }
 const CURRENCY_FMT = '"₹"#,##0.00';
-const PERCENT_FMT = "0.00%"; // same precision as the shared "(Est.)" format (acosTacosRules PCT_EST_FMT)
+const PERCENT_FMT = "0.00%"; // the shared ratio format (acosTacosRules PCT_FMT)
 // Every value in this workbook is written as a plain number — Excel shows it
 // as a bare decimal (0.7645, 16778.91) unless a display format is set on the
 // cell. Applies one to every numeric cell in the given columns, over
@@ -2091,8 +2116,8 @@ const GOOGLE_FILL = "34A853";
 // threaded through to computeAcos's own listingPrice parameter untouched. Omitted for Meesho (no
 // listing table exists) and for a merged multi-SKU row whose comma-joined p.sku isn't a key in
 // either map — both cases fall back to computeAcos's own `price` argument automatically.
-/** Price cell: the Selling Price, or "N/A" when none is on file (26 Nov 2026). Display only. */
-const priceCell = (price: number): number | string => (price > 0 ? price : "N/A");
+/** Price cell: the Selling Price, or blank when none is on file (listed on the Calculation audit sheet). */
+const priceCell = (price: number): number | string => (price > 0 ? price : BLANK);
 const productAoaRow = (p: ProductRow, _listingPrice?: number): (string | number | null | RatioSheetCell)[] => [
   p.name, priceCell(p.price),
   round2(p.day.spend), round2(spendTax(p.day)), p.day.units, round2(computeCpc(p.day)), acosText(p.day, p.price),
@@ -2101,9 +2126,8 @@ const productAoaRow = (p: ProductRow, _listingPrice?: number): (string | number 
 function round2(n: number): number { return Math.round(n * 100) / 100; }
 function pct(n: number): number { return Math.round(n * 10000) / 10000; }
 // User-visible ACOS / TACOS. JSON / DB fields (acosCell, tacosCell): the fraction rounded to 4 dp, or
-// null for N/A, with the basis alongside (acosBasis / tacosBasis). Sheet cells (acosText, tacosText):
-// a number for Actual, a number formatted "0.00% (Est.)" for Estimated (see finalizeRatioSheet), or
-// the text "N/A". No Spend ÷ 1 anywhere (CEO rule, 9 Dec 2026).
+// null when uncomputable (missing price), with the basis alongside (acosBasis / tacosBasis). Sheet cells
+// (acosText, tacosText): a number formatted 0.00%, or a blank cell (ratioCell). No Spend ÷ 1 anywhere.
 export function acosCell(a: WindowAgg, price: number, _listingPrice?: number): number | null {
   return ratioJson(windowAcos(a, price)).value;
 }
@@ -2123,22 +2147,16 @@ export function metricBlock(a: WindowAgg, price: number, _listingPrice?: number)
 }
 export const tacosBasisOf = (a: WindowAgg, price: number) => windowTacos(a, price).basis;
 type RatioSheetCell = ReturnType<typeof ratioCell>;
-/** Sheet cell for a ratio with no selling-price fallback (Meta / Google): Actual %, else "N/A". */
-const actualAcosCell = (spend: number, adRevenue: number): number | string => {
-  const v = ratioJson(acosRule({ spend, adRevenue })).value;
-  return v === null ? NA : v;
-};
+/** Sheet cell for a ratio with no selling price (Google): actual %, 0% with no spend, else blank. */
+const actualAcosCell = (spend: number, adRevenue: number): number | string => ratioCell(acosRule({ spend, adRevenue }));
 const acosText = (a: WindowAgg, price: number): RatioSheetCell => ratioCell(windowAcos(a, price));
 const tacosText = (a: WindowAgg, price: number): RatioSheetCell => ratioCell(windowTacos(a, price));
-/** Builds a sheet from an AOA that may hold estimated-ratio markers; returns the marker positions. */
+/** Builds a sheet from an AOA (ratio cells are plain numbers, formatted 0.00% by the caller). */
 function ratioSheet(aoa: unknown[][]): { ws: XLSX.WorkSheet; est: { r: number; c: number }[] } {
-  const est = extractEstimatedCells(aoa);
-  return { ws: XLSX.utils.aoa_to_sheet(aoa as (string | number | null)[][]), est };
+  return { ws: XLSX.utils.aoa_to_sheet(aoa as (string | number | null)[][]), est: [] };
 }
-/** Call after the sheet's column number formats: estimated ratios get the "(Est.)" format. */
-function finalizeRatioSheet(ws: XLSX.WorkSheet, est: { r: number; c: number }[]): void {
-  applyEstimatedFormats(ws as unknown as Record<string, unknown>, est, XLSX.utils.encode_cell);
-}
+/** Kept for the call sites: ratio cells need no format beyond the column's 0.00%. */
+function finalizeRatioSheet(_ws: XLSX.WorkSheet, _est: { r: number; c: number }[]): void {}
 // "Worst ACOS first" sort ordering (the Summary sheet's per-platform shortlist, the email's top-3
 // table, the Ad spend report tab's row order) — same order as the High ACOS mail: spend with no ad
 // sales first (more spend first), then the highest real ACOS. A window with no spend ranks last.
@@ -2165,9 +2183,9 @@ export interface ProductMetricBlock {
   tacos?: number | null;
   /** The ad platform's own ad-attributed orders (mail "Ad orders" column); null = none on file. */
   adOrders?: number | null;
-  /** How acos / tacos were obtained (shared rule): Actual, Estimated ("(Est.)" in the mail) or N/A. */
-  acosBasis?: "Actual" | "Estimated" | "N/A";
-  tacosBasis?: "Actual" | "Estimated" | "N/A";
+  /** How acos / tacos were obtained (shared rule's basis; audit only — the mail shows the number). */
+  acosBasis?: RatioBasis;
+  tacosBasis?: RatioBasis;
   /** The ratio inputs, so the mail and the Excel show checkable figures. */
   adRevenue?: number;
   totalSales?: number;
@@ -2176,7 +2194,9 @@ export interface ProductMetricBlock {
 export interface PlatformOverallWindow {
   spend: number;
   adRevenue: number;
-  /** Meesho only: Σ ad orders × price, the estimated ad revenue behind its Estimated ACOS. */
+  /** Σ ad orders × price of the rows with no actual ad revenue (Meesho: all of its ad sales). */
+  derivedAdRevenue: number;
+  /** @deprecated same value as derivedAdRevenue, for summaries/mails built before this field existed. */
   estimatedAdRevenue: number;
   totalSales: number;
   acos: RatioJson;
@@ -2213,8 +2233,9 @@ export interface PlatformEmailSummary {
 // buildAdSpendReportWorkbook). daySpend/daySpendTax are the channel totals; `products` has one entry
 // per promoted product (Meta campaigns grouped by SOCIAL_MEDIA_CAMPAIGN_PRODUCTS). product/price/
 // day/range repeat the first entry, for an email function deployed before `products` existed.
-/** One window of a Meta ad / product total / grand total. orders, sales and acos are null = N/A
- *  (not in the export, or unverified). ACOS = spend ÷ sales of that same row, never an average. */
+/** One window of a Meta ad / product total / grand total. orders / sales are 0 when none are on file;
+ *  acos null = uncomputable (spend, no sales, no price): a blank cell. ACOS = spend ÷ sales of that same
+ *  row (shared rule), never an average. (Summaries saved before 9 Dec 2026 may carry null orders/sales.) */
 export interface MetaAdBlock { spend: number; spendTax: number; orders: number | null; sales: number | null; acos: number | null }
 
 export interface SocialMediaProductSummary {
@@ -2246,7 +2267,7 @@ export interface SocialMediaEmailSummary {
   adSalesSource?: "meta_reported" | "shopify";
   grandTotal?: { day: MetaAdBlock; range: MetaAdBlock };
   /** Meta channel ACOS (Spend without tax ÷ Meta-attributed Shopify sales) and those sales, per
-   *  window; null = N/A (attribution unverified, no spend or no attributed sales). Absent on a
+   *  window; acos null = spend with no attributed sales (blank), 0 = no spend. Absent on a
    *  summary built before Meta ACOS existed — the email then renders the row as before. */
   dayAcos?: number | null;
   rangeAcos?: number | null;
@@ -2623,8 +2644,6 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   // Meta/Google rows leave it blank), inserted as columns once every row is built
   // (see sumCol below), so each row builder keeps its original column order.
   const sumExtras = new Map<number, (string | number | RatioSheetCell)[]>([[4, ["Sell price", "Ad orders", "Ad orders", "TACOS", "TACOS"]]]);
-  /** Meta ACOS cells computed as Spend ÷ 1 (no sales), original column index — formatted as a number, not a %. */
-  const sumPlainAcos: { r: number; c: number }[] = [];
   const sumLabelCells: { row: number; platform: Platform }[] = [];
   const platformTotals: AdSpendReportResult["platformTotals"] = [];
   const platformSummaries: PlatformEmailSummary[] = [];
@@ -2655,14 +2674,14 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     // gets an honest "ACOS unavailable" instead of a fabricated "(7-day ACOS 999%)"; the row still
     // clears the >14% threshold and needs a bid cut, so the highest tier still applies.
     if (acosFrac === ACOS_UNDEFINED_SENTINEL) {
-      return `Reduce bid urgently — cut bids ~50% (ad spend with no ad-attributed sales in 7 days and no selling price to estimate ACOS — ACOS N/A). ${note}`;
+      return `Reduce bid urgently — cut bids ~50% (ad spend with no ad-attributed sales in 7 days and no selling price on file, so ACOS can't be calculated — see the Calculation audit sheet). ${note}`;
     }
+    void basis;
     const acosPct = Math.round(acosFrac * 100);
-    const est = basis === "Estimated" ? " est." : "";
     const cut = bidCutPct(acosPct);
-    if (acosPct > 50) return `Reduce bid urgently — cut bids ~${cut}% (7-day ACOS ${acosPct}%${est}). ${note}`;
-    if (acosPct > 25) return `Reduce bid ~${cut}% (7-day ACOS ${acosPct}%${est}). ${note}`;
-    return `Monitor / review keywords — trim bids ~${cut}% (7-day ACOS ${acosPct}%${est}). ${note}`;
+    if (acosPct > 50) return `Reduce bid urgently — cut bids ~${cut}% (7-day ACOS ${acosPct}%). ${note}`;
+    if (acosPct > 25) return `Reduce bid ~${cut}% (7-day ACOS ${acosPct}%). ${note}`;
+    return `Monitor / review keywords — trim bids ~${cut}% (7-day ACOS ${acosPct}%). ${note}`;
   };
   const TOP_N = 3; // shortlist length — worst (highest) DAY ACOS first, matching the visible ACOS column, not range ACOS or spend
   adPlatforms.forEach(({ platform, products, overallDay, overallRange }) => {
@@ -2672,8 +2691,8 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     // one row instead of showing up as separate near-duplicate rows.
     const rows = groupProductsByName([...products.values()], undefined, skuToMasterSkuidName).filter((p) => spendTax(p.range) > 0);
     rows.forEach((p) => {
-      // 7-day ACOS by the shared rule (Actual / Estimated / N/A), the same figure as the Summary /
-      // SKU Wise cells. N/A with spend sorts as the sentinel (worst first) and always needs action.
+      // 7-day ACOS by the shared rule, the same figure as the Summary / SKU Wise cells. A missing price
+      // with spend sorts as the sentinel (worst first) and always needs action.
       const rangeRatio = windowAcos(p.range, p.price);
       const rangeAcos = actionSheetAcos(p.range, p.price);
       if (rangeAcos > ACTION_ACOS_THRESHOLD) {
@@ -2742,19 +2761,16 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
       // Historical report's GRAND TOTAL, which carries it on its "⚠ Unmapped SB/SD campaigns" row).
       const unmapped = w === "day" ? unmappedDay : unmappedRange;
       const spend = rows.reduce((s, p) => s + p[w].spend, 0) + unmapped;
+      // Σ ad sales = actual ad revenue + ad orders × price for rows with no actual revenue (shared rule);
+      // never the Spend ÷ price fallback.
       const adRevenue = rows.reduce((s, p) => s + windowAdRevenue(p[w]), 0);
-      const estimatedAdRevenue = platform === "Meesho" ? rows.reduce((s, p) => s + (p[w].adOrders || 0) * p.price, 0) : 0;
-      let totalSales = 0, salesEstimated = false;
-      allPlatformProducts.forEach((p) => {
-        const t = windowTotalSales(p[w], p.price);
-        totalSales += t.value;
-        if (t.estimated && t.value > 0) salesEstimated = true;
-      });
-      const t = tacosRule(spend, totalSales);
+      const derivedAdRevenue = rows.reduce((s, p) => s + (windowAdRevenue(p[w]) > 0 ? 0 : (p[w].adOrders || 0) * (p.price > 0 ? p.price : 0)), 0);
+      let totalSales = 0;
+      allPlatformProducts.forEach((p) => { totalSales += windowTotalSales(p[w], p.price).value; });
       return {
-        spend: round2(spend), adRevenue: round2(adRevenue), estimatedAdRevenue: round2(estimatedAdRevenue), totalSales: round2(totalSales),
-        acos: ratioJson(overallAcosRule(spend, adRevenue, estimatedAdRevenue)),
-        tacos: ratioJson(t.value !== null && salesEstimated ? { ...t, basis: "Estimated" } : t),
+        spend: round2(spend), adRevenue: round2(adRevenue), derivedAdRevenue: round2(derivedAdRevenue), estimatedAdRevenue: round2(derivedAdRevenue), totalSales: round2(totalSales),
+        acos: ratioJson(overallAcosRule(spend, adRevenue, derivedAdRevenue)),
+        tacos: ratioJson(overallTacosRule(spend, totalSales)),
       };
     };
     platformSummaries.push({
@@ -2852,20 +2868,24 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   const socialBoldRows: number[] = [];
   let socialMediaSummary: SocialMediaEmailSummary | null = null;
   // Meta channel ACOS = channel Spend (without tax) ÷ Shopify sales whose visit came from a Meta ad
-  // click (fbclid, see metaAdsAttributedSales). null (shown "N/A") when it can't be verified — no
-  // Shopify orders on file for the whole window (or they failed to load), no spend, or no
-  // attributed sales to divide by. Used by the Summary sheet, the Ad spend report sheet and the email.
+  // click (fbclid, see metaAdsAttributedSales). Shared rule (9 Dec 2026): no spend -> 0%; spend with no
+  // attributed sales -> blank (null) at channel level (Σ spend ÷ Σ ad sales, no price fallback). Sales and
+  // orders read 0 when there are none on file (no Shopify orders for the window counts as none).
+  // Used by the Summary sheet, the Ad spend report sheet and the email.
   const metaDayVerified = !!googleOrders.shopifyFrom && endDate >= googleOrders.shopifyFrom;
   const metaRangeVerified = !!googleOrders.shopifyFrom && range.start >= googleOrders.shopifyFrom;
-  const metaAcos = (verified: boolean, spend: number, adSales: number) =>
-    verified && spend > 0 && adSales > 0 ? Math.round((spend / adSales) * 10000) / 10000 : null;
-  const metaDayAcos = metaAcos(metaDayVerified, socialMedia.daySpend, googleOrders.metaAdDayValue);
-  const metaRangeAcos = metaAcos(metaRangeVerified, socialMedia.rangeSpend, googleOrders.metaAdRangeValue);
-  const metaDayAdSales = metaDayVerified ? round2(googleOrders.metaAdDayValue) : null;
-  const metaRangeAdSales = metaRangeVerified ? round2(googleOrders.metaAdRangeValue) : null;
-  // Meta-attributed orders (same orders as the Ad Sales above); null (shown "N/A") when unverified.
-  const metaDayOrders = metaDayVerified ? googleOrders.metaAdDayOrders : null;
-  const metaRangeOrders = metaRangeVerified ? googleOrders.metaAdRangeOrders : null;
+  /** Product-level ACOS (shared acos(): actual sales, else ad orders × price, else Spend ÷ price). */
+  const metaAcos = (verified: boolean, spend: number, adSales: number, adOrders = 0, price = 0) =>
+    ratioJson(acosRule({ spend, adRevenue: verified ? adSales : 0, adOrders: verified ? adOrders : 0, sellingPrice: price })).value;
+  /** Channel-level ACOS (shared overallAcos(): Σ spend ÷ Σ ad sales). */
+  const metaOverallAcos = (verified: boolean, spend: number, adSales: number) => ratioJson(overallAcosRule(spend, verified ? adSales : 0)).value;
+  const metaDayAcos = metaOverallAcos(metaDayVerified, socialMedia.daySpend, googleOrders.metaAdDayValue);
+  const metaRangeAcos = metaOverallAcos(metaRangeVerified, socialMedia.rangeSpend, googleOrders.metaAdRangeValue);
+  const metaDayAdSales = metaDayVerified ? round2(googleOrders.metaAdDayValue) : 0;
+  const metaRangeAdSales = metaRangeVerified ? round2(googleOrders.metaAdRangeValue) : 0;
+  // Meta-attributed orders (same orders as the Ad Sales above); 0 when none are on file.
+  const metaDayOrders = metaDayVerified ? googleOrders.metaAdDayOrders : 0;
+  const metaRangeOrders = metaRangeVerified ? googleOrders.metaAdRangeOrders : 0;
   // Each entry of socialMedia.campaigns is a saved row name: a campaign, or one ad ("<campaign> :: <ad>",
   // export downloaded at Ad level). `ads` keeps them for the per-ad rows of the email.
   const socialMediaProducts: { product: string; campaigns: string[]; adNames: string[]; ads: WindowedCampaign[]; price: number; dayAgg: WindowAgg; rangeAgg: WindowAgg }[] = [];
@@ -2923,12 +2943,12 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
       const d = metaSalesFor(p.product, endDate, endDate);
       const r = metaSalesFor(p.product, range.start, endDate);
       return [p.product, {
-        dayOrders: metaDayVerified ? d.orders : null,
-        daySales: metaDayVerified ? d.value : null,
-        dayAcos: metaAcos(metaDayVerified, p.dayAgg.spend, d.value),
-        rangeOrders: metaRangeVerified ? r.orders : null,
-        rangeSales: metaRangeVerified ? r.value : null,
-        rangeAcos: metaAcos(metaRangeVerified, p.rangeAgg.spend, r.value),
+        dayOrders: metaDayVerified ? d.orders : 0,
+        daySales: metaDayVerified ? d.value : 0,
+        dayAcos: metaAcos(metaDayVerified, p.dayAgg.spend, d.value, d.orders, p.price),
+        rangeOrders: metaRangeVerified ? r.orders : 0,
+        rangeSales: metaRangeVerified ? r.value : 0,
+        rangeAcos: metaAcos(metaRangeVerified, p.rangeAgg.spend, r.value, r.orders, p.price),
       }];
     }));
     socialMediaRow = sumAoa.length;
@@ -2936,19 +2956,25 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     // request): the same Product → Ad → Product total → Grand total layout as the daily mail.
     // Same figures reshaped for the emailed daily digest (buildAdSpendDailyHtml in
     // supabase/functions/send-ad-spend-email/index.ts): Product → Ad name rows, a product total and a
-    // grand total. An ad's sales are Meta's own reported purchase value (META_AD_SALES_SOURCE); N/A
-    // when the export has no purchase columns. Each total's ACOS = its own spend ÷ its own sales.
+    // grand total. An ad's sales are Meta's own reported purchase value (META_AD_SALES_SOURCE); 0 when the
+    // export has none for the window. Each total's ACOS = its own spend ÷ its own sales (shared rule).
     const block = (agg: WindowAgg): ProductMetricBlock => ({ spend: round2(agg.spend), spendTax: round2(spendTax(agg)), orders: 0, cpc: 0, acos: null });
     const metaReported = META_AD_SALES_SOURCE === "meta_reported";
-    const adBlock = (spend: number, sales: number | null, orders: number | null, verified: boolean): MetaAdBlock => ({
-      spend: round2(spend),
-      spendTax: round2(spendTax({ spend, units: 0 })),
-      orders: verified ? orders : null,
-      sales: verified && sales != null ? round2(sales) : null,
-      // ACOS = Spend (without tax) ÷ attributed sales (shared rule). No verified sales: N/A — there is
-      // no per-product selling price for the website ads to estimate from (no Spend ÷ 1, 9 Dec 2026).
-      acos: ratioJson(acosRule({ spend, adRevenue: verified && sales != null ? sales : 0 })).value,
-    });
+    // price: the product's selling price (ad rows and product totals: shared acos() with its fallbacks);
+    // null for the grand total across products (shared overallAcos(): Σ spend ÷ Σ sales, blank with none).
+    const adBlock = (spend: number, sales: number | null, orders: number | null, verified: boolean, price: number | null): MetaAdBlock => {
+      const o = verified ? orders ?? 0 : 0;
+      const sa = verified && sales != null ? sales : 0;
+      return {
+        spend: round2(spend),
+        spendTax: round2(spendTax({ spend, units: 0 })),
+        orders: o,
+        sales: round2(sa),
+        acos: price === null
+          ? ratioJson(overallAcosRule(spend, sa)).value
+          : ratioJson(acosRule({ spend, adRevenue: sa, adOrders: o, sellingPrice: price })).value,
+      };
+    };
     const adLabel = (c: WindowedCampaign) => {
       const i = c.name.indexOf(META_AD_SEPARATOR);
       if (i < 0) return c.adNames.length ? c.adNames.join("; ") : c.name;
@@ -2961,17 +2987,17 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
       const m = productMeta.get(p.product)!;
       const ads = p.ads.slice().sort((a, b) => b.rangeSpend - a.rangeSpend || b.daySpend - a.daySpend).map((c) => ({
         name: adLabel(c),
-        day: metaReported ? adBlock(c.daySpend, c.dayMetaValue, c.dayMetaPurchases, c.dayMetaValue != null) : adBlock(c.daySpend, null, null, false),
-        range: metaReported ? adBlock(c.rangeSpend, c.rangeMetaValue, c.rangeMetaPurchases, c.rangeMetaValue != null) : adBlock(c.rangeSpend, null, null, false),
+        day: metaReported ? adBlock(c.daySpend, c.dayMetaValue, c.dayMetaPurchases, c.dayMetaValue != null, p.price) : adBlock(c.daySpend, null, null, false, p.price),
+        range: metaReported ? adBlock(c.rangeSpend, c.rangeMetaValue, c.rangeMetaPurchases, c.rangeMetaValue != null, p.price) : adBlock(c.rangeSpend, null, null, false, p.price),
       }));
       const total = metaReported
         ? {
-          day: adBlock(p.dayAgg.spend, sumOrNull(ads.map((a) => a.day.sales)), sumOrNull(ads.map((a) => a.day.orders)), ads.some((a) => a.day.sales != null)),
-          range: adBlock(p.rangeAgg.spend, sumOrNull(ads.map((a) => a.range.sales)), sumOrNull(ads.map((a) => a.range.orders)), ads.some((a) => a.range.sales != null)),
+          day: adBlock(p.dayAgg.spend, sumOrNull(ads.map((a) => a.day.sales)), sumOrNull(ads.map((a) => a.day.orders)), ads.some((a) => a.day.sales != null), p.price),
+          range: adBlock(p.rangeAgg.spend, sumOrNull(ads.map((a) => a.range.sales)), sumOrNull(ads.map((a) => a.range.orders)), ads.some((a) => a.range.sales != null), p.price),
         }
         : {
-          day: adBlock(p.dayAgg.spend, m.daySales, m.dayOrders, m.daySales != null),
-          range: adBlock(p.rangeAgg.spend, m.rangeSales, m.rangeOrders, m.rangeSales != null),
+          day: adBlock(p.dayAgg.spend, m.daySales, m.dayOrders, m.daySales != null, p.price),
+          range: adBlock(p.rangeAgg.spend, m.rangeSales, m.rangeOrders, m.rangeSales != null, p.price),
         };
       return {
         product: p.product, campaigns: p.campaigns, price: p.price,
@@ -2982,28 +3008,25 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
       };
     });
     const grandBlock = (spend: number, totals: MetaAdBlock[]) =>
-      adBlock(spend, sumOrNull(totals.map((t) => t.sales)), sumOrNull(totals.map((t) => t.orders)), totals.some((t) => t.sales != null));
+      adBlock(spend, sumOrNull(totals.map((t) => t.sales)), sumOrNull(totals.map((t) => t.orders)), totals.some((t) => t.sales != null), null);
     const grandTotal = {
       day: grandBlock(socialMedia.daySpend, products.map((p) => p.total!.day)),
       range: grandBlock(socialMedia.rangeSpend, products.map((p) => p.total!.range)),
     };
     // Summary sheet, same layout as the mail: per product a heading row, one row per ad with its own
     // Spend / Orders / Sales / ACOS, a product total row; then a grand total for all Meta products.
-    // CPC stays blank (Meta's export carries none). Orders / Sales / ACOS are "N/A" when the export
-    // has no purchase columns. Channel spend (B, C) and Overall sales (T, U) are merged down the block.
-    const metaCells = (b: MetaAdBlock) => [b.spend, b.spendTax, b.orders ?? "N/A", b.sales ?? "N/A", "", b.acos ?? "N/A", b.sales ?? "N/A"];
+    // CPC stays blank (Meta's export carries none). Orders / Sales read 0 when the export has none for
+    // the window; an uncomputable ACOS is a blank cell. Channel spend (B, C) and Overall sales (T, U) are
+    // merged down the block.
+    const metaCells = (b: MetaAdBlock) => [b.spend, b.spendTax, b.orders ?? 0, b.sales ?? 0, "", b.acos ?? BLANK, b.sales ?? 0];
     const blank7 = ["", "", "", "", "", "", ""];
     // Sell price = Meta sales ÷ Meta purchases; Ad orders = Meta-reported purchases.
     const metaExtra = (d: MetaAdBlock, r: MetaAdBlock): (string | number)[] => [
       d.sales != null && d.sales > 0 && d.orders != null && d.orders > 0 ? round2(d.sales / d.orders) : "–",
-      d.orders ?? "N/A", r.orders ?? "N/A",
+      d.orders ?? 0, r.orders ?? 0,
     ];
     const pushSocial = (label: string, price: number | "", day: (string | number)[], range: (string | number)[], extra?: (string | number)[]) => {
       if (extra) sumExtras.set(sumAoa.length, extra);
-      // A block with no sales has ACOS = Spend ÷ 1: shown as that plain amount (277.25), not a % (27725%).
-      ([[day, 10], [range, 17]] as const).forEach(([b, c]) => {
-        if ((b[3] === "N/A" || b[3] === 0) && typeof b[5] === "number") sumPlainAcos.push({ r: sumAoa.length, c });
-      });
       const first = sumAoa.length === socialMediaRow;
       sumAoa.push([
         first ? "Social Media (Meta)" : "",
@@ -3085,9 +3108,9 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
       round2(googleDayAgg.spend), round2(spendTax(googleDayAgg)),
       hasGoogleSpend ? (googleAttributed ? "(Google Ads spend + website orders)" : "(Google Ads spend + B-Arm orders)") : "(Orders/Sales only — no Google Ads report for this window)", "",
       round2(googleDayAgg.spend), round2(spendTax(googleDayAgg)), googleOrders.dayUnits, round2(googleOrders.dayValue), "",
-      googleAttributed ? ratio4(googleDayRatios.acos) ?? "" : "", googleAttributed ? round2(googleOrders.adDayValue) : "",
+      googleAttributed ? ratioCell(overallAcosRule(googleDayAgg.spend, googleOrders.adDayValue)) : "", googleAttributed ? round2(googleOrders.adDayValue) : "",
       round2(googleRangeAgg.spend), round2(spendTax(googleRangeAgg)), googleOrders.rangeUnits, round2(googleOrders.rangeValue), "",
-      googleAttributed ? ratio4(googleRangeRatios.acos) ?? "" : "", googleAttributed ? round2(googleOrders.adRangeValue) : "",
+      googleAttributed ? ratioCell(overallAcosRule(googleRangeAgg.spend, googleOrders.adRangeValue)) : "", googleAttributed ? round2(googleOrders.adRangeValue) : "",
       googleOrders.dayUnits, round2(googleOrders.dayValue),
     ];
     if (hasGoogleSpend && googleAttributed && googleAdSpend.campaigns.length) {
@@ -3127,9 +3150,6 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
       ];
       const pushGoogle = (label: string, day: (string | number | null)[], range: (string | number | null)[], extra?: (string | number)[]) => {
         if (extra) sumExtras.set(sumAoa.length, extra);
-        ([[day, 10], [range, 17]] as const).forEach(([b, c]) => {
-          if (b[3] === 0 && typeof b[5] === "number") sumPlainAcos.push({ r: sumAoa.length, c });
-        });
         const first = sumAoa.length === googleRow;
         sumAoa.push([
           first ? "Google" : "", first ? googleTotals[1] : "", first ? googleTotals[2] : "",
@@ -3211,8 +3231,8 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
       attributed: googleAttributed,
       dayAdSales: googleAttributed ? round2(googleOrders.adDayValue) : null,
       rangeAdSales: googleAttributed ? round2(googleOrders.adRangeValue) : null,
-      dayAcos: googleAttributed ? ratio4(googleDayRatios.acos) : null,
-      rangeAcos: googleAttributed ? ratio4(googleRangeRatios.acos) : null,
+      dayAcos: googleAttributed ? ratioJson(overallAcosRule(googleDayAgg.spend, googleOrders.adDayValue)).value : null,
+      rangeAcos: googleAttributed ? ratioJson(overallAcosRule(googleRangeAgg.spend, googleOrders.adRangeValue)).value : null,
       dayRoas: googleAttributed ? ratio4(googleDayRatios.roas) : null,
       rangeRoas: googleAttributed ? ratio4(googleRangeRatios.roas) : null,
       rangeUnits: googleOrders.rangeUnits,
@@ -3298,7 +3318,6 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     ...Object.fromEntries(Object.entries(sumFormats).map(([c, f]) => [sumCol(Number(c)), f])),
     [sumCol(10) + 1]: PERCENT_FMT, [sumCol(17) + 1]: PERCENT_FMT, // TACOS
   });
-  // (sumPlainAcos: since 27 Nov these no-sales ACOS cells are ordinary percentages — no special format.)
   // Long titles (a SKU with no product-master entry falls back to the raw
   // marketing title) need to wrap within the column instead of overflowing
   // or reading as clipped — same fix applied to the Ad spend report sheet's
@@ -3328,23 +3347,23 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   {
     const ratioOf = (r: RatioJson): Ratio => ({ value: r.value, basis: r.basis });
     const totAoa: (string | number | RatioSheetCell)[][] = [
-      ["ACOS & TACOS — platform totals (ad spend without GST)", "", "", "", "", "", "", ""],
-      ["Platform", "Window", "Ad spend (without tax)", "Ad revenue (actual)", "Ad revenue (estimated)", "Total sales", "ACOS", "TACOS"],
+      ["ACOS & TACOS — platform totals (ad spend without GST)", "", "", "", "", "", "", "", ""],
+      ["Platform", "Window", "Ad spend (without tax)", "Ad Sales (actual)", "Ad Sales (ad orders × price)", "Ad Sales (total)", "Total sales", "ACOS", "TACOS"],
     ];
     platformSummaries.forEach((ps) => {
       if (!ps.overall) return;
       ([["day", dayLabel], ["range", rangeLabel]] as const).forEach(([w, label]) => {
         const o = ps.overall![w];
-        totAoa.push([ps.platform, label, o.spend, o.adRevenue, o.estimatedAdRevenue, o.totalSales, ratioCell(ratioOf(o.acos)), ratioCell(ratioOf(o.tacos))]);
+        totAoa.push([ps.platform, label, o.spend, o.adRevenue, o.derivedAdRevenue, round2(o.adRevenue + o.derivedAdRevenue), o.totalSales, ratioCell(ratioOf(o.acos)), ratioCell(ratioOf(o.tacos))]);
       });
     });
     totAoa.push([]);
-    totAoa.push(["ACOS = Spend ÷ actual ad revenue. (Est.) = no actual ad revenue: Meesho uses Spend ÷ (Orders by ad × price); a product with spend and no ad sales uses Spend ÷ Selling Price. N/A = nothing to divide by (no ad revenue and no price, or no spend and no revenue)."]);
-    totAoa.push(["TACOS = Spend ÷ total sales of every order in the same period. (Est.) = part of the sales is listing price × units (Flipkart order lines with no Invoice Amount)."]);
+    totAoa.push(["ACOS = Σ Spend ÷ Σ Ad Sales (total). Ad Sales = the ad platform's actual ad revenue; for a product with none, its ad orders × selling price (Meesho always: \"Orders by ad\" × price). The Spend ÷ price figure used for a product with spend and no ad orders is never added to Ad Sales. No spend: 0%. Blank = spend with no ad sales on file (see the Calculation audit sheet)."]);
+    totAoa.push(["TACOS = Σ Spend ÷ Σ total sales of every order in the same period (Flipkart lines with no Invoice Amount count listing price × units). No spend: 0%. Blank = spend with no sales on file."]);
     const { ws: wsTot, est: wsTotEst } = ratioSheet(totAoa);
-    styleHeader(wsTot, 1, 8, "1E3A8A");
-    wsTot["!cols"] = [{ wch: 12 }, { wch: 26 }, { wch: 20 }, { wch: 18 }, { wch: 20 }, { wch: 16 }, { wch: 14 }, { wch: 14 }];
-    applyNumberFormats(wsTot, 2, totAoa.length, { 2: CURRENCY_FMT, 3: CURRENCY_FMT, 4: CURRENCY_FMT, 5: CURRENCY_FMT, 6: PERCENT_FMT, 7: PERCENT_FMT });
+    styleHeader(wsTot, 1, 9, "1E3A8A");
+    wsTot["!cols"] = [{ wch: 12 }, { wch: 26 }, { wch: 20 }, { wch: 18 }, { wch: 26 }, { wch: 18 }, { wch: 16 }, { wch: 14 }, { wch: 14 }];
+    applyNumberFormats(wsTot, 2, totAoa.length, { 2: CURRENCY_FMT, 3: CURRENCY_FMT, 4: CURRENCY_FMT, 5: CURRENCY_FMT, 6: CURRENCY_FMT, 7: PERCENT_FMT, 8: PERCENT_FMT });
     finalizeRatioSheet(wsTot, wsTotEst);
     XLSX.utils.book_append_sheet(wb, wsTot, "ACOS & TACOS totals");
   }
@@ -3427,11 +3446,11 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     detailExtras.set(groupRow, ["Sell price", "", ""]);
     detailExtras.set(groupRow + 1, ["", "Ad orders", "Ad orders", "TACOS", "TACOS"]);
     const firstProductRow = detailAoa.length;
-    socialMediaProducts.forEach((_p, i) => detailExtras.set(firstProductRow + i, ["–", i === 0 ? metaDayOrders ?? "N/A" : "", i === 0 ? metaRangeOrders ?? "N/A" : ""]));
+    socialMediaProducts.forEach((_p, i) => detailExtras.set(firstProductRow + i, ["–", i === 0 ? metaDayOrders : "", i === 0 ? metaRangeOrders : ""]));
     socialMediaProducts.forEach((p, i) => detailAoa.push([
       p.campaigns.join(", "), p.product, p.price || "",
-      round2(p.dayAgg.spend), round2(spendTax(p.dayAgg)), i === 0 ? metaDayOrders ?? "N/A" : "", "", i === 0 ? metaDayAcos ?? "N/A" : "",
-      round2(p.rangeAgg.spend), round2(spendTax(p.rangeAgg)), i === 0 ? metaRangeOrders ?? "N/A" : "", "", i === 0 ? metaRangeAcos ?? "N/A" : "",
+      round2(p.dayAgg.spend), round2(spendTax(p.dayAgg)), i === 0 ? metaDayOrders : "", "", i === 0 ? metaDayAcos ?? BLANK : "",
+      round2(p.rangeAgg.spend), round2(spendTax(p.rangeAgg)), i === 0 ? metaRangeOrders : "", "", i === 0 ? metaRangeAcos ?? BLANK : "",
     ]));
     if (socialMediaProducts.length > 1) {
       [5, 7, 10, 12].forEach((c) => detailMerges.push({ s: { r: firstProductRow, c }, e: { r: firstProductRow + socialMediaProducts.length - 1, c } }));
@@ -3683,10 +3702,10 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   [...actionRows]
     .sort((a, b) => b.acos - a.acos)
     .forEach((r) => actionAoa.push([
-      r.platform, r.campaign || "-", r.sku, r.price, r.spend, r.spendTax, r.orders,
+      r.platform, r.campaign || "-", r.sku, priceCell(r.price), r.spend, r.spendTax, r.orders,
       // The residual sentinel (see actionSheetAcos) blanks here instead of rendering as a literal
       // "999%" — same convention acosCell uses everywhere else in this workbook.
-      r.acosRatio ? ratioCell(r.acosRatio) : r.acos === pct(ACOS_UNDEFINED_SENTINEL) ? NA : r.acos,
+      r.acosRatio ? ratioCell(r.acosRatio) : r.acos === pct(ACOS_UNDEFINED_SENTINEL) ? BLANK : r.acos,
       r.action,
     ]));
   if (!actionRows.length) actionAoa.push(["(no products over the 14% 7-day ACOS threshold)", "", "", "", "", "", "", "", ""]);
@@ -3717,7 +3736,9 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   // Meesho (B Arm) Spend / Meesho (B Arm) orders tabs, so anyone reconciling
   // this report against the raw upload doesn't have to go find the original
   // file — it's sitting right here, unmodified. ──
-  rawRowsToSheet(wb, "Amazon Spend", amz.spRowsRaw);
+  // Every ad line behind the Amazon totals (9 Dec 2026): SKU lines, SKU-less Sponsored Brands/Display lines
+  // and the SB/SD card rows used, each with its Source — Σ "Spend (counted)" = the Amazon range spend.
+  rawRowsToSheet(wb, "Amazon Spend", amz.spendSheet.rows);
   rawRowsToSheet(wb, "Amazon orders", amz.orderRows);
   rawRowsToSheet(wb, "Flipkart Spend", fk.fsnRows);
   rawRowsToSheet(wb, "Flipkart Orders", fk.orderRows);
@@ -3738,7 +3759,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     header: ["Product", "Quantity", "Price", "Sales"],
     rows: meeshoLeaderboardRows,
     currencyCols: [2, 3],
-  }, meeshoEmptyText("barm_daily_ms_barm_orders"));
+  }, meeshoEmptyText("meesho_barm_ord + barm_daily_ms_barm_orders"));
 
   // ── B Arm orders — Google's own Product/Date/Quantity/Price/Sales
   // breakdown, one row per day per product across the full 7-day range —
@@ -3764,6 +3785,49 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   wsBArm["!views"] = [{ state: "frozen", ySplit: 1 }];
   applyNumberFormats(wsBArm, 1, bArmAoa.length, { 3: CURRENCY_FMT, 4: CURRENCY_FMT });
   XLSX.utils.book_append_sheet(wb, wsBArm, "B Arm orders");
+
+  // ── Calculation audit (internal): how every ACOS / TACOS was obtained, per SKU and window, plus the
+  // platform totals. Missing prices are listed here and named on the Notes sheet. ──
+  const auditRows: AuditRow[] = [];
+  const auditWindows = [["day", `Day ${dayLabel}`], ["range", `Range ${rangeLabel}`]] as const;
+  adPlatforms.forEach(({ platform, products }) => {
+    [...products.values()]
+      .filter((p) => spendTax(p.range) > 0)
+      .sort((a, b) => b.range.spend - a.range.spend)
+      .forEach((p) => auditWindows.forEach(([w, label]) => {
+        const a = p[w];
+        const actual = windowAdRevenue(a);
+        auditRows.push({
+          platform, window: label, sku: p.sku, name: p.name, sellingPrice: p.price, spend: a.spend,
+          adSales: actual > 0 ? actual : (a.adOrders || 0) * (p.price > 0 ? p.price : 0),
+          totalSales: windowTotalSales(a, p.price).value,
+          acos: windowAcos(a, p.price), tacos: windowTacos(a, p.price),
+        });
+      }));
+  });
+  const auditTotalRows: AuditRow[] = [];
+  platformSummaries.forEach((ps) => {
+    if (!ps.overall) return;
+    auditWindows.forEach(([w, label]) => {
+      const o = ps.overall![w];
+      const adSales = round2(o.adRevenue + o.derivedAdRevenue);
+      auditTotalRows.push({
+        platform: ps.platform, window: label, sku: "PLATFORM TOTAL", name: "Σ spend ÷ Σ sales", sellingPrice: 0, spend: o.spend, adSales, totalSales: o.totalSales,
+        acos: { value: o.acos.value, basis: o.acos.basis, denominator: adSales }, tacos: { value: o.tacos.value, basis: o.tacos.basis, denominator: o.totalSales },
+      });
+    });
+  });
+  const missingPrice = [...new Map(missingPriceRows(auditRows).map((r) => [`${r.platform}|${r.sku}`, r] as [string, AuditRow])).values()];
+  // Raw "Amazon Spend" sheet reconciliation: Σ its counted spend = the Amazon range spend on Summary / totals.
+  const amazonRangeSpend = platformSummaries.find((ps) => ps.platform === "Amazon")?.rangeSpend ?? 0;
+  const amazonRangeAdSales = platformSummaries.find((ps) => ps.platform === "Amazon")?.overall?.range.adRevenue ?? 0;
+  const spendSheetBySource = new Map<string, number>();
+  amz.spendSheet.rows.forEach((r) => { const k = String(r.raw.Source ?? ""); spendSheetBySource.set(k, (spendSheetBySource.get(k) || 0) + 1); });
+  const spendSheetMatches = Math.abs(round2(amz.spendSheet.spend) - amazonRangeSpend) < 0.01;
+  const amazonSpendReconLine =
+    `Amazon Spend sheet (raw): ${amz.spendSheet.rows.length} lines (${[...spendSheetBySource].map(([k, v]) => `${k} ${v}`).join(", ") || "none"}) — every line the Amazon figures count: SKU lines, SKU-less Sponsored Brands/Display lines and the SB/SD campaign-card rows used, with their Source. ` +
+    `Σ "Spend (counted)" ₹${round2(amz.spendSheet.spend).toFixed(2)} ${spendSheetMatches ? "=" : "≠ ⚠ (please report)"} Amazon spend for the range ₹${amazonRangeSpend.toFixed(2)} (Summary / ACOS & TACOS totals). ` +
+    `Σ "Sales (counted)" ₹${round2(amz.spendSheet.sales).toFixed(2)}; Amazon Ad Sales (actual) on the totals sheet ₹${round2(amazonRangeAdSales).toFixed(2)} — the difference is the ad sales of SB/SD campaigns with no SKU mapping (₹${round2(amz.unmappedSales).toFixed(2)}, in no product) and of SKUs with no ad spend in the range.`;
 
   // ── Notes ──
   const wsNotes = XLSX.utils.aoa_to_sheet([
@@ -3792,6 +3856,13 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
           [""],
         ]
       : []),
+    ...(missingPrice.length
+      ? [
+          [`⚠ NO VALID SELLING PRICE — ${missingPrice.length} product(s) with ad spend and no price on file where ACOS / TACOS needs one: those cells are left blank (a price is never invented). Add the price (Amazon/Flipkart listing upload; Meesho: an order's Supplier Listed Price) and regenerate. Details on the Calculation audit sheet:`],
+          [`  ${missingPrice.map((r) => `${r.platform} ${r.sku}`).join("; ")}`],
+          [""],
+        ]
+      : []),
     ...(ms.loadErrors.length
       ? [
           ["⚠ MEESHO DATA COULD NOT BE LOADED — a database/query error, not an empty day. Every Meesho figure in this report is missing or understated until it's fixed and the report is regenerated:"],
@@ -3800,19 +3871,20 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
         ]
       : []),
     ["Spend (with tax) = raw ad spend x 1.18 (a flat 18% GST for every product), applied once after summing — never a per-row multiply."],
-    ["CPC = Spend(with tax) / Orders. When Orders = 0, CPC = Spend(with tax) (undefined ratio, shown as the spend itself rather than blank)."],
-    ["ACOS (CEO rule, 9 Dec 2026 — every ACOS on the Summary, ACOS & TACOS totals, Ad spend report, SKU Wise and Action sheets, and the email; shared code src/lib/acosTacosRules.ts): spend is always WITHOUT GST. Actual ACOS = Spend ÷ actual ad revenue — Amazon: the AM-ads rows' Spend ÷ their \"7 Day Total Sales\" (Sponsored Products plus your per-SKU SB/SD split rows, so spend and revenue share one scope); Flipkart: Spend ÷ the ads export's Total Revenue. Estimated ACOS, shown as \"x% (Est.)\" in italics, = no ad revenue but spend: Spend ÷ Selling Price (one sale at the price); Meesho has no ₹ ad revenue at all, so it is always estimated as Spend ÷ (Orders by ad × price), or ÷ price when there were no ad orders. N/A = no spend and no ad revenue, or no selling price for the estimate. Spend ÷ 1 is no longer used anywhere (Meta/Google with no attributed sales now read N/A). Overall ACOS (ACOS & TACOS totals sheet and the mail) = Σ spend ÷ Σ actual ad revenue — never an average of product ACOS."],
-    ["TACOS (9 Dec 2026): Spend (without tax) ÷ total sales revenue of the product in the same window — every order, ad and organic (Amazon: item-price of non-cancelled orders; Flipkart: Invoice Amount, else listing price × units for a line without one, which makes that TACOS \"(Est.)\"; Meesho: every order's Supplier Listed Price × quantity). N/A when there were no sales. Overall TACOS = Σ spend ÷ Σ total sales of every product on the platform. Meta/Google rows have no TACOS (no per-product total sales)."],
+    ["CPC = Spend (with tax) ÷ ad orders — the ad platform's own ad-attributed orders (Amazon \"7 Day Total Orders\", Flipkart ads units sold, Meesho \"Orders by ad\"; the \"Ad orders\" columns). When there are no ad orders, CPC = Spend (with tax). (Approved B-ARM rule, 9 Dec 2026 — it used to divide by every unit sold.)"],
+    ["ACOS (B-ARM rule, 9 Dec 2026 — every ACOS on the Summary, ACOS & TACOS totals, Ad spend report, SKU Wise and Action sheets, and the email; shared code src/lib/acosTacosRules.ts): spend is always WITHOUT GST. ACOS = Spend ÷ Ad Sales. Ad Sales = the actual ad revenue — Amazon: the AM-ads rows' Spend ÷ their \"7 Day Total Sales\" (Sponsored Products plus your per-SKU SB/SD split rows and mapped SB/SD campaigns, so spend and revenue share one scope); Flipkart: the ads export's Total Revenue. With no actual ad revenue: ad orders × selling price (Meesho always — its ads export has \"Orders by ad\" but no ₹ revenue); with no ad orders either but spend: Spend ÷ selling price. No spend: 0%. No valid selling price where one is needed: the cell is left blank and the product is listed on the Calculation audit sheet — a price is never invented. Platform ACOS (ACOS & TACOS totals sheet and the mail) = Σ spend ÷ Σ Ad Sales (actual + ad orders × price) — never an average of product ACOS, and never including the Spend ÷ price figures."],
+    ["TACOS (9 Dec 2026): Spend (without tax) ÷ total sales revenue of the product in the same window — every order, ad and organic (Amazon: item-price of non-cancelled orders; Flipkart: Invoice Amount, else listing price × units for a line without one; Meesho: every order's Supplier Listed Price × quantity). With no sales: order quantity × price, else Spend ÷ price; no spend: 0%; blank when no price is on file. Platform TACOS = Σ spend ÷ Σ total sales of every product on the platform. Meta/Google rows have no TACOS (no per-product total sales)."],
     ["\"Orders\" = units sold of that product in the window, from the Orders/Order report, cancelled orders excluded. This is NOT ad-click-attributed units."],
-    ["Meesho ad metrics count ad orders only — Summary, Ad spend report, SKU Wise Report, Action Sheet and the daily email: Orders = \"Orders by ad\" from Meesho's own Ads report (matches the Meesho (B Arm) Spend sheet 1:1 for the same SKU and date), Summary / Ad spend report Total Sales = Ad Sales (Ad Orders x Price), CPC = Spend (with tax) / Ad Orders, ACOS = Spend ÷ (Ad Orders × Price) — always an estimate, marked (Est.); Spend ÷ Price when there are no ad orders. Ad Sales on the SKU Wise sheet is that same estimate. Total Sales and TACOS on the SKU Wise sheet use every Meesho order. Overall sales QTS/Value and the Meesho (B Arm) orders leaderboard still count every Meesho order. The orders sheet's \"Order source = Ad order\" tag is NOT used — Meesho's two exports don't always agree on it. Amazon/Flipkart are unaffected."],
+    ["Meesho ad metrics count ad orders only — Summary, Ad spend report, SKU Wise Report, Action Sheet and the daily email: Orders = \"Orders by ad\" from Meesho's own Ads report (matches the Meesho (B Arm) Spend sheet 1:1 for the same SKU and date), Summary / Ad spend report Total Sales = Ad Sales (Ad Orders x Price), CPC = Spend (with tax) / Ad Orders, ACOS = Spend ÷ (Ad Orders × Price); Spend ÷ Price when there are no ad orders. Ad Sales on the SKU Wise sheet is that same ad orders × price figure. Total Sales and TACOS on the SKU Wise sheet use every Meesho order. Overall sales QTS/Value and the Meesho (B Arm) orders leaderboard still count every Meesho order. The orders sheet's \"Order source = Ad order\" tag is NOT used — Meesho's two exports don't always agree on it. Amazon/Flipkart are unaffected."],
     ["\"Day\" = the single reporting day above. \"Range\" = that day and the", rangeDays - 1, "days before it, inclusive."],
     [""],
     ["Amazon orders (9 Dec 2026, same rule as the Historical 7/30 report): each order line from the daily upload keeps its upload-day status unless a later Amazon Orders-card export, its status history or the ERP order feed (amazon_orders) has a newer last-updated-date for the same order + SKU — then the newer status is used, so an order cancelled after it was uploaded no longer counts in Orders or Total Sales. The raw \"Amazon orders\" sheet still shows the rows as uploaded."],
-    ["Amazon: spend is a plain sum of your daily \"Last 7 days\" upload's AM-ads sheet (its copy in barm_daily_am_ads — since 9 Dec 2026 the Amazon Historical report reads the same rows by the same rule, amazonAdSourceRules.ts; a day the daily upload lacks falls back to the Upload-page cards), which also carries your per-SKU split of Sponsored Brands/Display spend (each campaign-day's first split row is named, the rest have a blank campaign) — that split is how Brand/Display spend reaches each product here. An SB/SD campaign-day with no such split is spread over the SKUs mapped to it on the Upload page; SB/SD spend with neither a split nor a mapping for the range window: ₹" + round2(amz.unmappedSpend) + (amz.unmappedSpend > 0 ? " — not attributed to any product below (see the ⚠ warning at the top), but counted in the Amazon Σ spend, ACOS and TACOS on the ACOS & TACOS totals sheet and in the mail, the same as the Historical report's GRAND TOTAL." : " — every SB/SD campaign row on file is split or mapped.") + " Unsplit SB/SD rows in AM ads (no Advertised SKU) are counted here per campaign, never dropped; where the SB/SD campaign report card also has that campaign-day, the card's figure is used." + (amz.campaignsMissingOnEndDate.length ? " Some Brand/Display campaigns have no row on the reporting day — see the ⚠ warning at the top." : "")],
+    ["Amazon: spend is a plain sum of your daily \"Last 7 days\" upload's AM-ads sheet (its copy in barm_daily_am_ads — since 9 Dec 2026 the Amazon Historical report reads the same rows by the same rule, amazonAdSourceRules.ts; a day the daily upload lacks falls back to the Upload-page cards), which also carries your per-SKU split of Sponsored Brands/Display spend (each campaign-day's first split row is named, the rest have a blank campaign) — that split is how Brand/Display spend reaches each product here. An SB/SD campaign-day with no such split is spread over the SKUs mapped to it on the Upload page; SB/SD spend with neither a split nor a mapping for the range window: ₹" + round2(amz.unmappedSpend) + (amz.unmappedSpend > 0 ? " — not attributed to any product below (see the ⚠ warning at the top), but counted in the Amazon Σ spend, ACOS and TACOS on the ACOS & TACOS totals sheet and in the mail, the same as the Historical report's GRAND TOTAL." : " — every SB/SD campaign row on file is split or mapped.") + " Unsplit SB/SD rows in AM ads (no Advertised SKU) are counted here per campaign, never dropped; where the SB/SD campaign report card also has that campaign-day, the copy uploaded later wins (created_at — the newest upload carries Amazon's latest restatement; a tie or a copy without an upload time keeps the card). A per-SKU split still wins over both." + (amz.campaignsMissingOnEndDate.length ? " Some Brand/Display campaigns have no row on the reporting day — see the ⚠ warning at the top." : "")],
+    [amazonSpendReconLine],
     ["Flipkart: FSN report spend is per-SKU for every campaign type, so no apportioning is needed. Price comes from the SKU's own FK Orders Invoice Amount for the window (summed Invoice Amount / summed quantity, non-cancelled rows); only a SKU with no real order in the window falls back to the Listings snapshot (then the Earn more report's realised price)."],
     ["Meesho: Ads report spend is per-SKU. Orders = the merged Meesho order history (meesho_barm_ord + the daily upload, one row per Sub Order No — the same orders the Weekly and Historical reports read). Overall sales Value / Total Sales = Quantity x each order row's own Supplier Listed Price (Incl. GST + Commission). Price (display, and in Ad Sales = ad orders x price) = the range's quantity-weighted Supplier Listed Price of non-cancelled orders, else the latest earlier order's — the same rule as the Weekly and Historical reports (the scraped meesho_price_marketing price, last updated 3 Sep 2026, is no longer used). Column names come from the seller's own workbook, not a native Meesho export seen directly — see src/lib/meeshoReportUpload.ts if a real export's headers turn out to differ."],
     ["Social-media (Meta) spend appears as its own Summary-sheet block when uploaded, separate from the three marketplace platforms: one row per promoted product (Meta campaigns are matched to products by campaign name), with each campaign listed in the Ad spend report sheet's Social Media section. Google Ads spend (the Google Ads \"Campaign report\" uploaded on the Upload page's Google card) fills the Google row's Ad spend columns: the day block from that day's own export, the range block from an export covering exactly the range, else the daily exports inside it. ₹0 there means no Google Ads report is on file for that window, not ₹0 spent." +
-      " Social Media Orders / Total Sales / Ad Sales / ACOS are the Meta channel's own (first row, merged): Orders, Total Sales and Ad Sales = only the Shopify orders whose visit came from a Meta ad click (fbclid on the landing URL), cancelled orders excluded; ACOS = Meta Spend (without tax) / Ad Sales. N/A when it can't be verified — Shopify orders not on file for the whole window, no Meta spend, or no attributed sales. CPC stays blank." +
+      " Social Media Orders / Total Sales / Ad Sales / ACOS: per ad, Meta's own reported purchases and purchase value; per product and channel, only the Shopify orders whose visit came from a Meta ad click (fbclid on the landing URL), cancelled orders excluded. Orders and Sales read 0 when none are on file for the window (also when Shopify orders are not on file for the whole window). ACOS = Meta Spend (without tax) ÷ Ad Sales, by the same rule as the marketplaces (per product: ad orders × price, else Spend ÷ price when there are no sales); no spend: 0%; blank when spend has no sales and no price to use. CPC stays blank." +
       (googleAttributed
         ? " The Google row's Orders/Sales are the website orders: the Google card's B-Arm orders plus the Shopify orders received by webhook, cancelled and test orders excluded. From the first day Shopify orders are on file, Google card rows from a Shopify \"Total sales by product\" export, and B-Arm lines that are the same sale as a Shopify order (same date, unit price and quantity), are left out so nothing is counted twice; no row is deleted. Google Ads Ad Sales = only the Shopify orders whose visit came from a Google Ads click (gclid / gbraid / wbraid / gad_* on the landing URL) — Google Ads' own export reports 0 conversions. ACOS = Spend (without tax) / Ad Sales, blank when there are no Ad Sales or no Google Ads report; ROAS = Ad Sales / Spend (without tax). CPC stays blank."
         : " The Google row's Orders/Sales are the B-Arm orders; its CPC/ACOS stay blank since those orders are not attributed to the ads.")],
@@ -3840,6 +3912,15 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   wsNotes["!cols"] = [{ wch: 110 }];
   if (wsNotes["A1"]) wsNotes["A1"].s = { font: { bold: true, sz: 13 } };
   XLSX.utils.book_append_sheet(wb, wsNotes, "Notes");
+
+  // Internal audit sheet, last in the workbook (shared format: auditAoa / AUDIT_SHEET_NAME).
+  const auditSheetAoa = auditAoa([...auditTotalRows, ...auditRows]);
+  const wsAudit = XLSX.utils.aoa_to_sheet(auditSheetAoa);
+  styleHeader(wsAudit, 0, auditSheetAoa[0].length, "6B7280");
+  wsAudit["!views"] = [{ state: "frozen", ySplit: 1 }];
+  wsAudit["!cols"] = [{ wch: 10 }, { wch: 30 }, { wch: 26 }, { wch: 40 }, ...Array.from({ length: auditSheetAoa[0].length - 4 }, () => ({ wch: 16 }))];
+  applyNumberFormats(wsAudit, 1, auditSheetAoa.length, { 4: CURRENCY_FMT, 5: CURRENCY_FMT, 6: CURRENCY_FMT, 7: CURRENCY_FMT, 8: PERCENT_FMT, 10: CURRENCY_FMT, 11: PERCENT_FMT, 13: CURRENCY_FMT });
+  XLSX.utils.book_append_sheet(wb, wsAudit, AUDIT_SHEET_NAME);
 
   const filename = `Ad_Spend_Report_${endDate}.xlsx`;
   return {

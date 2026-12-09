@@ -9,7 +9,8 @@ import { meeshoWeeklyWindows } from "@/lib/meeshoWeeklySalesExport";
 
 const SHOPIFY_CHANNEL: WeeklyChannel = {
   name: "Shopify",
-  salesHeader: "Total Sales (Order Total)",
+  grossSalesHeader: "Gross Sales (Order Total)",
+  salesHeader: "Net Sales (= Gross, no returns data)",
   returnsTracked: false,
   totalRow: true,
   noAdDataNote: "Shopify ad spend (Google / Meta) is not split per product, so there are no per-SKU advertising recommendations.",
@@ -17,8 +18,9 @@ const SHOPIFY_CHANNEL: WeeklyChannel = {
   pulledAtNote: (dataPulledAt) => `Data pulled at: ${dataPulledAt}.`,
   methodNotes: [
     "Source: live Shopify orders (webhook feed in Supabase), read the same way as the Shopify tab — order day in India time, test orders removed, cancelled orders left out.",
-    "Orders = units (quantity − refunded quantity), per product · variant. Total Sales = each order's total (incl. tax and shipping) shared across its products by line value, so products add up to the Shopify tab's Sales.",
-    "Returns are not in the Shopify feed, so All Returns / Customer Returns read 'Not tracked' and Total Orders = Orders.",
+    "Orders = units (quantity − refunded quantity), per product · variant. Gross Sales = each order's total (incl. tax and shipping) shared across its products by line value, so products add up to the Shopify tab's Sales.",
+    "Returns are not in the Shopify feed, so All Returns / Customer Returns read 'Not tracked', Total Orders = Orders and Net Sales = Gross Sales.",
+    "Google / Meta ad spend is not split per product, so the Sales & Ads Summary shows ad spend 0 and ACOS / TACOS 0.00%.",
     "No stock or per-product ad data exists for Shopify, so the 'Low Stock' and 'Campaign Performance' reasons never appear.",
   ],
 };

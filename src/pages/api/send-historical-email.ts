@@ -114,6 +114,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           topWorstAcos: result.topWorstAcos,
           totals30: result.totals30,
           totals7: result.totals7,
+          // Data-availability lines and blank-ratio SKUs, rendered as notes (send-email.ts historicalReport).
+          dataWarnings: result.dataWarnings || [],
+          missingPriceSkus: result.missingPriceSkus || [],
         },
         attachments: [{ filename: result.filename, content: buf.toString("base64"), encoding: "base64" }],
       }),

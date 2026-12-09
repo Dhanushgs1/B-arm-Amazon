@@ -1,4 +1,3 @@
-// COPY of src/lib/amazonAdSourceRules.ts for the Edge job — keep the two identical.
 // Which uploaded rows each Amazon report may read (user rule, 27 Oct 2026): ONLY the 7-Day Ad Spend
 // Report uses the daily combined "Last 7 days" upload. Every other report and shared loader reads the
 // dedicated Upload-page cards alone — Sponsored Products — Advertised Product (SP), Sponsored Brands —
@@ -81,6 +80,11 @@ export function allocateCampaignSpend(
 
 const dayCampaign = (date: unknown, campaign: unknown) => `${String(date ?? "").slice(0, 10)}|${String(campaign ?? "").trim()}`;
 const num = (v: unknown) => Number(v) || 0;
+/** created_at as epoch ms, or null when absent / unparsable. */
+const createdMs = (r: Row): number | null => {
+  const t = Date.parse(String(r?.created_at ?? ""));
+  return Number.isFinite(t) ? t : null;
+};
 
 /**
  * The 7-Day Ad Spend Report's Amazon ad rows, from the daily combined upload's own copy
@@ -88,9 +92,15 @@ const num = (v: unknown) => Number(v) || 0;
  *   spRows   every "AM ads" line with an Advertised SKU: Sponsored Products, the seller's per-SKU split
  *            of Brand/Display spend, and Sponsored Display lines carrying a SKU.
  *   sbRows / sdRows  the SB/SD card rows, plus one row per Brand/Display campaign-day that reached
- *            "AM ads" with no SKU — unless a card row already has that campaign-day, which stays the
- *            fuller source (the rule the combined upload applied when it saved these rows itself).
- * The report then drops SB/SD rows already split per SKU (isSplitCoveredCampaignRow), as before.
+ *            "AM ads" with no SKU. When a card row has the same campaign-day too, the copy uploaded
+ *            LATER (created_at) wins — the newest upload carries Amazon's latest restatement (9 Dec 2026:
+ *            2 Dec "Chewy Tube - Brand ad", card saved 4 Dec ₹127.04 / ₹682.86 vs the daily upload saved
+ *            9 Dec ₹182.44 / ₹455.24 — the daily upload's figures count). On a tie, or when either copy
+ *            has no created_at, the card row stays (the earlier rule). A card row is still used for any
+ *            campaign-day the daily upload lacks.
+ * The report then drops SB/SD rows already split per SKU (isSplitCoveredCampaignRow), as before, so a
+ * per-SKU split still wins over both copies. The SKU-less rows built here carry `created_at` (the newest
+ * of their source lines) and raw.source = SKU_LESS_SOURCE.
  */
 export function dailyAmAdsReportRows(dailyRows: Row[], cardSbRows: Row[], cardSdRows: Row[]): { spRows: Row[]; sbRows: Row[]; sdRows: Row[] } {
   const spRows: Row[] = [];
@@ -111,6 +121,7 @@ export function dailyAmAdsReportRows(dailyRows: Row[], cardSbRows: Row[], cardSd
         sales_7d: num(r.sales_7d),
         orders_7d: num(r.orders_7d),
         units_7d: num(r.units_7d),
+        ...(r.created_at ? { created_at: r.created_at } : {}),
         raw: r.raw,
       });
     } else {
@@ -127,21 +138,48 @@ export function dailyAmAdsReportRows(dailyRows: Row[], cardSbRows: Row[], cardSd
   // `sales`) so a report that spreads this spend over SKUs can spread the same campaign-day's sales
   // with the same share (9 Dec 2026, consistent ACOS scope).
   const skuLessSales = new Map<string, number>();
+  const skuLessCreated = new Map<string, number>();
   for (const r of dailyRows) {
     if (String(r.sku ?? "").trim()) continue;
     const k = dayCampaign(r.report_date ? String(r.report_date).slice(0, 10) : null, String(r.campaign_name ?? ""));
     skuLessSales.set(k, (skuLessSales.get(k) || 0) + num(r.sales_7d));
+    const t = createdMs(r);
+    if (t !== null && t > (skuLessCreated.get(k) ?? -Infinity)) skuLessCreated.set(k, t);
   }
   const sbCard = cardSbRows.filter(isCampaignCardRow);
   const sdCard = cardSdRows.filter(isCampaignCardRow);
-  const onCard = new Set([...sbCard, ...sdCard].map((r) => dayCampaign(r.report_date, r.campaign_name)));
-  const sbRows = [...sbCard];
-  const sdRows = [...sdCard];
-  for (const d of collectSkuLessSpend(skuLessInput).campaignDays) {
-    if (onCard.has(dayCampaign(d.report_date, d.campaign_name))) continue;
-    const row = { report_date: d.report_date, campaign_name: d.campaign_name, spend: d.spend, sales: skuLessSales.get(dayCampaign(d.report_date, d.campaign_name)) || 0, raw: { source: SKU_LESS_SOURCE, ad_type: d.ad_type, rows: d.rows } };
-    (d.ad_type === "SD" ? sdRows : sbRows).push(row);
+  // Newest created_at of the card rows per campaign-day; NaN marks a campaign-day where a card row has none.
+  const cardCreated = new Map<string, number>();
+  for (const r of [...sbCard, ...sdCard]) {
+    const k = dayCampaign(r.report_date, r.campaign_name);
+    const t = createdMs(r);
+    const prev = cardCreated.get(k);
+    if (t === null || Number.isNaN(prev as number)) cardCreated.set(k, NaN);
+    else if (prev === undefined || t > prev) cardCreated.set(k, t);
   }
+  const extraSb: Row[] = [];
+  const extraSd: Row[] = [];
+  const replacedOnCard = new Set<string>();
+  for (const d of collectSkuLessSpend(skuLessInput).campaignDays) {
+    const k = dayCampaign(d.report_date, d.campaign_name);
+    if (cardCreated.has(k)) {
+      const cardT = cardCreated.get(k) as number;
+      const dailyT = skuLessCreated.get(k);
+      // Daily upload replaces the card only when both have a created_at and the daily copy is strictly newer.
+      if (Number.isNaN(cardT) || dailyT === undefined || !(dailyT > cardT)) continue;
+      replacedOnCard.add(k);
+    }
+    const created = skuLessCreated.get(k);
+    const row = {
+      report_date: d.report_date, campaign_name: d.campaign_name, spend: d.spend, sales: skuLessSales.get(k) || 0,
+      ...(created !== undefined ? { created_at: new Date(created).toISOString() } : {}),
+      raw: { source: SKU_LESS_SOURCE, ad_type: d.ad_type, rows: d.rows },
+    };
+    (d.ad_type === "SD" ? extraSd : extraSb).push(row);
+  }
+  const keepCard = (r: Row) => !replacedOnCard.has(dayCampaign(r.report_date, r.campaign_name));
+  const sbRows = [...sbCard.filter(keepCard), ...extraSb];
+  const sdRows = [...sdCard.filter(keepCard), ...extraSd];
   return { spRows, sbRows, sdRows };
 }
 
@@ -210,6 +248,69 @@ export function amazonAdRowsForReports(spCard: Row[], sbCard: Row[], sdCard: Row
     cardDays: [...cardDays].sort(),
     duplicates: d.duplicates, duplicateSpend: d.duplicateSpend, conflicts: d.conflicts,
   };
+}
+
+/** "Source" values on the Daily Ad Spend report's raw "Amazon Spend" sheet. */
+export const SPEND_SHEET_SOURCE = { daily: "Daily upload", spCard: "SP card", sbCard: "SB card", sdCard: "SD card" } as const;
+
+/**
+ * Every Amazon ad line behind the Daily Ad Spend report's Amazon totals, for its raw "Amazon Spend" sheet
+ * (9 Dec 2026: the sheet used to list only the lines with an Advertised SKU, so SKU-less Sponsored Brands
+ * lines and the SB/SD card rows the totals use were missing — 8 Dec: ₹16,243.44 listed vs ₹18,282.38
+ * counted). Each line keeps its uploaded columns (raw) behind leading columns: Source ("Daily upload",
+ * "SP card", "SB card", "SD card"), Report date, Campaign, Advertised SKU, Spend (counted), Sales (counted)
+ * and Uploaded at (created_at). Σ Spend (counted) = the report's Amazon range spend.
+ *   spRows        the report's per-SKU rows (daily upload lines with a SKU; SP card rows on a card-only day).
+ *   sbRows/sdRows amazonAdRowsForReports' SB/SD rows; only those `counted` (not already split per SKU) are
+ *                 listed. A SKU-less row built from the daily upload is listed as its original daily lines.
+ *   dailyRows     the day-range's barm_daily_am_ads rows, exact duplicates already removed.
+ */
+export function amazonSpendSheetRows(spRows: Row[], sbRows: Row[], sdRows: Row[], counted: (r: Row) => boolean, dailyRows: Row[]): { rows: { raw: Row }[]; spend: number; sales: number } {
+  const out: { raw: Row }[] = [];
+  let spend = 0, sales = 0;
+  const push = (source: string, r: Row, sku: string, sp: number, sa: number, rawRow: Row | null) => {
+    spend += sp;
+    sales += sa;
+    out.push({ raw: {
+      "Source": source,
+      "Report date": String(r.report_date ?? "").slice(0, 10),
+      "Campaign": String(r.campaign_name ?? ""),
+      "Advertised SKU": sku,
+      "Spend (counted)": Math.round(sp * 100) / 100,
+      "Sales (counted)": Math.round(sa * 100) / 100,
+      "Uploaded at": String(r.created_at ?? ""),
+      ...(rawRow ?? {}),
+    } });
+  };
+  for (const r of spRows) {
+    const sku = String(r.advertised_sku ?? "").trim();
+    if (!sku) continue; // the report skips a line with no SKU
+    push(isSpCardRow(r) ? SPEND_SHEET_SOURCE.spCard : SPEND_SHEET_SOURCE.daily, r, sku, num(r.spend), num(r.sales_7d), firstRaw(r));
+  }
+  const adTypeOf = (r: Row) => (/^(sd|sponsored display)$/i.test(String(firstRaw(r)?.["Ad Type"] ?? "").trim()) ? "SD" : "SB");
+  const skuLessLines = new Map<string, Row[]>();
+  for (const r of dailyRows) {
+    if (String(r.sku ?? "").trim() || !String(r.campaign_name ?? "").trim()) continue;
+    const k = `${adTypeOf(r)}|${dayCampaign(r.report_date, r.campaign_name)}`;
+    const list = skuLessLines.get(k);
+    if (list) list.push(r); else skuLessLines.set(k, [r]);
+  }
+  const campaignRow = (r: Row, cardSource: string) => {
+    if (!counted(r)) return;
+    const sp = num(r.spend);
+    const sa = num(r.sales ?? r.sales_14d);
+    if (sp <= 0 && sa <= 0) return; // the report skips these too
+    if (r.raw?.source === SKU_LESS_SOURCE) {
+      const lines = skuLessLines.get(`${r.raw.ad_type === "SD" ? "SD" : "SB"}|${dayCampaign(r.report_date, r.campaign_name)}`) ?? [];
+      // The built row's spend sums the lines with positive spend; its sales sum every line of the campaign-day.
+      for (const l of lines) push(SPEND_SHEET_SOURCE.daily, l, "", Math.max(num(l.spend), 0), num(l.sales_7d), firstRaw(l));
+      return;
+    }
+    push(cardSource, r, "", sp, sa, firstRaw(r));
+  };
+  for (const r of sbRows) campaignRow(r, SPEND_SHEET_SOURCE.sbCard);
+  for (const r of sdRows) campaignRow(r, SPEND_SHEET_SOURCE.sdCard);
+  return { rows: out, spend, sales };
 }
 
 /** Days in [start, end] (inclusive, YYYY-MM-DD) that are not in `have` — the ad-data coverage check. */

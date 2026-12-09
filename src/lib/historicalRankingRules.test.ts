@@ -6,17 +6,17 @@ import { ratioText } from "./acosTacosRules.ts";
 const camp = (name: string, spend: number, adRevenue: number, price: number) => ({ name, spend, adRevenue, price });
 
 test("actual ACOS = pre-tax spend ÷ ad sales", () => {
-  assert.deepEqual(rankAcos({ spend: 200, adRevenue: 1000, price: 499 }), { value: 0.2, basis: "Actual" });
+  assert.deepEqual(rankAcos({ spend: 200, adRevenue: 1000, price: 499 }), { value: 0.2, basis: "Actual", denominator: 1000 });
 });
 
-test("no ad sales with spend: estimated ACOS = spend ÷ selling price", () => {
+test("no ad sales with spend: price-fallback ACOS = spend ÷ selling price, plain percentage text", () => {
   const r = rankAcos({ spend: 250, adRevenue: 0, price: 500 });
-  assert.deepEqual(r, { value: 0.5, basis: "Estimated" });
-  assert.equal(ratioText(r), "50.0% (Est.)");
+  assert.deepEqual(r, { value: 0.5, basis: "PriceFallback", denominator: 500 });
+  assert.equal(ratioText(r), "50.00%");
 });
 
-test("no ad sales and zero price: N/A and not rankable (never Spend ÷ 1)", () => {
-  assert.deepEqual(rankAcos({ spend: 500, adRevenue: 0, price: 0 }), { value: null, basis: "N/A" });
+test("no ad sales and zero price: no value (MissingPrice) and not rankable (never Spend ÷ 1)", () => {
+  assert.deepEqual(rankAcos({ spend: 500, adRevenue: 0, price: 0 }), { value: null, basis: "MissingPrice", denominator: 0 });
   assert.equal(isRankable({ spend: 500, adRevenue: 0, price: 0 }), false);
   assert.equal(isRankable({ spend: 500, adRevenue: 0, price: Number.NaN }), false);
 });

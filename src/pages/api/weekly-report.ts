@@ -7,11 +7,7 @@
 
 import type { NextApiRequest, NextApiResponse } from "next";
 import { buildWeeklySalesWorkbookFromHistorical } from "@/lib/weeklySalesExport";
-import { fetchAllRows } from "@/lib/historicalAnalysisReportExport";
-import { spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
-import { amazonAdRowsForReports } from "@/lib/amazonAdSourceRules";
-import { weekAdKpis, roasOf, productMapForPeriod } from "@/lib/weeklyEmailKpis";
-import { overallAcos, tacos as tacosRule, ratioText, type Ratio } from "@/lib/acosTacosRules";
+import { productMapForPeriod, weeklyCompareRows } from "@/lib/weeklyEmailKpis";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
 import { readEmailSettings } from "@/lib/emailSettingsStore";
@@ -27,43 +23,12 @@ export const config = {
   maxDuration: 300,
 };
 
-// Every KPI in this email (Total Sales, Units Ordered, Ad Spend, Ad Sales, ROAS, ACOS, Returns) is
-// sourced from the app's own synced/uploaded data — the attached Weekly Sales workbook's own totals
-// (MIS orders + AM/FBA/SellerFlex returns) and the barm_amazon_sp/sb/sd_campaign ad-spend tables — never from a live
-// SellerMate API call. This used to call SellerMate's get_retail_product_performance /
-// get_fba_customer_returns for these numbers; that was replaced after confirming (see the
-// ppc-dashboard-sellermate-summary-bug finding) that get_retail_product_performance is inflated
-// ~1.7-2.2x at the source for this account, and per the seller's own standing instruction that no
-// downloadable/emailed report may source figures from a live SellerMate pull.
-async function fetchWeeklyAdRows(start: string, end: string) {
-  const [spRows, sbRows, sdRows, dailyRows] = await Promise.all([
-    fetchAllRows("barm_amazon_sp_advertised_product", (q: any) => q.gte("report_date", start).lte("report_date", end)),
-    fetchAllRows("barm_amazon_sb_campaign", (q: any) => q.gte("report_date", start).lte("report_date", end)),
-    fetchAllRows("barm_amazon_sd_campaign", (q: any) => q.gte("report_date", start).lte("report_date", end)),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    fetchAllRows("barm_daily_am_ads", (q: any) => q.gte("report_date", start).lte("report_date", end)),
-  ]);
-  // ONE Amazon ad-row source with the Daily Ad Spend and Historical 7/30 reports (9 Dec 2026,
-  // amazonAdRowsForReports): the daily combined upload per day (exact re-uploads counted once) with the
-  // SB/SD cards, and the SP/SB/SD Upload-page cards only for a day the daily upload lacks.
-  const src = amazonAdRowsForReports(spRows, sbRows, sdRows, dailyRows);
-  return { spRows: src.spRows, sbRows: src.sbRows, sdRows: src.sdRows };
-}
-
-// Week ad KPIs (weekAdKpis in weeklyEmailKpis.ts) sum spend AND sales over every day of the week.
-// SP spend is a plain sum of every SP-card row (the seller's rule for every report). An SB/SD
-// campaign-day already split per SKU in the SP rows is dropped so its spend isn't counted twice
-// (24 Sep 2026); the SP card carries no such split, so in practice every SB/SD card row counts. SB/SD
-// sales are kept for split days — split rows carry spend only.
-function adKpisForWeek(spRows: any[], sbRows: any[], sdRows: any[], start: string, end: string) {
-  const splitDays = spCampaignDays(spRows);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  // Since 9 Dec 2026 the SP rows are the daily upload's, whose per-SKU split rows carry the campaign-day's
-  // sales as well as its spend — so a split-covered SB/SD card row is dropped whole (spend AND sales),
-  // exactly as the Daily Ad Spend and Historical 7/30 reports do; keeping its sales counted them twice.
-  const notSplit = (r: Parameters<typeof isSplitCoveredCampaignRow>[0]) => !isSplitCoveredCampaignRow(r, splitDays);
-  return weekAdKpis(spRows, sbRows.filter(notSplit), sdRows.filter(notSplit), start, end);
-}
+// Every KPI in this email (Gross / Net Sales, Units, Returns, Ad Spend without / with GST, Ad Sales,
+// CPC, ACOS, TACOS, ROAS) is the attached Weekly Sales workbook's own "Sales & Ads Summary" (built.kpis,
+// weeklyEmailKpis.ts) — the same object the sheet is rendered from, so mail = attachment = download. The
+// workbook reads the ERP order / return tables only and the one Amazon ad source shared with the Daily
+// Ad Spend and Historical reports — never a live SellerMate pull (get_retail_product_performance is
+// inflated ~1.7-2.2x at the source for this account; seller's standing instruction).
 
 // Local Y-M-D (avoid toISOString's UTC shift on an IST server, which would
 // slide every window back a day).
@@ -134,48 +99,20 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const T = { start: iso(thisStart), end }, L = { start: iso(lastStart), end: iso(lastEnd) };
 
   try {
-    // Sales, units and returns are the attached workbook's own figures (same build, same rows), so
-    // the email body can never disagree with its attachment: Total Sales is the workbook's net-of-
-    // returns Total Sales, Units Ordered its Orders, and Returns shows both its All Returns and its
-    // Customer Returns units (AM + FBA + SellerFlex; customer = courier RTO excluded), per the
-    // seller's choice — IST days, end date included.
+    // Every figure is the attached workbook's own (same build, same rows), so the email body can never
+    // disagree with its attachment. Gross and Net Sales are both shown; TACOS divides by Gross.
     const built = await buildWeeklySalesWorkbookFromHistorical({ thisWeek: T, lastWeek: L });
     const totalsFor = (w: { start: string; end: string }) => built.periodTotals.find((p) => p.start === w.start && p.end === w.end)!;
     const tTot = totalsFor(T), lTot = totalsFor(L);
     const tMap = productMapForPeriod(built.productPeriods, tTot.label);
     const lMap = productMapForPeriod(built.productPeriods, lTot.label);
-    const tSalesTotal = tTot.totalSales, lSalesTotal = lTot.totalSales;
-    const tUnitsTotal = tTot.orders, lUnitsTotal = lTot.orders;
-    const returnsStr = (t: { allReturns: number; customerReturns: number }) => `${t.allReturns} (${t.customerReturns} customer)`;
-
-    // One fetch spanning both weeks (14 days), split by date below — same "fetch once, filter
-    // twice" approach the rest of this file (and historicalAnalysisReportExport.ts) uses.
-    const { spRows, sbRows, sdRows } = await fetchWeeklyAdRows(L.start, T.end);
-    const tAd = adKpisForWeek(spRows, sbRows, sdRows, T.start, T.end);
-    const lAd = adKpisForWeek(spRows, sbRows, sdRows, L.start, L.end);
-    const roas = roasOf;
-    // Shared rules (acosTacosRules.ts): ad-report spend is already ex-GST; ACOS = Σ spend ÷ Σ ad sales,
-    // TACOS = Σ spend ÷ gross sales (below); N/A when there is nothing to divide by.
-    const acosR = (a: { spend: number; adSales: number }) => overallAcos(a.spend, a.adSales);
-    const ratioDelta = (x: Ratio, y: Ratio) => (x.value == null || y.value == null ? NaN : pctChange(x.value, y.value));
-    // TACOS divides by GROSS sales (order value before returns) — the same total the Daily Ad Spend and
-    // Historical 7/30 reports divide by; the "Total Sales" line above it stays the workbook's net figure.
-    const grossOf = (label: string) => built.productPeriods.reduce((t: number, p: { periods: Record<string, { grossSales?: number } | undefined> }) => t + (Number(p.periods[label]?.grossSales) || 0), 0);
-    const tGross = grossOf(tTot.label), lGross = grossOf(lTot.label);
-    const lAcos = acosR(lAd), tAcos = acosR(tAd), lTacos = tacosRule(lAd.spend, lGross), tTacos = tacosRule(tAd.spend, tGross);
 
     const money = (v: number) => (currency === "INR" ? "₹" : "$") + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Math.round(v || 0));
-    const compare = [
-      { label: "Total Sales", lastStr: money(lSalesTotal), thisStr: money(tSalesTotal), deltaPct: pctChange(lSalesTotal, tSalesTotal), goodUp: true },
-      { label: "Units Ordered", lastStr: String(lUnitsTotal || 0), thisStr: String(tUnitsTotal || 0), deltaPct: pctChange(lUnitsTotal, tUnitsTotal), goodUp: true },
-      { label: "Ad Spend (ex-GST)", lastStr: money(lAd.spend), thisStr: money(tAd.spend), deltaPct: pctChange(lAd.spend, tAd.spend), goodUp: false },
-      { label: "Ad Sales", lastStr: money(lAd.adSales), thisStr: money(tAd.adSales), deltaPct: pctChange(lAd.adSales, tAd.adSales), goodUp: true },
-      { label: "ROAS", lastStr: roas(lAd).toFixed(2) + "x", thisStr: roas(tAd).toFixed(2) + "x", deltaPct: pctChange(roas(lAd), roas(tAd)), goodUp: true },
-      { label: "ACOS", lastStr: ratioText(lAcos), thisStr: ratioText(tAcos), deltaPct: ratioDelta(lAcos, tAcos), goodUp: false },
-      { label: "TACOS", lastStr: ratioText(lTacos), thisStr: ratioText(tTacos), deltaPct: ratioDelta(lTacos, tTacos), goodUp: false },
-      // Week-over-week % tracks All Returns — the figure Total Orders is reduced by.
-      { label: "Returns", lastStr: returnsStr(lTot), thisStr: returnsStr(tTot), deltaPct: pctChange(lTot.allReturns, tTot.allReturns), goodUp: false },
-    ];
+    const compare = weeklyCompareRows(built.kpis, { money });
+    const tGross = built.kpis.now.grossSales, lGross = built.kpis.last.grossSales;
+    // Data-availability warnings (ERP range shorter than the selected range, stale return feeds) — the
+    // same lines the workbook's Notes sheet shows.
+    const notes = built.returnCoverageWarnings.filter((w) => w.startsWith("⚠"));
 
     // Per-product movers: only products with meaningful sales in either week
     const skus = new Set<string>([...tMap.keys(), ...lMap.keys()]);
@@ -194,7 +131,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
     // Platform line: only Amazon is connected today — structured as a list so
     // Flipkart/other marketplaces can be appended here once wired up.
-    const platforms = [{ name: "Amazon", sales: tSalesTotal || 0 }];
+    const platforms = [{ name: "Amazon", sales: tGross || 0 }];
 
     // Department breakdown, this week AND last week — the workbook's own per-product rows and the
     // department each carries there (Product Master first, categoryMap.ts fallback).
@@ -224,7 +161,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       channel: "Amazon",
       currency, accountName,
       thisLabel: label(T.start, T.end), lastLabel: label(L.start, L.end),
-      compare, gainers, losers, bestSellers, platforms, departments,
+      compare, gainers, losers, bestSellers, platforms, departments, notes,
+      platformLabel: "Platform Gross Sales (this week)", salesBasisLabel: "Net Sales",
     };
 
     // Plain-text version of the two summary lines Barath sir asked for, formatted
@@ -234,8 +172,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       `📈 *Weekly Performance Report* — ${accountName}`,
       `${emailData.thisLabel} vs ${emailData.lastLabel}`,
       "",
-      `🛒 *Platform Sales:* ${platforms.map((p) => `${p.name} ${waMoney(p.sales)}`).join(" · ")} → *Total ${waMoney(tSalesTotal || 0)}* (${pctChange(lSalesTotal, tSalesTotal) >= 0 ? "▲" : "▼"} ${Math.abs(pctChange(lSalesTotal, tSalesTotal)).toFixed(1)}% WoW)`,
-      `🏥 *Department Breakup:* ${departments.map((d) => `${d.name} ${waMoney(d.sales)} (${d.units} units)`).join(" · ")}`,
+      `🛒 *Platform Gross Sales:* ${platforms.map((p) => `${p.name} ${waMoney(p.sales)}`).join(" · ")} → *Total ${waMoney(tGross || 0)}* (${pctChange(lGross, tGross) >= 0 ? "▲" : "▼"} ${Math.abs(pctChange(lGross, tGross)).toFixed(1)}% WoW)`,
+      `🏥 *Department Breakup (net sales):* ${departments.map((d) => `${d.name} ${waMoney(d.sales)} (${d.units} units)`).join(" · ")}`,
     ].join("\n");
 
     // Attach the full per-SKU Amazon Sales Report spanning last week + this week — same L/T

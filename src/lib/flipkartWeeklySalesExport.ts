@@ -5,7 +5,10 @@ import { dedupeFkOrderLines, isFkCancelled, fkOrderIdOf, averageOrderValue, fkDa
 import { istToday } from "@/lib/amazonOrderTimeRules";
 import { dedupeFkReturns } from "@/lib/flipkartReturnRules";
 import { categorizeTitle, resolveProductName, CATEGORY_COLORS } from "@/lib/categoryMap";
-import { fetchMasterSkuidMap, buildMasterSkuidResolver, gstMultiplierFromTax } from "@/lib/masterProductSkuid";
+import { fetchMasterSkuidMap, buildMasterSkuidResolver } from "@/lib/masterProductSkuid";
+import { appendWeeklyKpiSheet } from "@/lib/weeklySalesExport";
+import { weeklyKpis, GST_MULTIPLIER, type WeeklyKpiPair } from "@/lib/weeklyEmailKpis";
+import { adSalesValue } from "@/lib/acosTacosRules";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 
 // Flipkart's SKU-wise weekly report: last week vs this week, one row per SKU.
@@ -41,10 +44,16 @@ interface PeriodStats {
   returns: number;
   totalOrders: number;
   price: number;
+  /** Gross Sales = Price × Orders (fk_orders carries no prices). */
   computedSales: number;
+  /** Net Sales = Price × Total Orders (after returns). */
+  netSales: number;
+  /** Ad spend WITH GST (× 1.18). */
   adSpendTax: number;
+  /** Ad spend WITHOUT GST. */
   adSpend: number;
   adRevenue: number;
+  adUnits: number;
 }
 
 interface ProductRow {
@@ -97,7 +106,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     fetchMasterSkuidMap(),
     fetchProductMarketingMap(),
   ]);
-  const { resolveTax: resolveSkuidTax, resolveName: resolveSkuidNameRaw } = buildMasterSkuidResolver(masterSkuid);
+  const { resolveName: resolveSkuidNameRaw } = buildMasterSkuidResolver(masterSkuid);
   const { resolveName: resolveMarketingName } = buildProductMarketingResolver(productMarketing);
   // master_product_marketing is the marketing team's freshest, most current master — checked
   // first; master_product_skuid only fills in a SKU it doesn't have.
@@ -151,7 +160,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     if (sku && r.product_title && !nameBySku.has(sku)) nameBySku.set(sku, String(r.product_title));
   });
 
-  const statsBySkuPeriod = new Map<string, Map<string, { orders: number; returns: number; adSpendTax: number; adSpend: number; adRevenue: number }>>();
+  const statsBySkuPeriod = new Map<string, Map<string, { orders: number; returns: number; adSpendTax: number; adSpend: number; adRevenue: number; adUnits: number }>>();
   // Distinct Flipkart orders (order_id) per SKU per week — an order can hold several lines/units, so
   // Orders and Units are different numbers, as on the Amazon report.
   const orderIdsBySkuPeriod = new Map<string, Set<string>>();
@@ -160,7 +169,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     let m = statsBySkuPeriod.get(sku);
     if (!m) { m = new Map(); statsBySkuPeriod.set(sku, m); }
     let s = m.get(label);
-    if (!s) { s = { orders: 0, returns: 0, adSpendTax: 0, adSpend: 0, adRevenue: 0 }; m.set(label, s); }
+    if (!s) { s = { orders: 0, returns: 0, adSpendTax: 0, adSpend: 0, adRevenue: 0, adUnits: 0 }; m.set(label, s); }
     return s;
   };
 
@@ -200,10 +209,8 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   }
 
   // Ad spend per SKU per week, from the daily ads upload (barm_daily_fk_ads) — it matches the
-  // FSN report SKU-day for SKU-day. Spend+Tax applies that
-  // SKU's own GST rate from the product master (18% used when a SKU has none
-  // on file) — most products are actually 5%, not the flat 18% this used to
-  // apply to everyone.
+  // FSN report SKU-day for SKU-day. Until 9 Dec 2026 the with-GST figure applied each SKU's own GST
+  // rate; the 9 Dec spec makes it a flat × 1.18 on every report.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (adSpendRows as any[]).forEach((r) => {
     const sku = String(r.sku || "").trim();
@@ -211,10 +218,12 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     const pd = periodForDate(String(r.report_date).slice(0, 10));
     if (!pd) return;
     const st = ensureStat(sku, pd.label);
-    st.adSpendTax += num(r.ad_spend) * gstMultiplierFromTax(resolveSkuidTax(sku));
-    // Ex-GST spend and the ads export's own revenue: the weekly email's ACOS/TACOS (acosTacosRules.ts).
+    // Spend with GST = spend × 1.18 (user spec 9 Dec 2026, acosTacosRules.ts) — display + CPC only.
+    st.adSpendTax += num(r.ad_spend) * GST_MULTIPLIER;
+    // Ex-GST spend, the ads export's own revenue and ad units: ACOS / TACOS / CPC (acosTacosRules.ts).
     st.adSpend += num(r.ad_spend);
     st.adRevenue += num(r.revenue);
+    st.adUnits += num(r.units_sold);
   });
   // Clicks per SKU per week, from the same FSN report — used only by the Growth
   // Summary/CEO Decision Center "Campaign Performance" diagnosis (Executive
@@ -258,9 +267,11 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
         totalOrders,
         price,
         computedSales,
+        netSales: price * totalOrders,
         adSpendTax: raw.adSpendTax,
         adSpend: raw.adSpend,
         adRevenue: raw.adRevenue,
+        adUnits: raw.adUnits,
       };
       p.grandComputedSales += computedSales;
     });
@@ -573,7 +584,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   // ═══════════════════════════════════════════════════════════════════════
   // "Flipkart Sales" sheet — Product / SKU / Category, then 7 columns per week.
   // ═══════════════════════════════════════════════════════════════════════
-  const COLS_PER_PERIOD = 7;
+  const COLS_PER_PERIOD = 9;
   const LEAD_COLS = 3;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const headerRow1: any[] = ["Product", "SKU", "Category"];
@@ -581,7 +592,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   const headerRow2: any[] = ["", "", ""];
   periods.forEach(() => {
     headerRow1.push(...Array(COLS_PER_PERIOD).fill(""));
-    headerRow2.push("Orders", "Returns", "Total Orders", "Price", "Sales (Price x Orders)", "Ad Spend+Tax", "Growth %");
+    headerRow2.push("Orders", "Returns", "Total Orders", "Price", "Gross Sales (Price × Orders)", "Net Sales (Price × Total Orders)", "Ad Spend (without GST)", "Ad Spend (with GST)", "Growth %");
   });
   periods.forEach((pd, i) => { headerRow1[LEAD_COLS + i * COLS_PER_PERIOD] = pd.label; });
 
@@ -605,7 +616,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
       const sales = stat?.computedSales || 0;
       const adSpendTax = stat?.adSpendTax || 0;
       const growth = prevSales !== null && prevSales !== 0 ? (sales - prevSales) / prevSales : "";
-      rowData.push(orders, returns, totalOrders, price, sales, adSpendTax, growth);
+      rowData.push(orders, returns, totalOrders, price, sales, stat?.netSales || 0, stat?.adSpend || 0, adSpendTax, growth);
       prevSales = sales;
     });
     aoa.push(rowData);
@@ -665,11 +676,11 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
         style.font = { color: { rgb: catColor.replace("#", "") }, bold: true };
       } else {
         const pos = (c - LEAD_COLS) % COLS_PER_PERIOD;
-        if (pos === 3 || pos === 5) style.numFmt = "#,##0.00";       // Price, Ad Spend+Tax
-        else if (pos === 4) {                                         // Sales (Price x Orders)
+        if (pos === 3 || pos === 5 || pos === 6 || pos === 7) style.numFmt = "#,##0.00"; // Price, Net Sales, Ad Spend without / with GST
+        else if (pos === 4) {                                         // Gross Sales (Price × Orders)
           style.numFmt = "#,##0.00";
           style.font = { color: { rgb: "059669" }, bold: true };
-        } else if (pos === 6 && typeof cell.v === "number") {         // Growth %
+        } else if (pos === 8 && typeof cell.v === "number") {         // Growth %
           style.numFmt = "0.0%";
           if (cell.v > 0) style.font = { color: { rgb: "047857" }, bold: true };
           else if (cell.v < 0) style.font = { color: { rgb: "B91C1C" }, bold: true };
@@ -683,7 +694,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
 
   const wscols = [{ wch: 42 }, { wch: 22 }, { wch: 20 }];
   periods.forEach(() => {
-    wscols.push({ wch: 9 }, { wch: 9 }, { wch: 12 }, { wch: 10 }, { wch: 20 }, { wch: 13 }, { wch: 10 });
+    wscols.push({ wch: 9 }, { wch: 9 }, { wch: 12 }, { wch: 10 }, { wch: 20 }, { wch: 20 }, { wch: 14 }, { wch: 14 }, { wch: 10 });
   });
   ws["!cols"] = wscols;
   ws["!views"] = [{ state: "frozen", xSplit: 3, ySplit: 2 }];
@@ -1766,11 +1777,12 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
         : [];
     })()),
     ...(staleDays > 0
-      ? [[`⚠ READ THIS FIRST — the uploaded Order report only reaches ${fmtDot(dataThrough!)}, but "this week" runs to ${fmtDot(thisWeek.end)}. So this week is measured over ${Math.max(0, 7 - staleDays)} day(s) of data against a full 7 for last week, and EVERY Growth % below is therefore far more negative than reality. This is missing data, not falling demand. Either upload the newer Order report, or set the dashboard end date to ${fmtDot(dataThrough!)} and regenerate.`]]
+      ? [[`⚠ READ THIS FIRST — data availability: the ERP order table (fk_orders) only reaches ${fmtDot(dataThrough!)}, but "this week" runs to ${fmtDot(thisWeek.end)}. The selected range is kept as is (never extended or shifted), so this week is measured over ${Math.max(0, 7 - staleDays)} day(s) of data against a full 7 for last week, and EVERY Growth % below is therefore more negative than reality. This is missing data, not falling demand. Regenerate once fk_orders covers the full week, or pick an end date of ${fmtDot(dataThrough!)}.`]]
       : []),
-    ["Built entirely from uploaded Flipkart exports — the live API is never called. Sources: Order report (Orders), Returns report (Returns), Listings snapshot (Price), FSN report (Ad Spend+Tax)."],
-    ["'Sales (Price x Orders)' is COMPUTED, not realised revenue. Flipkart's order export carries no monetary columns at all, so there is no per-order price to sum — only the Earn More report has real money on it, and it is not used here. This column multiplies the CURRENT listing price by units ordered, so it ignores per-order discounts, offers and settlement deductions and will read HIGH against what actually landed in the bank. Use it for week-over-week direction, not for accounting."],
-    ["Growth % compares this week's 'Sales (Price x Orders)' against last week's. It is blank for the first week, which has nothing to compare against."],
+    ["Built from the ERP order and return tables ONLY (fk_orders / fk_returns — never mixed with the daily Flipkart upload), strictly within the selected dates, plus the Listings snapshot (Price) and the daily ads upload (ad spend, ad revenue, ad units). The live API is never called."],
+    ["'Gross Sales (Price × Orders)' is COMPUTED, not realised revenue. Flipkart's order export carries no monetary columns at all, so there is no per-order price to sum — only the Earn More report has real money on it, and it is not used here. This column multiplies the CURRENT listing price by units ordered, so it ignores per-order discounts, offers and settlement deductions and will read HIGH against what actually landed in the bank. Use it for week-over-week direction, not for accounting."],
+    ["'Net Sales (Price × Total Orders)' = Gross − returned units × price. Gross Sales is the same figure the Flipkart Historical report divides TACOS by."],
+    ["Growth % compares this week's 'Gross Sales (Price × Orders)' against last week's. It is blank for the first week, which has nothing to compare against."],
     ["Orders = SUM OF UNITS ordered (quantity), not the number of order records. CANCELLED lines are excluded: they never sold, so counting them would inflate both Orders and the sales figure."],
     [`De-duplication: the order feed holds every load of the Order report, so each order line is counted once, at its latest status (latest load; without a load time, the most advanced status). This build read ${orderDedupe.input} order rows and kept ${orderDedupe.output} order lines (${orderDedupe.olderSnapshots} older copies, ${orderDedupe.exactRepeats} exact repeats and ${orderDedupe.skeletons} rows without an order item ID dropped${orderDedupe.unstampedConflicts ? `; ${orderDedupe.unstampedConflicts} lines had several statuses and no load time, so their most advanced status was used` : ""}). Each return is counted once too (${returnDuplicates} repeated return rows dropped).`],
     ["Executive Dashboard 'Total Orders' and 'Avg Order Value' count DISTINCT Flipkart orders (order ID) — an order holding several units or SKUs is one order. Avg Order Value = this week's sales ÷ this week's distinct orders, both over the same non-cancelled lines."],
@@ -1780,8 +1792,8 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     ["Total Orders = Orders - Returns."],
     [hasListings
       ? "Price and the sales figure come from the uploaded Listings snapshot. It is a CURRENT snapshot with no date column, so it is the price as of the upload, not necessarily the price during these weeks."
-      : "⚠ NO Listings snapshot uploaded — Price reads 0 for every SKU, so 'Sales (Price x Orders)' and Growth % are 0 throughout and are NOT usable in this file. Upload the Listings export and regenerate."],
-    ["Ad Spend+Tax = FSN report ad spend x (1 + that SKU's GST rate), from the product master's per-SKU Tax column (18% used when a SKU has none on file), the same basis the Flipkart Analysis report uses."],
+      : "⚠ NO Listings snapshot uploaded — Price reads 0 for every SKU, so 'Gross Sales (Price × Orders)', Net Sales and Growth % are 0 throughout and are NOT usable in this file. Upload the Listings export and regenerate."],
+    ["Ad Spend (without GST) = the daily ads upload's spend. Ad Spend (with GST) = × 1.18. Sales & Ads Summary: Ad Sales = the ads export's revenue (actual), else ad units × price; ACOS = spend without GST ÷ ad sales; TACOS = spend without GST ÷ GROSS sales; CPC = spend with GST ÷ ad units."],
     ["Discontinued and uncategorised SKUs are excluded from the sheet."],
     [""],
     ["Growth Summary / Category Breakdown / Executive Dashboard / CEO Decision Center — added to match the Amazon Weekly Sales Report's format. Every 'Sales' figure in these sheets is the SAME computed price x orders basis as the 'Flipkart Sales' sheet above, not realised revenue — see the caveat restated at the top of each sheet. All scores, health bands and recommended actions compare only the two weeks shown, same as the Amazon report's equivalent sheets."],
@@ -1799,6 +1811,34 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   });
   XLSX.utils.book_append_sheet(wb, wsNotes, "Notes");
 
+  // ── Sales & Ads Summary — the platform KPIs the weekly mail body shows (send-platform-report.ts),
+  // from the same rows: sales over the visible rows, ad totals over every SKU with ad rows.
+  const kpiFor = (label: string) => {
+    const sales = visibleRows.reduce((t, p) => {
+      const st = p.periods[label];
+      if (!st) return t;
+      return { units: t.units + st.orders, returns: t.returns + st.returns, gross: t.gross + st.computedSales, net: t.net + st.netSales };
+    }, { units: 0, returns: 0, gross: 0, net: 0 });
+    const ads = rows.reduce((t, p) => {
+      const st = p.periods[label];
+      if (!st) return t;
+      return { spend: t.spend + st.adSpend, adSales: t.adSales + adSalesValue(st.adRevenue, st.adUnits, st.price), adOrders: t.adOrders + st.adUnits };
+    }, { spend: 0, adSales: 0, adOrders: 0 });
+    return weeklyKpis({
+      units: sales.units, allReturns: sales.returns, returnsTracked: true,
+      grossSales: sales.gross, netSales: sales.net,
+      hasAds: true, spend: ads.spend, adSales: ads.adSales, adOrders: ads.adOrders,
+    });
+  };
+  const kpis: WeeklyKpiPair = { last: kpiFor(lastLabel), now: kpiFor(thisLabel) };
+  appendWeeklyKpiSheet(wb, {
+    channelName: "Flipkart", lastLabel, thisLabel, kpis,
+    notes: [
+      "Flipkart's order report has no prices: Gross Sales = listing price × units ordered (before returns), the same basis as the Flipkart Historical report.",
+      ...(staleDays > 0 && dataThrough ? [`⚠ Data availability: fk_orders only reaches ${fmtDot(dataThrough)}; the selected range runs to ${fmtDot(thisWeek.end)} and is kept as selected.`] : []),
+    ],
+  });
+
   const filename = `Flipkart_Weekly_Sales_Report_${lastWeek.start}_to_${thisWeek.end}.xlsx`;
   // Per-product figures for the weekly email — the same visible rows and numbers as the sheets above.
   const productPeriods = visibleRows.map((p) => ({
@@ -1806,10 +1846,10 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     name: p.name,
     category: catBySku.get(p.sku) || "Other",
     periods: Object.fromEntries(
-      Object.entries(p.periods).map(([label, s]) => [label, { orders: s.orders, allReturns: s.returns, totalSales: s.computedSales, adSpendTax: s.adSpendTax, adSpend: s.adSpend, adRevenue: s.adRevenue, price: s.price }])
+      Object.entries(p.periods).map(([label, s]) => [label, { orders: s.orders, allReturns: s.returns, returns: s.returns, totalSales: s.computedSales, grossSales: s.computedSales, netSales: s.netSales, adSpendTax: s.adSpendTax, adSpend: s.adSpend, adRevenue: s.adRevenue, adUnits: s.adUnits, price: s.price }])
     ),
   }));
-  return { wb, filename, skuCount: rows.length, hasListings, dataThrough, staleDays, periods, productPeriods };
+  return { wb, filename, skuCount: rows.length, hasListings, dataThrough, staleDays, periods, productPeriods, kpis };
 }
 
 // Browser entry point (Flipkart Download page) — same "this week vs last week"

@@ -546,7 +546,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
         <tr><td style="padding-top:14px;">
           <table width="100%" cellpadding="14" cellspacing="0" border="0" style="background:#f5f3ff;border:1px solid #e9e5ff;border-radius:10px;">
             <tr><td>
-              <p style="margin:0 0 4px;font-size:10px;font-weight:800;color:#6D5EF8;text-transform:uppercase;letter-spacing:0.05em;">Platform Sales (this week)</p>
+              <p style="margin:0 0 4px;font-size:10px;font-weight:800;color:#6D5EF8;text-transform:uppercase;letter-spacing:0.05em;">${data.platformLabel || "Platform Sales (this week)"}</p>
               <p style="margin:0;font-size:13px;">${platformLine}</p>
             </td></tr>
           </table>
@@ -554,7 +554,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
 
         ${departments.length ? `
         <tr><td style="padding-top:16px;">
-          <h3 style="margin:0 0 8px;font-size:14px;font-weight:800;color:#111;">&#127973; Department Breakup</h3>
+          <h3 style="margin:0 0 8px;font-size:14px;font-weight:800;color:#111;">&#127973; Department Breakup${data.salesBasisLabel ? ` (${data.salesBasisLabel})` : ""}</h3>
           <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border:1px solid #f0f0f0;border-radius:10px;overflow:hidden;">
             <thead><tr style="background:#f9fafb;">
               <th style="padding:8px 10px;text-align:left;font-size:10px;font-weight:800;color:#6b7280;text-transform:uppercase;">Department</th>
@@ -580,7 +580,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
           </table>
         </td></tr>
 
-        ${moverTable("&#127942;", "Top 5 Best Sellers (by sales)", data.bestSellers, true, "Highest-selling products this week, with last week for comparison.")}
+        ${moverTable("&#127942;", `Top 5 Best Sellers (by ${data.salesBasisLabel ? String(data.salesBasisLabel).toLowerCase() : "sales"})`, data.bestSellers, true, "Highest-selling products this week, with last week for comparison.")}
         ${moverTable("&#128200;", "Top Gainers (sales up)", data.gainers, true, "Products growing week-over-week — double down here.")}
         ${moverTable("&#128201;", "Top Decliners (sales down)", data.losers, false, "Products dropping week-over-week — check stock, bids & ranking.")}
 
@@ -1334,27 +1334,45 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
     const money = (v: number) => currency + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Math.round(v || 0));
     const acosColor = (v: number) => ((v || 0) > 0.5 ? "#dc2626" : (v || 0) > 0.25 ? "#d97706" : "#059669");
     const clip = (s: string, len = 55) => ((s || "").length > len ? (s || "").slice(0, len) + "…" : s || "");
-    // Shared ACOS/TACOS rule (acosTacosRules.ts): value is a fraction, null = N/A, "Estimated" adds "(Est.)".
-    const ratioTxt = (v: number | null | undefined, basis?: string) => (v == null || basis === "N/A" ? "N/A" : `${(Number(v) * 100).toFixed(1)}%${basis === "Estimated" ? " (Est.)" : ""}`);
+    // Shared ACOS/TACOS rule (acosTacosRules.ts, 9 Dec 2026): value is a fraction shown as "12.34%"; a
+    // ratio that cannot be computed (no valid price) reads "—". No "Est." / "N/A" labels anywhere.
+    const ratioTxt = (v: number | null | undefined) => (v == null || !isFinite(Number(v)) ? "—" : `${(Number(v) * 100).toFixed(2)}%`);
     type RatioOut = { value: number | null; basis: string };
-    type WindowTotals = { spend: number; adRevenue?: number; estAdRevenue?: number; totalRevenue?: number; totalRevenueBasis?: string; acos: RatioOut; tacos?: RatioOut };
+    type WindowTotals = { spend: number; spendTax?: number; adRevenue?: number; estAdRevenue?: number; adSales?: number; totalRevenue?: number; netSales?: number; netRevenue?: number; cpc?: number; acos: RatioOut; tacos?: RatioOut };
     const tot = (t: unknown): WindowTotals | null => (t && typeof t === "object" && "acos" in t ? (t as WindowTotals) : null);
     const t30 = tot(data.totals30), t7 = tot(data.totals7);
+    // Ad sales = actual + derived (ad orders × price), summed — one figure, never labelled.
+    const adSalesOf = (t: WindowTotals) => (typeof t.adSales === "number" ? t.adSales : (Number(t.adRevenue) || 0) + (Number(t.estAdRevenue) || 0));
+    const netOf = (t: WindowTotals) => (typeof t.netSales === "number" ? t.netSales : typeof t.netRevenue === "number" ? t.netRevenue : null);
+    const hasNet = [t30, t7].some((t) => t && netOf(t) !== null);
+    const hasCpc = [t30, t7].some((t) => t && typeof t.cpc === "number");
+    const cpcMoney = (v: number) => currency + new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v || 0);
+    const cellStyle = "padding:8px 10px;border-top:1px solid #f0f0f0;font-size:12px;text-align:right;";
     const totalsCell = (lbl: string, t: WindowTotals) => `<td style="padding:8px 10px;border-top:1px solid #f0f0f0;font-size:12px;font-weight:700;color:#111;">${lbl}</td>
-        <td style="padding:8px 10px;border-top:1px solid #f0f0f0;font-size:12px;text-align:right;">${data.noAds ? "N/A" : money(t.spend)}</td>
-        <td style="padding:8px 10px;border-top:1px solid #f0f0f0;font-size:12px;text-align:right;">${t.adRevenue ? money(t.adRevenue) : t.estAdRevenue ? money(t.estAdRevenue) + " (Est.)" : "N/A"}</td>
-        <td style="padding:8px 10px;border-top:1px solid #f0f0f0;font-size:12px;text-align:right;">${t.totalRevenue ? money(t.totalRevenue) + (t.totalRevenueBasis === "Estimated" ? " (Est.)" : "") : "N/A"}</td>
-        <td style="padding:8px 10px;border-top:1px solid #f0f0f0;font-size:12px;font-weight:800;text-align:right;">${ratioTxt(t.acos.value, t.acos.basis)}</td>
-        <td style="padding:8px 10px;border-top:1px solid #f0f0f0;font-size:12px;font-weight:800;text-align:right;">${ratioTxt(t.tacos?.value, t.tacos?.basis)}</td>`;
+        <td style="${cellStyle}">${money(data.noAds ? 0 : t.spend)}</td>
+        <td style="${cellStyle}">${money(data.noAds ? 0 : t.spendTax ?? (Number(t.spend) || 0) * 1.18)}</td>
+        <td style="${cellStyle}">${money(data.noAds ? 0 : adSalesOf(t))}</td>
+        <td style="${cellStyle}">${money(t.totalRevenue || 0)}</td>
+        ${hasNet ? `<td style="${cellStyle}">${money(netOf(t) ?? 0)}</td>` : ""}
+        ${hasCpc ? `<td style="${cellStyle}">${cpcMoney(data.noAds ? 0 : Number(t.cpc) || 0)}</td>` : ""}
+        <td style="${cellStyle}font-weight:800;">${data.noAds ? "0.00%" : ratioTxt(t.acos.value)}</td>
+        <td style="${cellStyle}font-weight:800;">${data.noAds ? "0.00%" : ratioTxt(t.tacos?.value ?? 0)}</td>`;
     const totalsTable = t30 || t7 ? `
         <tr><td style="padding-top:18px;">
-          <h3 style="margin:0 0 8px;font-size:14px;font-weight:800;color:#111;">Overall ACOS &amp; TACOS (ad spend without GST; &#931; spend &#247; &#931; revenue)</h3>
+          <h3 style="margin:0 0 8px;font-size:14px;font-weight:800;color:#111;">Overall ACOS &amp; TACOS (&#931; spend without GST &#247; &#931; sales)</h3>
           <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border:1px solid #f0f0f0;border-radius:10px;overflow:hidden;">
-            <thead><tr style="background:#f9fafb;">${["Window", "Ad spend", "Ad revenue", "Total sales", "ACOS", "TACOS"].map((h, i) => `<th style="padding:8px 10px;text-align:${i ? "right" : "left"};font-size:10px;font-weight:800;color:#6b7280;text-transform:uppercase;">${h}</th>`).join("")}</tr></thead>
+            <thead><tr style="background:#f9fafb;">${["Window", "Ad spend (without GST)", "Ad spend (with GST)", "Ad sales", "Total sales (gross)", ...(hasNet ? ["Net sales"] : []), ...(hasCpc ? ["CPC"] : []), "ACOS", "TACOS"].map((h, i) => `<th style="padding:8px 10px;text-align:${i ? "right" : "left"};font-size:10px;font-weight:800;color:#6b7280;text-transform:uppercase;">${h}</th>`).join("")}</tr></thead>
             <tbody>${t30 ? `<tr>${totalsCell("30 days", t30)}</tr>` : ""}${t7 ? `<tr>${totalsCell("7 days", t7)}</tr>` : ""}</tbody>
           </table>
-          <p style="margin:6px 0 0;color:#9ca3af;font-size:10.5px;">(Est.) = no actual revenue: ACOS uses spend &#247; selling price (Meesho: &#247; ad orders &#215; price); Flipkart total sales = listing price &#215; net units. N/A = nothing real to divide by.</p>
+          <p style="margin:6px 0 0;color:#9ca3af;font-size:10.5px;">ACOS = spend without GST &#247; ad sales (actual ad revenue, else ad orders &#215; selling price). TACOS = spend without GST &#247; gross total sales. Net sales = gross &#8722; returned units &#215; price. CPC = spend with GST &#247; ad orders. Spend with GST = spend &#215; 1.18. &#8212; = no valid selling price on file.</p>
         </td></tr>` : "";
+    const histNotes: string[] = [
+      ...((data.notes as string[] | undefined) || []),
+      ...((data.dataWarnings as string[] | undefined) || []).filter((w) => !((data.notes as string[] | undefined) || []).includes(w)),
+      ...(Array.isArray(data.missingPriceSkus) && data.missingPriceSkus.length
+        ? [`No valid selling price for ${data.missingPriceSkus.length} SKU(s), so their ACOS / TACOS show &#8212;: ${(data.missingPriceSkus as string[]).slice(0, 20).join(", ")}${data.missingPriceSkus.length > 20 ? " &#8230;" : ""} (see the Calculation audit sheet).`]
+        : []),
+    ];
     const topWorstAcos: any[] = data.topWorstAcos || [];
     const acosRows = topWorstAcos.map((r, i) => `
       <tr>
@@ -1364,7 +1382,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
         </td>
         <td style="padding:9px 10px;border-top:1px solid #f5f5f5;font-size:12px;font-weight:700;color:#dc2626;text-align:right;">${money(r.spend ?? r.spendTax)}</td>
         <td style="padding:9px 10px;border-top:1px solid #f5f5f5;text-align:right;">
-          <strong style="color:${r.acos == null ? "#6b7280" : acosColor(r.acos)};">${ratioTxt(r.acos, r.acosBasis)}</strong>
+          <strong style="color:${r.acos == null ? "#6b7280" : acosColor(r.acos)};">${ratioTxt(r.acos)}</strong>
         </td>
       </tr>`).join("");
     return wrap(`
@@ -1406,8 +1424,8 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
             </tr>
           </table>
         </td></tr>
-        ${(data.notes || []).length ? `
-        <tr><td style="padding-top:12px;">${(data.notes as string[]).map((n) => `<p style="margin:0 0 4px;font-size:11.5px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:7px 10px;">${n}</p>`).join("")}</td></tr>` : ""}
+        ${histNotes.length ? `
+        <tr><td style="padding-top:12px;">${histNotes.map((n) => `<p style="margin:0 0 4px;font-size:11.5px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:7px 10px;">${n}</p>`).join("")}</td></tr>` : ""}
         ${data.unmappedCampaignSpend ? `
         <tr><td style="padding-top:16px;">
           <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#fef3c7;border:1px solid #f59e0b;border-radius:10px;">
@@ -1453,8 +1471,8 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
     const money = (v: number) => currency + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(v || 0);
     // CPC is shown as a bare number in the manual mail (no currency symbol), unlike Spend/price.
     const num = (v: number) => new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(v || 0);
-    // Shared ACOS rule (acosTacosRules.ts): null = N/A, Estimated gets "(Est.)" — same as the Edge mail.
-    const acosPct = (v: number | null, basis?: string) => (v == null ? "N/A" : `${(v * 100).toFixed(1)}%${basis === "Estimated" ? " (Est.)" : ""}`);
+    // Shared ACOS rule (acosTacosRules.ts, 9 Dec 2026): 2 dp, "—" only when no valid price; no basis label — same as the Edge mail.
+    const acosPct = (v: number | null, _basis?: string) => (v == null ? "—" : `${(v * 100).toFixed(2)}%`);
     // Same thresholds as the Daily Digest's ACOS badge — colours ACOS so a problem product
     // is scannable without reading every number.
     const acosClass = (v: number) => ((v || 0) > 0.5 ? "aspd-hi" : (v || 0) > 0.25 ? "aspd-mid" : "aspd-lo");

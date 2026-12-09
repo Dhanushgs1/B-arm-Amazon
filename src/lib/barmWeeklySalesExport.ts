@@ -9,7 +9,8 @@ import { meeshoWeeklyWindows } from "@/lib/meeshoWeeklySalesExport";
 
 const BARM_CHANNEL: WeeklyChannel = {
   name: "BARM",
-  salesHeader: "Total Sales (Order Total Amount)",
+  grossSalesHeader: "Gross Sales (Order Total Amount)",
+  salesHeader: "Net Sales (= Gross, no returns data)",
   returnsTracked: false,
   noAdDataNote: "BARM has no ad data (website orders only), so there are no advertising recommendations.",
   listingCheck: "website listing and search visibility",
@@ -17,7 +18,7 @@ const BARM_CHANNEL: WeeklyChannel = {
   methodNotes: [
     "Source (Supabase): barm_online_orders — BARM website orders.",
     "Orders = units ordered, by Order Date. Only 'Received' orders count; rows whose shifted columns say 'cancelled' (Order Total Tax Amount) or 'RETURNED' (COD Fee) are skipped.",
-    "Total Sales = Order Total Amount, counted once per order (it includes shipping). A single-product order's total is that product's sale. Multi-product orders can't be split without guessing, so each week's multi-product orders are summed into one 'Multi-product orders (not split)' row, with Price 0. Price = Total Sales ÷ Orders.",
+    "Gross Sales = Order Total Amount, counted once per order (it includes shipping). A single-product order's total is that product's sale. Multi-product orders can't be split without guessing, so each week's multi-product orders are summed into one 'Multi-product orders (not split)' row, with Price 0. Price = Gross Sales ÷ Orders.",
     "All Returns / Customer Returns read 'Not tracked' — barm_online_orders has no returns data — so Total Orders = Orders.",
     "No stock or ad data exists for BARM, so the 'Low Stock' and 'Campaign Performance' reasons never appear. SKUs with no category are listed as 'Uncategorised' instead of being hidden.",
     "Health scores: the Returns part (20 of 100 points) is scored a neutral 10 because returns aren't tracked — the same way unknown stock is scored — instead of being treated as 0% returns.",

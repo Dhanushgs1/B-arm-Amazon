@@ -1,31 +1,46 @@
-// Pure grand-total rules for the Historical Analysis report (Analysis report GRAND TOTAL row, the
-// Key Insights aggregates and the totals30 / totals7 the email reads). Kept free of XLSX / Supabase
-// imports so the regression tests can exercise the same code the workbook uses (see
-// historicalTotalsRules.test.ts).
+// Pure grand-total and "ACOS & TACOS" sheet rules for the Amazon Historical Analysis report
+// (historicalAnalysisReportExport.ts): the Analysis report GRAND TOTAL row, the per-SKU "ACOS & TACOS"
+// sheet (one block per window, each closed by a platform total row), the "Calculation audit" rows and
+// the totals30 / totals7 the email reads. Kept free of XLSX / Supabase imports so the regression tests
+// exercise the same code the workbook uses (see historicalTotalsRules.test.ts).
 //
 // Grain rules — each metric is summed at the grain where it is a true account total:
-//   Spend, Spend+Tax, Advertised SKU Units, Ad Sales — per campaign x SKU pair. Each pair's figures are
-//     its own, so summing the pair rows gives the account total with no repetition.
-//   Total Units, Orders, Returns, Total Sales — per SKU. Amazon reports them per SKU, so a SKU advertised
-//     by two campaigns repeats them on both rows. They are summed once per SKU, never once per row.
-//   Final — Orders − Returns, unclamped (a return can belong to an earlier order; see negativeFinalNote).
-//   ACOS / TACOS — the CEO-approved rules in acosTacosRules.ts (9 Dec 2026), from aggregated sums:
-//     ACOS  = Σ Spend (ex-GST) ÷ Σ actual Ad Sales          (overallAcos; N/A when Σ Ad Sales is 0)
-//     TACOS = Σ Spend (ex-GST) ÷ Σ actual Total Sales       (overallTacos; N/A when Σ Total Sales is 0)
-//   Never an average of row percentages, and never a price-based estimate at total level.
+//   Spend, Spend with GST, Advertised SKU Units (= Ad Orders), Ad Sales — per campaign x SKU pair. Each
+//     pair's figures are its own, so summing the pair rows gives the account total with no repetition.
+//   Total Units, Orders, Returns, Total Sales, Net Sales — per SKU. Amazon reports them per SKU, so a SKU
+//     advertised by two campaigns repeats them on both rows. They are summed once per SKU.
+//   Final — Orders − Returns, unclamped (a return can belong to an earlier order).
+//
+// Ratios follow the ONE shared rule set (acosTacosRules.ts, user spec 9 Dec 2026):
+//   Ad Sales (per pair) = actual ad revenue, else ad orders × selling price (adSalesValue).
+//   ACOS  = Σ Spend (without GST) ÷ Σ Ad Sales   (overallAcos at total level, never averaged)
+//   TACOS = Σ Spend (without GST) ÷ Σ Total Sales (overallTacos at total level)
+//   CPC   = Spend with GST ÷ Ad Orders; Spend with GST when there are no ad orders.
+//   A price fallback (Spend ÷ price) is a per-row ratio only — never added to any Ad Sales / Total Sales
+//   figure or total. No cell ever reads "Est.", "Estimated" or "N/A": an uncomputable ratio is blank.
 
-import { overallAcos, overallTacos, type Ratio } from "./acosTacosRules.ts";
+import {
+  acos, tacos, overallAcos, overallTacos, adSalesValue, cpc, ratioCell, type Ratio, type AuditRow,
+} from "./acosTacosRules.ts";
+
+const n = (v: unknown): number => {
+  const x = Number(v);
+  return Number.isFinite(x) ? x : 0;
+};
+const r2 = (v: number) => Math.round(v * 100) / 100;
 
 export interface GrandPairInput {
   sku: string;
   /** This campaign x SKU pair's own ad spend EXCLUDING GST. */
   spend: number;
-  /** This campaign x SKU pair's own Spend+Tax (display only). */
+  /** This campaign x SKU pair's own Spend with GST (display + CPC only). */
   spendTax: number;
-  /** This campaign x SKU pair's own Advertised SKU Units. */
+  /** This campaign x SKU pair's own Advertised SKU Units (ad orders). */
   advUnits: number;
-  /** This campaign x SKU pair's own actual ad-attributed sales (₹). */
+  /** This campaign x SKU pair's own ACTUAL ad-attributed sales (₹). */
   adRevenue: number;
+  /** The SKU's selling price — used to derive Ad Sales (ad orders × price) when there is no actual revenue. */
+  price?: number;
 }
 
 export interface GrandSkuInput {
@@ -36,24 +51,43 @@ export interface GrandSkuInput {
   orderUnits: number;
   /** SKU-grain Returns — counted once per SKU. */
   returns: number;
-  /** SKU-grain actual order revenue (₹) in the window — counted once per SKU. */
+  /** SKU-grain GROSS order revenue (₹) in the window — counted once per SKU. */
   totalRevenue: number;
+  /** The SKU's selling price — values returned units for Net Sales. */
+  price?: number;
 }
 
 export interface GrandTotals {
   spend: number;
   spendTax: number;
   advUnits: number;
+  /** Σ Ad Sales = actual + derived (ad orders × price). */
   adRevenue: number;
+  actualAdRevenue: number;
+  derivedAdRevenue: number;
   totalUnits: number;
   orderUnits: number;
   returns: number;
   final: number;
+  /** Σ gross Total Sales (returns not deducted). */
   totalRevenue: number;
-  /** Spend+Tax ÷ Advertised SKU Units (display column, unchanged); null when there are no units. */
-  cpc: number | null;
+  /** Σ Net Sales = gross − returned units × price. */
+  netRevenue: number;
+  /** Spend with GST ÷ Advertised SKU Units; Spend with GST when there are no units. */
+  cpc: number;
   acos: Ratio;
   tacos: Ratio;
+}
+
+/** Derived ad sales for one pair: ad orders × price, only when the pair has no actual ad revenue. */
+export function pairDerivedAdSales(adRevenue: number, advUnits: number, price: number | undefined): number {
+  return n(adRevenue) > 0 ? 0 : adSalesValue(0, advUnits, price);
+}
+
+/** Net Sales = gross Total Sales − returned units × selling price (no deduction without a price). */
+export function netSalesValue(grossSales: number, returns: number, price: number | undefined): number {
+  const p = n(price);
+  return n(grossSales) - (p > 0 ? n(returns) * p : 0);
 }
 
 /**
@@ -61,32 +95,218 @@ export interface GrandTotals {
  * `skus` must hold the SKU-grain figures for the SKUs that are shown (one entry per SKU).
  */
 export function computeGrandTotals(pairs: GrandPairInput[], skus: GrandSkuInput[]): GrandTotals {
-  let spend = 0, spendTax = 0, advUnits = 0, adRevenue = 0;
+  let spend = 0, spendTax = 0, advUnits = 0, actualAdRevenue = 0, derivedAdRevenue = 0;
   for (const p of pairs) {
-    spend += p.spend;
-    spendTax += p.spendTax;
-    advUnits += p.advUnits;
-    adRevenue += p.adRevenue;
+    spend += n(p.spend);
+    spendTax += n(p.spendTax);
+    advUnits += n(p.advUnits);
+    actualAdRevenue += n(p.adRevenue);
+    derivedAdRevenue += pairDerivedAdSales(p.adRevenue, p.advUnits, p.price);
   }
-  let totalUnits = 0, orderUnits = 0, returns = 0, totalRevenue = 0;
+  let totalUnits = 0, orderUnits = 0, returns = 0, totalRevenue = 0, netRevenue = 0;
   for (const s of skus) {
-    totalUnits += s.totalUnits;
-    orderUnits += s.orderUnits;
-    returns += s.returns;
-    totalRevenue += s.totalRevenue;
+    totalUnits += n(s.totalUnits);
+    orderUnits += n(s.orderUnits);
+    returns += n(s.returns);
+    totalRevenue += n(s.totalRevenue);
+    netRevenue += netSalesValue(s.totalRevenue, s.returns, s.price);
   }
+  const adRevenue = actualAdRevenue + derivedAdRevenue;
   return {
     spend,
     spendTax,
     advUnits,
     adRevenue,
+    actualAdRevenue,
+    derivedAdRevenue,
     totalUnits,
     orderUnits,
     returns,
     final: orderUnits - returns,
     totalRevenue,
-    cpc: advUnits > 0 ? spendTax / advUnits : null,
+    netRevenue,
+    cpc: cpc(spendTax, advUnits),
     acos: overallAcos(spend, adRevenue),
     tacos: overallTacos(spend, totalRevenue),
   };
+}
+
+// ── "ACOS & TACOS" sheet ──────────────────────────────────────────────────────────────────
+
+export const ACOS_TACOS_SHEET_NAME = "ACOS & TACOS";
+
+export const ACOS_TACOS_COLS = [
+  "SKU", "ASIN", "Product Name", "Selling Price", "Ad Spend without GST", "Ad Spend with GST", "Ad Orders",
+  "Ad Sales", "Total Orders", "Returns", "Final Orders", "Total Sales (gross)", "Net Sales", "CPC", "ACOS", "TACOS",
+] as const;
+/** Column indexes on the ACOS & TACOS sheet. */
+export const AT = {
+  sku: 0, asin: 1, name: 2, price: 3, spend: 4, spendTax: 5, adOrders: 6, adSales: 7, orders: 8, returns: 9,
+  final: 10, totalSales: 11, netSales: 12, cpc: 13, acos: 14, tacos: 15,
+} as const;
+
+/** One SKU's figures for one window (SKU grain: every campaign advertising it summed). */
+export interface AcosTacosWindow {
+  /** Ad spend WITHOUT GST. */
+  spend: number;
+  /** Ad spend WITH GST. */
+  spendTax: number;
+  /** Advertised SKU Units — the same "ad orders" the Analysis report uses. */
+  adOrders: number;
+  /** Σ actual ad revenue of the SKU's campaign rows. */
+  actualAdSales: number;
+  /** Σ derived ad sales (ad orders × price) of the SKU's campaign rows that had no actual revenue. */
+  derivedAdSales: number;
+  /** Ordered units (not cancelled, standard order ids). */
+  orders: number;
+  returns: number;
+  /** GROSS Total Sales (actual item-price, plus qty × price for blank-price Pending lines). */
+  totalSales: number;
+}
+
+export interface AcosTacosSkuInput {
+  sku: string;
+  asin: string;
+  name: string;
+  /** Selling price (median actual unit price, else listing price); 0 = none on file. */
+  price: number;
+  w30: AcosTacosWindow;
+  w7: AcosTacosWindow;
+}
+
+/** Per-SKU ACOS: Spend ÷ (actual + derived ad sales); with neither, the shared fallback (Spend ÷ price). */
+export function skuAcos(w: AcosTacosWindow, price: number): Ratio {
+  const actual = n(w.actualAdSales);
+  const derived = n(w.derivedAdSales);
+  const sales = actual + derived;
+  // Any derived part (a campaign row with ad orders but no ad revenue) marks the basis as derived.
+  if (sales > 0) return { value: n(w.spend) / sales, basis: derived > 0 ? "AdOrdersXPrice" : "Actual", denominator: sales };
+  return acos({ spend: w.spend, adRevenue: 0, adOrders: w.adOrders, sellingPrice: price });
+}
+
+/** Per-SKU TACOS: Spend ÷ gross Total Sales; else orders × price; else Spend ÷ price (shared rule). */
+export function skuTacosRatio(w: AcosTacosWindow, price: number): Ratio {
+  return tacos({ spend: w.spend, totalRevenue: w.totalSales, orders: w.orders, sellingPrice: price });
+}
+
+export interface AcosTacosTotals {
+  spend: number;
+  spendTax: number;
+  adOrders: number;
+  adSales: number;
+  orders: number;
+  returns: number;
+  final: number;
+  totalSales: number;
+  netSales: number;
+  cpc: number;
+  acos: Ratio;
+  tacos: Ratio;
+}
+
+export interface AcosTacosSheet {
+  aoa: (string | number)[][];
+  /** Row indexes (0-based) of the window caption rows. */
+  captionRows: number[];
+  /** Row indexes of the column-header rows. */
+  headerRows: number[];
+  /** Row indexes of SKU / unmapped data rows (CPC + Final formulas go here). */
+  dataRows: number[];
+  /** Row indexes of the platform total rows. */
+  totalRows: number[];
+  /** Row index of the unmapped SB/SD row in each block, when present. */
+  unmappedRows: number[];
+  auditRows: AuditRow[];
+  totals: { w30: AcosTacosTotals; w7: AcosTacosTotals };
+}
+
+export const UNMAPPED_SHEET_LABEL = "⚠ Unmapped SB/SD campaigns";
+export const PLATFORM_TOTAL_LABEL = "PLATFORM TOTAL (Amazon)";
+
+/**
+ * Builds the ACOS & TACOS sheet: a "Last 30 days" block then a "Last 7 days" block, each with one row
+ * per SKU, an optional "⚠ Unmapped SB/SD campaigns" row (spend no SKU mapping carries, so the block's Σ
+ * spend equals the Analysis report GRAND TOTAL) and a platform total row whose ratios come from the sums.
+ */
+export function buildAcosTacosSheet(
+  skus: AcosTacosSkuInput[],
+  unmapped: { w30: AcosTacosWindow; w7: AcosTacosWindow } | null,
+  labels: { label30: string; label7: string },
+): AcosTacosSheet {
+  const aoa: (string | number)[][] = [];
+  const captionRows: number[] = [], headerRows: number[] = [], dataRows: number[] = [], totalRows: number[] = [], unmappedRows: number[] = [];
+  const auditRows: AuditRow[] = [];
+  const totals = {} as { w30: AcosTacosTotals; w7: AcosTacosTotals };
+
+  const blank = (): (string | number)[] => Array(ACOS_TACOS_COLS.length).fill("");
+
+  const block = (key: "w30" | "w7", label: string, windowName: string) => {
+    const cap = blank();
+    cap[0] = label;
+    captionRows.push(aoa.length);
+    aoa.push(cap);
+    headerRows.push(aoa.length);
+    aoa.push([...ACOS_TACOS_COLS]);
+    const t = { spend: 0, spendTax: 0, adOrders: 0, adSales: 0, orders: 0, returns: 0, totalSales: 0, netSales: 0 };
+    for (const s of skus) {
+      const w = s[key];
+      const adSales = n(w.actualAdSales) + n(w.derivedAdSales);
+      const net = netSalesValue(w.totalSales, w.returns, s.price);
+      const a = skuAcos(w, s.price);
+      const ta = skuTacosRatio(w, s.price);
+      dataRows.push(aoa.length);
+      aoa.push([
+        s.sku, s.asin, s.name, s.price > 0 ? r2(s.price) : "", r2(n(w.spend)), r2(n(w.spendTax)), n(w.adOrders),
+        r2(adSales), n(w.orders), n(w.returns), n(w.orders) - n(w.returns), r2(n(w.totalSales)), r2(net),
+        r2(cpc(w.spendTax, w.adOrders)), ratioCell(a), ratioCell(ta),
+      ]);
+      auditRows.push({ platform: "Amazon", window: windowName, sku: s.sku, name: s.name, sellingPrice: s.price, spend: w.spend, adSales, totalSales: w.totalSales, acos: a, tacos: ta });
+      t.spend += n(w.spend); t.spendTax += n(w.spendTax); t.adOrders += n(w.adOrders); t.adSales += adSales;
+      t.orders += n(w.orders); t.returns += n(w.returns); t.totalSales += n(w.totalSales); t.netSales += net;
+    }
+    if (unmapped && (n(unmapped[key].spend) > 0 || n(unmapped[key].spendTax) > 0)) {
+      const w = unmapped[key];
+      // No SKU, so no price and no sales attributed: ratios from the sums (Σ spend ÷ 0 → blank).
+      const a = overallAcos(w.spend, 0);
+      const ta = overallTacos(w.spend, 0);
+      unmappedRows.push(aoa.length);
+      dataRows.push(aoa.length);
+      aoa.push([
+        UNMAPPED_SHEET_LABEL, "", "Spend of SB/SD campaigns with no Campaign → SKU mapping (assign on the Upload page)", "",
+        r2(n(w.spend)), r2(n(w.spendTax)), 0, 0, 0, 0, 0, 0, 0, r2(cpc(w.spendTax, 0)), ratioCell(a), ratioCell(ta),
+      ]);
+      auditRows.push({ platform: "Amazon", window: windowName, sku: UNMAPPED_SHEET_LABEL, name: "", sellingPrice: 0, spend: w.spend, adSales: 0, totalSales: 0, acos: a, tacos: ta });
+      t.spend += n(w.spend); t.spendTax += n(w.spendTax);
+    }
+    const tot: AcosTacosTotals = {
+      ...t,
+      final: t.orders - t.returns,
+      cpc: cpc(t.spendTax, t.adOrders),
+      acos: overallAcos(t.spend, t.adSales),
+      tacos: overallTacos(t.spend, t.totalSales),
+    };
+    totals[key] = tot;
+    totalRows.push(aoa.length);
+    aoa.push([
+      PLATFORM_TOTAL_LABEL, "", "Σ of the rows above; ratios = Σ Spend ÷ Σ Ad Sales and Σ Spend ÷ Σ Total Sales", "",
+      r2(tot.spend), r2(tot.spendTax), tot.adOrders, r2(tot.adSales), tot.orders, tot.returns, tot.final,
+      r2(tot.totalSales), r2(tot.netSales), r2(tot.cpc), ratioCell(tot.acos), ratioCell(tot.tacos),
+    ]);
+    auditRows.push({ platform: "Amazon", window: windowName, sku: PLATFORM_TOTAL_LABEL, name: "", sellingPrice: 0, spend: tot.spend, adSales: tot.adSales, totalSales: tot.totalSales, acos: tot.acos, tacos: tot.tacos });
+  };
+
+  block("w30", labels.label30, "Last 30 days");
+  aoa.push(blank());
+  block("w7", labels.label7, "Last 7 days");
+  return { aoa, captionRows, headerRows, dataRows, totalRows, unmappedRows, auditRows, totals };
+}
+
+/** True when any cell of an AOA carries a word the 9 Dec 2026 spec bans from user-facing output. */
+export function findBannedWords(aoa: unknown[][]): { r: number; c: number; v: string }[] {
+  const out: { r: number; c: number; v: string }[] = [];
+  const re = /\bEst\.|\bEstimated?\b|\bN\/A\b/i;
+  aoa.forEach((row, r) => row.forEach((cell, c) => {
+    if (typeof cell === "string" && re.test(cell)) out.push({ r, c, v: cell });
+  }));
+  return out;
 }

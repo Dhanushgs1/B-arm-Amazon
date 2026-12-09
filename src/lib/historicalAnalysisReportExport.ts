@@ -1,9 +1,10 @@
 import * as XLSX from "xlsx-js-style";
 import { fcToState, fcToAreaManual } from "@/lib/analysisReportExport";
 import { refreshOrderStatuses, ledgerBalancesBySku, snapshotLedgerBalances, carryForwardLedgerBalances, isEmptyUnmappedRow, medianUnitSalePriceBySku, reportPrice, type PriceBasis, type LedgerBalanceMode, type LedgerBalanceRow, historyRowAsOrderLine, unresolvedPendingOrderLines, UNRESOLVED_SOURCE_DATA, type ReturnLine, type CappedReturn } from "@/lib/historicalReportRules";
-import { computeGrandTotals, type GrandTotals } from "@/lib/historicalTotalsRules";
-import { cpcFormula, cpcPerNetOrder, skuTacos, tacosSheetRowIncluded } from "@/lib/historicalTacosRules";
-import { acos as acosRatio, ratioCell, ratioJson, ratioText, extractEstimatedCells, applyEstimatedFormats, type Ratio, type RatioJson, type AcosBasis } from "@/lib/acosTacosRules";
+import { computeGrandTotals, pairDerivedAdSales, netSalesValue, buildAcosTacosSheet, skuAcos, ACOS_TACOS_SHEET_NAME, ACOS_TACOS_COLS, AT, type GrandTotals, type AcosTacosWindow, type AcosTacosSkuInput } from "@/lib/historicalTotalsRules";
+import { cpcFormula, tacosSheetRowIncluded } from "@/lib/historicalTacosRules";
+import { acos as acosRatio, tacos as tacosRatio, ratioCell, ratioJson, ratioText, auditAoa, missingPriceRows, AUDIT_SHEET_NAME, PCT_FMT, type Ratio, type RatioJson } from "@/lib/acosTacosRules";
+import { worstAcos } from "@/lib/historicalReportRatios";
 import { sellerReturnsBySku } from "@/lib/historicalReturnsRules";
 import { spCampaignDays, isSplitCoveredCampaignRow, dedupeSellerFlexReturns } from "@/lib/amazonSpendRules";
 import { normalizeShipState, isNonStateLocation } from "@/lib/historicalStateRules";
@@ -132,8 +133,12 @@ interface WindowAgg {
   /** Pre-tax counterpart to spendTax — see PairAgg.spend. */
   spend: number;
   advUnits: number;
-  /** Ad sales of this row (pair grain on the Analysis sheet, SKU grain in the per-SKU roll-up). */
+  /** ACTUAL ad sales of this row (pair grain on the Analysis sheet, SKU grain in the per-SKU roll-up). */
   adRevenue: number;
+  /** Derived ad sales (ad orders × price) of the campaign rows with no actual ad revenue. */
+  derivedAdSales: number;
+  /** Ad Sales column = adRevenue + derivedAdSales (never a price fallback). */
+  adSales: number;
   totalUnits: number;
   orderUnits: number;
   returns: number;
@@ -141,15 +146,18 @@ interface WindowAgg {
   skuSpendTax: number;
   /** SKU-grain pre-tax spend — the TACOS numerator. */
   skuSpend: number;
-  /** SKU-grain actual order revenue — the TACOS denominator. */
+  /** SKU-grain GROSS order revenue — the TACOS denominator (returns not deducted). */
   salesRevenue: number;
 }
-function combineAgg(p: PairAgg | undefined, s: SkuAgg | undefined): WindowAgg {
+function combineAgg(p: PairAgg | undefined, s: SkuAgg | undefined, price = 0): WindowAgg {
+  const derived = pairDerivedAdSales(p?.adRevenue || 0, p?.advUnits || 0, price);
   return {
     spendTax: p?.spendTax || 0,
     spend: p?.spend || 0,
     advUnits: p?.advUnits || 0,
     adRevenue: p?.adRevenue || 0,
+    derivedAdSales: derived,
+    adSales: (p?.adRevenue || 0) + derived,
     totalUnits: s?.advUnitsTotal || 0,
     orderUnits: s?.orderUnits || 0,
     returns: s?.returns || 0,
@@ -158,26 +166,25 @@ function combineAgg(p: PairAgg | undefined, s: SkuAgg | undefined): WindowAgg {
     salesRevenue: s?.salesRevenue || 0,
   };
 }
-/** Display-only CPC (Spend+Tax ÷ Advertised SKU Units), unchanged. Not used by ACOS any more. */
+/** CPC = Spend with GST ÷ Advertised SKU Units (ad orders); Spend with GST when there are none. */
 function computeCpc(w: WindowAgg): number {
   return w.advUnits > 0 ? w.spendTax / w.advUnits : w.spendTax;
 }
 /**
- * ACOS of one row under the CEO-approved rule (acosTacosRules.ts): pre-tax Spend ÷ actual ad sales;
- * with no ad sales but spend, Estimated = Spend ÷ Selling Price (the row's Price: median sale price,
- * else listing price); N/A with no price or no spend. Never Spend ÷ 1, never Spend+Tax.
+ * ACOS of one Analysis row under the shared rule (acosTacosRules.ts, 9 Dec 2026): Spend (without GST) ÷
+ * actual ad sales; else ÷ (ad orders × price); ad orders 0 with spend → Spend ÷ price; no spend → 0%.
+ * No valid price where a fallback needs one → blank cell (flagged on the Calculation audit sheet).
  */
 function computeAcos(w: WindowAgg, price: number): Ratio {
-  return acosRatio({ spend: w.spend, adRevenue: w.adRevenue, sellingPrice: price });
+  return acosRatio({ spend: w.spend, adRevenue: w.adRevenue, adOrders: w.advUnits, sellingPrice: price });
 }
 /**
- * TACOS is measured at SKU grain, matching the seller's own workbook: the
- * numerator is the SKU's TOTAL pre-tax spend across every campaign advertising it,
- * so the same value repeats on each of that SKU's campaign rows. The denominator is
- * the SKU's actual order revenue in the window (Total Sales); N/A when that is 0.
+ * TACOS is measured at SKU grain, matching the seller's own workbook: the numerator is the SKU's TOTAL
+ * spend (without GST) across every campaign advertising it, so the same value repeats on each of that
+ * SKU's campaign rows. Denominator: the SKU's gross Total Sales; else orders × price; else price.
  */
-function computeTacos(w: WindowAgg): Ratio {
-  return skuTacos(w.skuSpend, w.salesRevenue);
+function computeTacos(w: WindowAgg, price: number): Ratio {
+  return tacosRatio({ spend: w.skuSpend, totalRevenue: w.salesRevenue, orders: w.orderUnits, sellingPrice: price });
 }
 
 // Excel sorts "B-OT-DT12" before "BMN132" because its collation ignores the
@@ -248,7 +255,9 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     fetchAllRowsByDateChunks("barm_amazon_sp_advertised_product", "report_date", win30.start, endDate),
     fetchAllRows("barm_amazon_sb_campaign", (q) => q.gte("report_date", win30.start).lte("report_date", endDate)),
     fetchAllRows("barm_amazon_sd_campaign", (q) => q.gte("report_date", win30.start).lte("report_date", endDate)),
-    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", win30Ist.gte).lt("purchase_datetime", win30Ist.lt)),
+    // ERP feed ONLY (user rule, 9 Dec 2026): never filled from barm_daily_am_orders. When the window runs
+    // past the ERP data the Notes sheet carries a READ THIS FIRST warning instead (see ordersCoverageWarnings).
+    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", win30Ist.gte).lt("purchase_datetime", win30Ist.lt), { erpOnly: true }),
     fetchMisAmazonReturns((q) => q.gte("return_request_date", win30.start).lte("return_request_date", endDate)),
     fetchMisFbaReturns((q) => q.gte("return_date", win30Ist.gte).lt("return_date", win30Ist.lt)),
     // No "id" column on this table (it's a plain campaign->SKU weight map,
@@ -515,14 +524,6 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       .filter((r) => r.sku && !isCancelledOrder(r) && isStandardOrderId(r.amazon_order_id))
       .map((r) => ({ sku: r.sku, quantity: r.quantity || 0, itemPrice: r.item_price || 0 })),
   );
-  // Counted order lines (same filters as Orders) with no item-price — reported on the Notes sheet, since
-  // Total Sales cannot include them without inventing revenue.
-  const unpricedOrderLines30 = { lines: 0, units: 0 };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (orderRows as any[]).forEach((r) => {
-    if (!r.sku || isCancelledOrder(r) || !isStandardOrderId(r.amazon_order_id)) return;
-    if (!(Number(r.item_price) > 0)) { unpricedOrderLines30.lines++; unpricedOrderLines30.units += r.quantity || 0; }
-  });
   // Last day any ad upload (SP/SB/SD card rows) covers within the window.
   const priceBasisBySku = new Map<string, PriceBasis>();
   new Set([...priceBySku.keys(), ...salePriceBySku.keys()]).forEach((sku) => {
@@ -563,6 +564,10 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     cappedReturns: CappedReturn[];
     /** Sales reported by UNMAPPED SB/SD campaign-days — not attributed to any SKU (Notes sheet only). */
     unmappedAdSales: number;
+    /** Counted order lines with blank item-price valued at quantity × the SKU's selling price. */
+    pricedFromSkuPrice: { lines: number; units: number; value: number };
+    /** Counted order lines with blank item-price AND no selling price on file: ₹0 in Total Sales (data issue). */
+    unpricedNoPrice: { lines: number; units: number; skus: Set<string> };
   }
   // Ordered quantity per order line, from the 30-day orders (largest quantity seen for the line) —
   // used only to cap that line's returns; lines outside the window have no entry and are not capped.
@@ -579,6 +584,8 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     const skus = new Map<string, SkuAgg>();
     const pairIds = new Map<string, { campaign: string; sku: string }>();
     let unmappedAdSales = 0;
+    const pricedFromSkuPrice = { lines: 0, units: 0, value: 0 };
+    const unpricedNoPrice = { lines: 0, units: 0, skus: new Set<string>() };
     const ensurePair = (campaign: string, sku: string): PairAgg => {
       const k = pairKey(campaign, sku);
       let p = pairs.get(k);
@@ -670,20 +677,38 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     // excluded too — verified against the seller's own workbook, which omits
     // every single one of these regardless of SKU.
     //
-    // Total Sales (TACOS denominator) = Σ item-price of exactly these counted lines — Amazon's
-    // item-price is the line total for the quantity (tax-inclusive), gross of returns. A counted line
-    // with no item-price (Amazon leaves it blank while an order is Pending) adds units but no ₹: no
-    // revenue is invented for it; such lines are counted on the Notes sheet.
+    // Total Sales (TACOS denominator, GROSS) = Σ item-price of exactly these counted lines — Amazon's
+    // item-price is the line total for the quantity (tax-inclusive), returns not deducted. A counted line
+    // with no item-price (Amazon leaves it blank while an order is Pending) is valued at quantity × the
+    // SKU's selling price (the report's Price column: median actual unit price, else listing price) —
+    // user rule 9 Dec 2026 — and counted on the Notes sheet. With no price on file it stays ₹0 and is
+    // flagged as a data issue (no price is invented).
     rowsOrders.forEach((r) => {
       if (!r.sku || isCancelledOrder(r) || !isStandardOrderId(r.amazon_order_id)) return;
       const s = ensureSku(r.sku);
-      s.orderUnits += r.quantity || 0;
-      s.salesRevenue += Number(r.item_price) || 0;
+      const qty = r.quantity || 0;
+      s.orderUnits += qty;
+      const itemPrice = Number(r.item_price) || 0;
+      if (itemPrice > 0) {
+        s.salesRevenue += itemPrice;
+        return;
+      }
+      const skuPrice = metaMap.get(r.sku)?.price || 0;
+      if (skuPrice > 0) {
+        s.salesRevenue += qty * skuPrice;
+        pricedFromSkuPrice.lines++;
+        pricedFromSkuPrice.units += qty;
+        pricedFromSkuPrice.value += qty * skuPrice;
+      } else {
+        unpricedNoPrice.lines++;
+        unpricedNoPrice.units += qty;
+        unpricedNoPrice.skus.add(r.sku);
+      }
     });
-    // Returns follow the Seller Returns Rule (historicalReturnsRules.ts): per SKU, AM returns when the SKU
-    // has any AM return in the window, otherwise FBA + SellerFlex returns. SellerFlex is deduplicated on
-    // (order, shipment, mSKU). Final = Orders − Returns is computed once, by the caller. Each order line is
-    // still capped at its ordered quantity (27 Oct 2026).
+    // Returns (historicalReturnsRules.ts, all-channel rule 9 Dec 2026): per SKU, AM + FBA + SellerFlex
+    // returns, every distinct return once. SellerFlex is deduplicated on (order, shipment, mSKU). Final =
+    // Orders − Returns is computed once, by the caller. Each order line is still capped at its ordered
+    // quantity (27 Oct 2026), which also stops one return reported by two sources counting twice.
     const amLines: ReturnLine[] = rowsAmReturns
       .filter((r) => r.merchant_sku)
       .map((r) => ({ orderId: r.order_id || "", sku: r.merchant_sku, qty: r.return_quantity || 0, orderedQty: r.order_quantity || 0 }));
@@ -695,7 +720,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       .map((r) => ({ orderId: r.customer_order_id || "", sku: r.msku, qty: r.units || 0 }));
     const { bySku: returnsBySku, capped: cappedReturns } = sellerReturnsBySku({ am: amLines, fba: fbaLines, sf: sfLines, orderedByLine: orderedQtyByLine });
     returnsBySku.forEach((qty, sku) => { ensureSku(sku).returns += qty; });
-    return { pairs, skus, pairIds, cappedReturns, unmappedAdSales };
+    return { pairs, skus, pairIds, cappedReturns, unmappedAdSales, pricedFromSkuPrice, unpricedNoPrice };
   }
 
   const winAMap = aggregateWindow(spRows, sbRows, sdRows, orderRows, amReturnRows, fbaReturnRows, sfReturnRows);
@@ -731,8 +756,8 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       campaign: id.campaign,
       sku: id.sku,
       meta: metaMap.get(id.sku) || emptyMeta(id.sku),
-      wA: combineAgg(winAMap.pairs.get(k), winAMap.skus.get(id.sku)),
-      wB: combineAgg(winBMap.pairs.get(k), winBMap.skus.get(id.sku)),
+      wA: combineAgg(winAMap.pairs.get(k), winAMap.skus.get(id.sku), metaMap.get(id.sku)?.price || 0),
+      wB: combineAgg(winBMap.pairs.get(k), winBMap.skus.get(id.sku), metaMap.get(id.sku)?.price || 0),
     }))
     // An unmapped bucket with no spend in either window is an empty placeholder — drop it.
     .filter((r) => !isEmptyUnmappedRow(r.sku === UNMAPPED, r.wA.spendTax, r.wB.spendTax));
@@ -781,7 +806,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
         // as skuSpendTax; taking skuSpendTax straight from SkuAgg keeps one
         // source of truth for the TACOS numerator at either grain. skuSpend
         // (pre-tax) is taken from SkuAgg the same way, for the same reason.
-        w = { spendTax: 0, spend: 0, advUnits: 0, adRevenue: 0, totalUnits: s?.advUnitsTotal || 0, orderUnits: s?.orderUnits || 0, returns: s?.returns || 0, skuSpendTax: s?.spendTaxTotal || 0, skuSpend: s?.spendTotal || 0, salesRevenue: s?.salesRevenue || 0 };
+        w = { spendTax: 0, spend: 0, advUnits: 0, adRevenue: 0, derivedAdSales: 0, adSales: 0, totalUnits: s?.advUnitsTotal || 0, orderUnits: s?.orderUnits || 0, returns: s?.returns || 0, skuSpendTax: s?.spendTaxTotal || 0, skuSpend: s?.spendTotal || 0, salesRevenue: s?.salesRevenue || 0 };
         out.set(sku, w);
       }
       return w;
@@ -794,13 +819,18 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       w.spend += p.spend;
       w.advUnits += p.advUnits;
       w.adRevenue += p.adRevenue;
+      // Derived per campaign row (ad orders × price where that row has no actual ad revenue), so the SKU's
+      // Ad Sales is exactly the sum of its Analysis-report rows' Ad Sales.
+      const derived = pairDerivedAdSales(p.adRevenue, p.advUnits, metaMap.get(id.sku)?.price || 0);
+      w.derivedAdSales += derived;
+      w.adSales += p.adRevenue + derived;
     });
     m.skus.forEach((_, sku) => ensure(sku));
     return out;
   };
   const skuRollA = rollUpToSku(winAMap);
   const skuRollB = rollUpToSku(winBMap);
-  const emptyWindowAgg = (): WindowAgg => ({ spendTax: 0, spend: 0, advUnits: 0, adRevenue: 0, totalUnits: 0, orderUnits: 0, returns: 0, skuSpendTax: 0, skuSpend: 0, salesRevenue: 0 });
+  const emptyWindowAgg = (): WindowAgg => ({ spendTax: 0, spend: 0, advUnits: 0, adRevenue: 0, derivedAdSales: 0, adSales: 0, totalUnits: 0, orderUnits: 0, returns: 0, skuSpendTax: 0, skuSpend: 0, salesRevenue: 0 });
 
   const activeSkus = new Set<string>();
   skuRollA.forEach((w, sku) => { if (w.spendTax || w.advUnits || w.orderUnits || w.returns) activeSkus.add(sku); });
@@ -844,17 +874,21 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   // show a wildly misleading ACOS from sheer small-sample noise, so a real-spend floor comes first.
   const ACOS_HIGHLIGHT_MIN_SPEND = 500;
   const r2 = (v: number) => Math.round(v * 100) / 100;
-  // SKU-grain ACOS (all of the SKU's campaigns): pre-tax spend ÷ the SKU's ad sales, else the
-  // Spend ÷ Price estimate, else N/A — the shared rule. acos is a FRACTION (0.25 = 25%) or null for
-  // N/A; acosBasis says which. N/A SKUs sort last.
-  const topWorstAcos: { sku: string; name: string; spend: number; spendTax: number; acos: number | null; acosBasis: AcosBasis }[] = [...skuRows]
-    .filter((r) => r.wA.spendTax > ACOS_HIGHLIGHT_MIN_SPEND)
-    .map((r) => {
-      const j = ratioJson(computeAcos(r.wA, r.meta.price));
-      return { sku: r.sku, name: r.meta.name, spend: r2(r.wA.spend), spendTax: r2(r.wA.spendTax), acos: j.value, acosBasis: j.basis };
-    })
-    .sort((a, b) => (b.acos ?? -Infinity) - (a.acos ?? -Infinity))
-    .slice(0, 5);
+  // SKU-grain figures for one window, in the shape the ACOS & TACOS sheet and the mail share.
+  const toAtWindow = (w: WindowAgg): AcosTacosWindow => ({
+    spend: w.spend, spendTax: w.spendTax, adOrders: w.advUnits, actualAdSales: w.adRevenue, derivedAdSales: w.derivedAdSales,
+    orders: w.orderUnits, returns: w.returns, totalSales: w.salesRevenue,
+  });
+  // SKU-grain ACOS (all of the SKU's campaigns) — the same value as the ACOS & TACOS sheet: Spend (without
+  // GST) ÷ the SKU's Ad Sales (actual + ad orders × price), else Spend ÷ price. acos is a FRACTION (0.25 =
+  // 25%); a SKU whose ratio cannot be computed (no price) is left out of the list (worstAcos).
+  const topWorstAcos = worstAcos(
+    skuRows
+      .filter((r) => r.sku !== UNMAPPED)
+      .map((r) => ({ sku: r.sku, name: r.meta.name, spend: r.wA.spend, spendTax: r.wA.spendTax, acos: skuAcos(toAtWindow(r.wA), r.meta.price) })),
+    ACOS_HIGHLIGHT_MIN_SPEND,
+    5,
+  );
   const totalSpend30 = r2(skuRows.reduce((a, r) => a + r.wA.spendTax, 0));
   const totalSpend7 = r2(skuRows.reduce((a, r) => a + r.wB.spendTax, 0));
 
@@ -897,6 +931,14 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       : null;
   // Same idea per return source (AM returns stopped syncing on 3 Sep 2026 while orders ran on).
   const coverage = await coveragePromise;
+  // Orders come from the ERP table ONLY (9 Dec 2026) — nothing is filled from the daily upload — so a
+  // window that runs past amazon_orders is warned about here; the selected range is never changed.
+  const ordersCoverageWarnings = staleSourceWarnings(
+    [{ label: "ERP Amazon orders (amazon_orders)", maxDate: coverage.am_orders?.maxDate ?? null, error: coverage.am_orders?.error }],
+    endDate,
+    "Orders, Total Sales, Final and TACOS are understated for those days (orders are read from the ERP table only; nothing is filled from the daily upload).",
+    dotDate
+  );
   const returnCoverageWarnings = staleSourceWarnings(
     [
       { label: "AM returns (amazon_returns)", maxDate: coverage.am_returns?.maxDate ?? null, error: coverage.am_returns?.error },
@@ -912,6 +954,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   // asking for SellerFlex/ledger uploads that may already be on file.
   const NO_MISSING_DATA = "None — every source used here reaches the report end date.";
   const missingSources = [
+    ...(coverage.am_orders?.maxDate && coverage.am_orders.maxDate >= endDate ? [] : ["ERP Amazon orders"]),
     ...(coverage.am_returns?.maxDate && coverage.am_returns.maxDate >= endDate ? [] : ["AM returns"]),
     ...(coverage.fba_returns?.maxDate && coverage.fba_returns.maxDate >= endDate ? [] : ["FBA returns"]),
     ...(coverage.sf_return?.maxDate && coverage.sf_return.maxDate >= endDate ? [] : ["SellerFlex returns"]),
@@ -951,11 +994,12 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   // report), just sourced from the uploaded historical data and keyed by
   // Campaign Name instead of Product (SB/SD spend is genuinely per-campaign).
   // ═══════════════════════════════════════════════════════════════════════
-  // Spend+Tax and CPC stay for display; every ratio uses Spend (ex-GST). Ad Sales and Total Sales sit
-  // beside ACOS and TACOS so each ratio can be checked by hand (ACOS = Spend ÷ Ad Sales; TACOS = the
-  // SKU's Spend across all its campaigns ÷ Total Sales — the TACOS sheet shows that SKU spend).
-  const WIN_COLS = ["Spend+Tax", "Spend (ex-GST)", "Advertised SKU Units (#)", "Total Units (#)", "Orders", "Returns", "Final", "CPC", "Ad Sales", "ACOS", "Total Sales", "TACOS"];
-  const W = { spendTax: 0, spend: 1, advUnits: 2, totalUnits: 3, orders: 4, returns: 5, final: 6, cpc: 7, adSales: 8, acos: 9, totalSales: 10, tacos: 11 } as const;
+  // Spend+Tax (with GST) is for display and CPC; every ratio uses Spend (ex-GST). Ad Sales and Total
+  // Sales sit beside ACOS and TACOS so each ratio can be checked by hand (ACOS = Spend ÷ Ad Sales; TACOS =
+  // the SKU's Spend across all its campaigns ÷ Total Sales — the ACOS & TACOS sheet shows that SKU spend).
+  // Total Sales is GROSS; Net Sales (gross − returned units × price) sits beside it.
+  const WIN_COLS = ["Spend+Tax", "Spend (ex-GST)", "Advertised SKU Units (#)", "Total Units (#)", "Orders", "Returns", "Final", "CPC", "Ad Sales", "ACOS", "Total Sales (gross)", "Net Sales", "TACOS"];
+  const W = { spendTax: 0, spend: 1, advUnits: 2, totalUnits: 3, orders: 4, returns: 5, final: 6, cpc: 7, adSales: 8, acos: 9, totalSales: 10, netSales: 11, tacos: 12 } as const;
   const AVAIL_COLS = ["Available", "Grand Total", "Inbound-shipped-quantity", "Number of FBA Not Available", "All FBA"];
   // Five lead columns, matching the seller's pivot: the composite Campaign*SKU
   // key it was grouped on, then the campaign and SKU it decomposes into. Both
@@ -984,12 +1028,12 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     const final = w.orderUnits - w.returns; // unclamped — matches the Final Excel formula below
     return [
       w.spendTax, w.spend, w.advUnits, w.totalUnits, w.orderUnits, w.returns, final, computeCpc(w),
-      w.adRevenue, ratioCell(computeAcos(w, price)), w.salesRevenue, ratioCell(computeTacos(w)),
+      w.adSales, ratioCell(computeAcos(w, price)), w.salesRevenue, netSalesValue(w.salesRevenue, w.returns, price), ratioCell(computeTacos(w, price)),
     ];
   };
 
   rows.forEach((row) => {
-    // Unrounded, so an Estimated ACOS (Spend ÷ Price) checks by hand against this cell exactly.
+    // Unrounded, so a price-based ACOS / TACOS checks by hand against this cell exactly.
     const price = row.meta.price;
     const skuLabel = row.sku === UNMAPPED ? "—" : row.sku;
     const campaignLabel = row.sku === UNMAPPED ? UNMAPPED_LABEL : (row.campaign || displayName(row.meta));
@@ -1013,18 +1057,18 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   const pickSku = (w: WindowAgg) => ({ totalUnits: w.totalUnits, orderUnits: w.orderUnits, returns: w.returns, totalRevenue: w.salesRevenue });
   const grandTotals = (getW: (r: Row) => WindowAgg, getSkuW: (r: SkuRow) => WindowAgg): GrandTotals =>
     computeGrandTotals(
-      rows.map((row) => ({ sku: row.sku, ...pickPair(getW(row)) })),
+      rows.map((row) => ({ sku: row.sku, ...pickPair(getW(row)), price: row.meta.price })),
       // Only the SKUs actually listed above — skuRows also covers SKUs with orders
       // or stock but no ad activity, which have no row in this sheet, and totalling
       // them here would make the row larger than anything visible in the column.
-      skuRows.filter((r) => shownSkus.has(r.sku)).map((row) => ({ sku: row.sku, ...pickSku(getSkuW(row)) })),
+      skuRows.filter((r) => shownSkus.has(r.sku)).map((row) => ({ sku: row.sku, ...pickSku(getSkuW(row)), price: row.meta.price })),
     );
   const grand30 = grandTotals((r) => r.wA, (r) => r.wA);
   const grand7 = grandTotals((r) => r.wB, (r) => r.wB);
   const totalRowCells = (t: GrandTotals) =>
     // Final stays unclamped, matching every row above it and the negativeFinalNote rule.
-    [t.spendTax, t.spend, t.advUnits, t.totalUnits, t.orderUnits, t.returns, t.final, t.cpc ?? "N/A",
-      t.adRevenue, ratioCell(t.acos), t.totalRevenue, ratioCell(t.tacos)];
+    [t.spendTax, t.spend, t.advUnits, t.totalUnits, t.orderUnits, t.returns, t.final, t.cpc,
+      t.adRevenue, ratioCell(t.acos), t.totalRevenue, t.netRevenue, ratioCell(t.tacos)];
   const gFbaTotal = skuRows.reduce((sum, r) => sum + r.meta.fbaTotal, 0);
   const grandRowIdx = aoa.length;
   aoa.push([
@@ -1035,8 +1079,6 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     "", gFbaTotal, "", "", "",
   ]);
 
-  // Estimated ratio markers -> numbers here; their "(Est.)" format is applied after the styles below.
-  const analysisEstCells = extractEstimatedCells(aoa);
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   const totalCols = header1.length;
   const b30 = LEAD_COLS.length;
@@ -1044,7 +1086,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   const bAvail = b7 + WIN_COLS.length;
 
   // Live formulas only on the display columns (Final, CPC). ACOS / TACOS are cached values with NO
-  // formula: the Actual / Estimated / N/A choice can't be expressed as one cell formula without
+  // formula: the actual / derived / price-fallback choice can't be expressed as one cell formula without
   // duplicating the rule, and a formula that could disagree with its cached value is worse than none.
   for (const blockStart of [b30, b7]) {
     const spendTaxCol = colLetter(blockStart + W.spendTax);
@@ -1058,7 +1100,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       const finalAddr = `${finalCol}${excelRow}`;
       const cpcAddr = `${cpcCol}${excelRow}`;
       if (ws[finalAddr]) ws[finalAddr].f = `${ordersCol}${excelRow}-${returnsCol}${excelRow}`;
-      if (ws[cpcAddr]) ws[cpcAddr].f = `IF(${advUnitsCol}${excelRow}=0,${spendTaxCol}${excelRow},${spendTaxCol}${excelRow}/${advUnitsCol}${excelRow})`;
+      if (ws[cpcAddr]) ws[cpcAddr].f = cpcFormula(`${spendTaxCol}${excelRow}`, `${advUnitsCol}${excelRow}`);
     }
   }
 
@@ -1114,11 +1156,11 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       if (isPriceCol) {
         style.numFmt = "#,##0.00";
       } else if (posInWin >= 0) {
-        if (posInWin === W.spendTax || posInWin === W.spend || posInWin === W.cpc || posInWin === W.adSales || posInWin === W.totalSales) style.numFmt = "#,##0.00";
+        if (posInWin === W.spendTax || posInWin === W.spend || posInWin === W.cpc || posInWin === W.adSales || posInWin === W.totalSales || posInWin === W.netSales) style.numFmt = "#,##0.00";
         else if (posInWin >= W.advUnits && posInWin <= W.final) style.numFmt = "#,##0";
         else if (posInWin === W.acos || posInWin === W.tacos) {
-          // Numeric (Actual or Estimated) ratios keep the colour bands; "N/A" text gets none.
-          style.numFmt = "0.00%";
+          // Numeric ratios keep the colour bands; a blank (no valid price) cell gets none.
+          style.numFmt = PCT_FMT;
           if (typeof cell.v === "number" && cell.v > 0) {
             style.fill = { fgColor: { rgb: acosColor(cell.v) } };
             style.font = { color: { rgb: cell.v > 0.4 ? "FFFFFF" : "000000" }, bold: true };
@@ -1138,12 +1180,10 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
 
   const cols = [{ wch: 52 }, { wch: 40 }, { wch: 24 }, { wch: 11 }, { wch: 10 }];
   for (let i = 0; i < 2; i++) {
-    cols.push({ wch: 11 }, { wch: 11 }, { wch: 13 }, { wch: 11 }, { wch: 9 }, { wch: 9 }, { wch: 8 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 10 });
+    cols.push({ wch: 11 }, { wch: 11 }, { wch: 13 }, { wch: 11 }, { wch: 9 }, { wch: 9 }, { wch: 8 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 10 });
   }
   cols.push({ wch: 46 }, { wch: 11 }, { wch: 22 }, { wch: 24 }, { wch: 8 });
   ws["!cols"] = cols;
-  // After the column formats and styles, so the "(Est.)" number format wins on estimated ACOS cells.
-  applyEstimatedFormats(ws, analysisEstCells, XLSX.utils.encode_cell);
   ws["!rows"] = [{ hpt: 22 }, { hpt: 40 }];
   ws["!views"] = [{ state: "frozen", xSplit: LEAD_COLS.length, ySplit: 2 }];
 
@@ -1151,107 +1191,108 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   XLSX.utils.book_append_sheet(wb, ws, "Analysis report");
 
   // ═══════════════════════════════════════════════════════════════════════
-  // ── TACOS sheet — dual block, matching the seller's original pivot: CPC
-  // here = Spend+Tax ÷ Final orders (cost per net order), a DIFFERENT metric
-  // than the Analysis report's CPC (÷ Advertised Units). TACOS = CPC ÷ Price
-  // as a live formula (unlike the Analysis report, where it's a computed value).
+  // ── "ACOS & TACOS" sheet (renamed from "TACOS", 9 Dec 2026) — one row per SKU, a "Last 30 days"
+  // block then a "Last 7 days" block, each closed by a platform total row (Σ figures, ratios from the
+  // sums). Rows and totals are built by buildAcosTacosSheet (historicalTotalsRules.ts, unit-tested).
   // ═══════════════════════════════════════════════════════════════════════
-  // Keyed per SKU, not per campaign x SKU — TACOS measures a SKU's total ad cost
-  // against its total net orders, so splitting it by campaign would be
-  // meaningless (each row would divide one campaign's spend by the SKU's whole
-  // order volume). Sorted by SKU in Excel's collation. A SKU appears when it has spend, orders or
-  // returns in the 30-day window; zero-spend catalogue-only SKUs are left out. Spend with no net
-  // orders stays listed, with CPC and TACOS shown as N/A (see tacosValue).
-  const tacosRows = skuRows
-    .filter((r) => tacosSheetRowIncluded(r.wA, r.sku === UNMAPPED))
-    .slice()
-    .sort((a, b) => {
-      const ka = excelSortKey(a.sku), kb = excelSortKey(b.sku);
-      return ka < kb ? -1 : ka > kb ? 1 : 0;
-    });
-  // TACOS = Spend (ex-GST) ÷ Total Sales (the SKU's actual order revenue in the window), N/A when
-  // Total Sales is 0 — the shared rule (acosTacosRules.ts). CPC (Spend+Tax ÷ Final orders) stays as a
-  // display column with its live formula; TACOS is a cached value with no formula.
-  const TACOS_WIN_COLS = ["Spend+Tax", "Spend (ex-GST)", "Orders", "Returns", "Final orders", "CPC", "Total Sales", "TACOS"];
-  const T = { spendTax: 0, spend: 1, orders: 2, returns: 3, final: 4, cpc: 5, totalSales: 6, tacos: 7 } as const;
-  // Unlike the Analysis report, this sheet's lead labels sit in row 0 and are
-  // merged DOWN over a blank row 1 — matching the seller's own TACOS pivot.
-  const tHeader0: (string)[] = ["SKU ID", "Price", label30, ...Array(TACOS_WIN_COLS.length - 1).fill(""), label7, ...Array(TACOS_WIN_COLS.length - 1).fill("")];
-  const tHeader1: (string)[] = ["", "", ...TACOS_WIN_COLS, ...TACOS_WIN_COLS];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const tacosAoa: any[][] = [tHeader0, tHeader1];
-  // Spend is always shown. CPC is N/A with no net orders; TACOS is N/A with no sales revenue — never zero.
-  const tacosWinCells = (w: WindowAgg) => {
-    const final = w.orderUnits - w.returns;
-    return [w.spendTax, w.skuSpend, w.orderUnits, w.returns, final, cpcPerNetOrder(w.spendTax, final), w.salesRevenue, ratioCell(computeTacos(w))];
+  // Keyed per SKU, not per campaign x SKU: TACOS measures a SKU's whole ad cost against its whole sales.
+  // A SKU appears when it has spend, ad orders, ad sales, orders or returns in the 30-day window
+  // (zero-activity catalogue SKUs are left out), so the block sums reconcile to the Analysis report
+  // GRAND TOTAL. Unmapped SB/SD spend is its own row for the same reason.
+  const asinBySku = new Map<string, string>();
+  const noteAsin = (sku: unknown, asin: unknown) => {
+    const k = String(sku || ""), a = String(asin || "").trim();
+    if (k && a && !asinBySku.has(k)) asinBySku.set(k, a);
   };
-  tacosRows.forEach((row) => {
-    tacosAoa.push([
-      row.sku, row.meta.price,
-      ...tacosWinCells(row.wA),
-      ...tacosWinCells(row.wB),
-    ]);
-  });
-  const tacosEstCells = extractEstimatedCells(tacosAoa); // TACOS is never estimated; kept so the rule is applied uniformly
-  const wsTacos = XLSX.utils.aoa_to_sheet(tacosAoa);
-  const tB30 = 2, tB7 = 2 + TACOS_WIN_COLS.length;
-  for (const blockStart of [tB30, tB7]) {
-    const spendTaxCol = colLetter(blockStart + T.spendTax);
-    const ordersCol = colLetter(blockStart + T.orders);
-    const returnsCol = colLetter(blockStart + T.returns);
-    const finalCol = colLetter(blockStart + T.final);
-    const cpcCol = colLetter(blockStart + T.cpc);
-    for (let i = 0; i < tacosRows.length; i++) {
-      const r = i + 3; // 2 header rows
-      wsTacos[`${finalCol}${r}`].f = `${ordersCol}${r}-${returnsCol}${r}`;
-      wsTacos[`${cpcCol}${r}`].f = cpcFormula(`${spendTaxCol}${r}`, `${finalCol}${r}`);
-    }
-  }
-  wsTacos["!merges"] = [
-    { s: { r: 0, c: 0 }, e: { r: 1, c: 0 } },
-    { s: { r: 0, c: 1 }, e: { r: 1, c: 1 } },
-    { s: { r: 0, c: tB30 }, e: { r: 0, c: tB30 + TACOS_WIN_COLS.length - 1 } },
-    { s: { r: 0, c: tB7 }, e: { r: 0, c: tB7 + TACOS_WIN_COLS.length - 1 } },
-  ];
-  for (let r = 0; r <= 1; r++) {
-    for (let c = 0; c < tHeader1.length; c++) {
-      const addr = XLSX.utils.encode_cell({ r, c });
-      if (!wsTacos[addr]) wsTacos[addr] = { t: "s", v: "" };
-      const fill = c >= tB7 ? (r === 0 ? "3730A3" : "6366F1") : (r === 0 ? "312E81" : "4F46E5");
-      wsTacos[addr].s = {
-        font: { bold: true, color: { rgb: "FFFFFF" }, sz: r === 0 ? 11 : 10 },
-        fill: { fgColor: { rgb: fill } },
-        alignment: { horizontal: "center", vertical: "center", wrapText: true },
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  priceListingRows.forEach((r: any) => noteAsin(r.seller_sku, r.asin1 ?? r.raw?.asin1));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  spRows.forEach((r: any) => noteAsin(r.advertised_sku, r.advertised_asin));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  orderRows.forEach((r: any) => noteAsin(r.sku, r.asin));
+
+  const atSkus: AcosTacosSkuInput[] = [...skuRollA.entries()]
+    .filter(([sku, w]) => sku !== UNMAPPED && (tacosSheetRowIncluded(w, false) || w.adSales > 0 || w.advUnits > 0))
+    .sort(([a], [b]) => {
+      const ka = excelSortKey(a), kb = excelSortKey(b);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    })
+    .map(([sku, w]) => {
+      const meta = metaMap.get(sku) || emptyMeta(sku);
+      return {
+        sku,
+        asin: asinBySku.get(sku) || "",
+        name: meta.name,
+        price: meta.price,
+        w30: toAtWindow(w),
+        w7: toAtWindow(skuRollB.get(sku) || emptyWindowAgg()),
       };
-    }
+    });
+  const unmappedA = skuRollA.get(UNMAPPED), unmappedB = skuRollB.get(UNMAPPED);
+  const atSheet = buildAcosTacosSheet(
+    atSkus,
+    unmappedA || unmappedB ? { w30: toAtWindow(unmappedA || emptyWindowAgg()), w7: toAtWindow(unmappedB || emptyWindowAgg()) } : null,
+    { label30, label7 },
+  );
+  const wsAt = XLSX.utils.aoa_to_sheet(atSheet.aoa);
+  const atCols = ACOS_TACOS_COLS.length;
+  // Final and CPC keep live formulas (cached values are written too: xlsx-js-style drops a formula cell
+  // with no value). ACOS / TACOS are values only — see the Analysis report comment.
+  for (const r of [...atSheet.dataRows, ...atSheet.totalRows]) {
+    const er = r + 1;
+    const finalAddr = `${colLetter(AT.final)}${er}`, cpcAddr = `${colLetter(AT.cpc)}${er}`;
+    if (wsAt[finalAddr]) wsAt[finalAddr].f = `${colLetter(AT.orders)}${er}-${colLetter(AT.returns)}${er}`;
+    if (wsAt[cpcAddr]) wsAt[cpcAddr].f = cpcFormula(`${colLetter(AT.spendTax)}${er}`, `${colLetter(AT.adOrders)}${er}`);
   }
-  for (let r = 2; r < tacosAoa.length; r++) {
-    for (let c = 0; c < tHeader1.length; c++) {
+  wsAt["!merges"] = atSheet.captionRows.map((r) => ({ s: { r, c: 0 }, e: { r, c: atCols - 1 } }));
+  const atTotalSet = new Set(atSheet.totalRows), atUnmappedSet = new Set(atSheet.unmappedRows);
+  const atCaptionSet = new Set(atSheet.captionRows), atHeaderSet = new Set(atSheet.headerRows);
+  for (let r = 0; r < atSheet.aoa.length; r++) {
+    // The 7-day block gets the lighter indigo, as on the Analysis report.
+    const is7 = r > atSheet.totalRows[0];
+    for (let c = 0; c < atCols; c++) {
       const addr = XLSX.utils.encode_cell({ r, c });
-      const cell = wsTacos[addr];
+      if (atCaptionSet.has(r) || atHeaderSet.has(r)) {
+        if (!wsAt[addr]) wsAt[addr] = { t: "s", v: "" };
+        const fill = atCaptionSet.has(r) ? (is7 ? "3730A3" : "312E81") : (is7 ? "6366F1" : "4F46E5");
+        wsAt[addr].s = {
+          font: { bold: true, color: { rgb: "FFFFFF" }, sz: atCaptionSet.has(r) ? 11 : 10 },
+          fill: { fgColor: { rgb: fill } },
+          alignment: { horizontal: atCaptionSet.has(r) ? "left" : "center", vertical: "center", wrapText: true },
+        };
+        continue;
+      }
+      const cell = wsAt[addr];
       if (!cell) continue;
-      const posInBlock = c >= tB7 ? c - tB7 : c >= tB30 ? c - tB30 : -1;
+      const isTotal = atTotalSet.has(r);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const style: any = { alignment: { horizontal: c < 2 ? "left" : "center", vertical: "center" } };
-      if (c === 1) {
+      const style: any = {
+        font: { color: { rgb: "1F2937" }, bold: isTotal },
+        alignment: { horizontal: c <= AT.name ? "left" : "center", vertical: "center" },
+        ...(isTotal ? { border: { top: { style: "medium", color: { rgb: "312E81" } }, bottom: { style: "medium", color: { rgb: "312E81" } } } } : {}),
+        ...(atUnmappedSet.has(r) ? { fill: { fgColor: { rgb: "FEF3C7" } } } : {}),
+      };
+      if (c === AT.price || c === AT.spend || c === AT.spendTax || c === AT.adSales || c === AT.totalSales || c === AT.netSales || c === AT.cpc) {
         style.numFmt = "#,##0.00";
-      } else if (posInBlock === T.tacos && typeof cell.v === "number") {
-        style.numFmt = "0.00%";
-        if (cell.v > 0) { style.fill = { fgColor: { rgb: acosColor(cell.v) } }; style.font = { bold: true, color: { rgb: cell.v > 0.4 ? "FFFFFF" : "000000" } }; }
-      } else if (posInBlock === T.spendTax || posInBlock === T.spend || posInBlock === T.cpc || posInBlock === T.totalSales) {
-        style.numFmt = "#,##0.00";
-      } else if (posInBlock >= T.orders && posInBlock <= T.final) {
+      } else if (c >= AT.adOrders && c <= AT.final) {
         style.numFmt = "#,##0";
-        if (posInBlock === T.final && typeof cell.v === "number" && cell.v < 0) style.font = { color: { rgb: "B91C1C" }, bold: true };
+        if (c === AT.final && typeof cell.v === "number" && cell.v < 0) style.font = { color: { rgb: "B91C1C" }, bold: true };
+      } else if (c === AT.acos || c === AT.tacos) {
+        style.numFmt = PCT_FMT;
+        if (typeof cell.v === "number" && cell.v > 0) {
+          style.fill = { fgColor: { rgb: acosColor(cell.v) } };
+          style.font = { bold: true, color: { rgb: cell.v > 0.4 ? "FFFFFF" : "000000" } };
+        }
       }
       cell.s = style;
     }
   }
-  const tacosBlockCols = [{ wch: 12 }, { wch: 12 }, { wch: 9 }, { wch: 9 }, { wch: 12 }, { wch: 10 }, { wch: 12 }, { wch: 9 }];
-  wsTacos["!cols"] = [{ wch: 20 }, { wch: 10 }, ...tacosBlockCols, ...tacosBlockCols];
-  applyEstimatedFormats(wsTacos, tacosEstCells, XLSX.utils.encode_cell);
-  wsTacos["!views"] = [{ state: "frozen", xSplit: 2, ySplit: 2 }];
-  XLSX.utils.book_append_sheet(wb, wsTacos, "TACOS");
+  wsAt["!cols"] = [
+    { wch: 22 }, { wch: 13 }, { wch: 44 }, { wch: 11 }, { wch: 13 }, { wch: 13 }, { wch: 10 }, { wch: 13 },
+    { wch: 10 }, { wch: 9 }, { wch: 10 }, { wch: 14 }, { wch: 13 }, { wch: 11 }, { wch: 9 }, { wch: 9 },
+  ];
+  wsAt["!views"] = [{ state: "frozen", xSplit: 1, ySplit: 2 }];
+  XLSX.utils.book_append_sheet(wb, wsAt, ACOS_TACOS_SHEET_NAME);
 
   // ── FBA status sheet ── one row per FBA SKU: stock-on-hand pivoted by
   // state (a current snapshot, not time-windowed), plus the Available /
@@ -1891,19 +1932,20 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     ["Total Spend (ex-GST)", grand30.spend, "", "", "", "", "", ""],
     ["Total Ad Sales", grand30.adRevenue, "", "", "", "", "", ""],
     ["Total Sales (orders, gross)", grand30.totalRevenue, "", "", "", "", "", ""],
+    ["Net Sales (gross − returned units × price)", grand30.netRevenue, "", "", "", "", "", ""],
     ["Total Orders (units)", grand30.orderUnits, "", "", "", "", "", ""],
     ["Total Returns", grand30.returns, "", "", "", "", "", ""],
     ["Overall ACOS (Σ Spend ÷ Σ Ad Sales)", ratioText(grand30.acos, 2), "", "", "", "", "", ""],
     ["Overall TACOS (Σ Spend ÷ Σ Total Sales)", ratioText(grand30.tacos, 2), "", "", "", "", "", ""],
     ["", "", "", "", "", "", "", ""],
     ["🎯 BEST PERFORMING CAMPAIGNS", "", "", "", "", "", "", ""],
-    // Ranking rules (historicalRankingRules.ts): best = lowest ACTUAL ACOS; optimize = highest ACOS,
-    // Actual or Estimated; N/A rows are never ranked.
+    // Ranking rules (historicalRankingRules.ts): best = lowest ACOS on ACTUAL ad revenue; optimize =
+    // highest ACOS on the row's Ad Sales (actual + ad orders × price); uncomputable rows are never ranked.
     ...bestPerforming(rows.filter((r) => r.sku !== UNMAPPED).map((r) => ({ row: r, spend: r.wA.spend, adRevenue: r.wA.adRevenue, price: r.meta.price })), 5)
       .map(({ row: r }) => [displayName(r.meta), acosLine(r), "", "", "", "", "", ""]),
     ["", "", "", "", "", "", "", ""],
     ["⚠️ CAMPAIGNS TO OPTIMIZE", "", "", "", "", "", "", ""],
-    ...worstPerforming(rows.filter((r) => r.sku !== UNMAPPED).map((r) => ({ row: r, spend: r.wA.spend, adRevenue: r.wA.adRevenue, price: r.meta.price })), 5)
+    ...worstPerforming(rows.filter((r) => r.sku !== UNMAPPED).map((r) => ({ row: r, spend: r.wA.spend, adRevenue: r.wA.adSales, price: r.meta.price })), 5)
       .map(({ row: r }) => [displayName(r.meta), acosLine(r), "", "", "", "", "", ""]),
     ["", "", "", "", "", "", "", ""],
     ["📍 STATE-WISE INVENTORY vs. DEMAND ANALYSIS", "", "", "", "", "", "", ""],
@@ -1970,6 +2012,8 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   XLSX.utils.book_append_sheet(wb, wsInsights, "Key Insights");
 
   // ── Notes sheet ──
+  // SKUs whose ACOS or TACOS needed a price that is not on file (blank cells on the ACOS & TACOS sheet).
+  const missingPriceSkus = [...new Set(missingPriceRows(atSheet.auditRows).map((r) => r.sku))];
   const priceBasisCount: Record<PriceBasis, number> = { sale: 0, listing: 0, none: 0 };
   new Set(rows.map((r) => r.sku)).forEach((sku) => { if (sku !== UNMAPPED) priceBasisCount[priceBasisBySku.get(sku) ?? "none"]++; });
   const wsNote = XLSX.utils.aoa_to_sheet([
@@ -1979,14 +2023,17 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     [`Last 7 days: ${dotDate(win7.start)} to ${dotDate(win7.end)}`],
     [`Data pulled at: ${dataPulledAt} (compare this against the Weekly Sales Report's own "Data pulled at" — the two files disagree on a SKU whenever they were generated far enough apart to see different uploads, not because either one is wrong).`],
     [""],
+    ...ordersCoverageWarnings.map((w) => [w]),
     ...(staleDataNote ? [[staleDataNote]] : []),
     ...returnCoverageWarnings.map((w) => [w]),
+    ...(missingPriceSkus.length ? [[`⚠ MISSING SELLING PRICE: ${missingPriceSkus.length} SKU(s) need a price for ACOS or TACOS (spend with no ad revenue / no order revenue) but have no valid Selling Price (no priced sale in the window and no listing price uploaded): ${missingPriceSkus.join(", ")}. Their ACOS / TACOS cells are left blank — no price is invented — and they are listed on the 'Calculation audit' sheet. Upload the Price (All Listings) report and regenerate.`]] : []),
     ["Every figure here comes from the manually uploaded reports (Upload Reports page). The live SellerMate API is NOT called at all — not for spend, orders, returns, price, channel or FBA stock. That is what lets both trailing windows be recomputed from a fixed historical upload instead of only 'as of today', and it means a missing upload shows up as missing data (flagged below) rather than being filled in with today's snapshot."],
-    ["Analysis report / TACOS sheets: both windows always end on the same date and are recomputed from the SAME 30-day fetch — the 7-day block is simply the last 7 days of that data, not a separate query."],
-    ["GRAIN — the Analysis report has ONE ROW PER CAMPAIGN x SKU. Only Spend+Tax, Spend (ex-GST), Advertised SKU Units, Ad Sales and ACOS are per-campaign. Total Units, Orders, Returns, Total Sales and TACOS belong to the SKU (Amazon reports them per SKU, never per campaign), so a SKU advertised by two campaigns — most commonly one campaign per fulfillment channel, e.g. an FBA campaign and an MFN campaign for the same SKU — shows the SAME Orders/Returns on BOTH of its rows. Summing this sheet's Orders column therefore double-counts every such SKU (looks like ~2x for a dual-channel SKU with exactly one campaign per channel). For a genuine per-SKU total, either read the GRAND TOTAL row (which deliberately sums Orders/Returns/Total Units over distinct SKUs, not over rows, and so will not equal a plain SUM() of the column above it) or the TACOS sheet, which is already one row per SKU."],
+    ["Analysis report / ACOS & TACOS sheets: both windows always end on the same date and are recomputed from the SAME 30-day fetch — the 7-day block is simply the last 7 days of that data, not a separate query. The selected range is used exactly as chosen; it is never moved to fit the data (see the READ THIS FIRST lines above when a source stops early)."],
+    ["GRAIN — the Analysis report has ONE ROW PER CAMPAIGN x SKU. Only Spend+Tax, Spend (ex-GST), Advertised SKU Units, Ad Sales and ACOS are per-campaign. Total Units, Orders, Returns, Total Sales and TACOS belong to the SKU (Amazon reports them per SKU, never per campaign), so a SKU advertised by two campaigns — most commonly one campaign per fulfillment channel, e.g. an FBA campaign and an MFN campaign for the same SKU — shows the SAME Orders/Returns on BOTH of its rows. Summing this sheet's Orders column therefore double-counts every such SKU (looks like ~2x for a dual-channel SKU with exactly one campaign per channel). For a genuine per-SKU total, either read the GRAND TOTAL row (which deliberately sums Orders/Returns/Total Units over distinct SKUs, not over rows, and so will not equal a plain SUM() of the column above it) or the 'ACOS & TACOS' sheet, which is already one row per SKU."],
     ["A SKU that had orders or returns this window but was never advertised and carries no FBA stock still gets a row here (Row Labels blank campaign, falls back to its product name) — Orders/Returns are real, Spend+Tax and Advertised SKU Units are correctly 0. Previously such SKUs were left out of this sheet entirely (it only covered advertised/FBA-tracked SKUs), which is why a plain SKU export could show far fewer rows here than on the order-driven Weekly Sales Report."],
     ["Sponsored Brands / Display spend is only ever known per campaign (Amazon's own export has no SKU column). Each such campaign's spend is split across the SKUs assigned to it on the Upload Reports page, in proportion to the WEIGHT given to each. Weights are relative, so {2,1,1} and {50,25,25} split identically. Campaigns with no mapping at all are grouped under the '⚠ Unmapped SB/SD campaigns' row rather than being dropped, so their spend still appears in the totals."],
-    ["Spend+Tax = ad spend x 1.18 (a flat 18% GST for every product) — computed from each row's raw 'spend' field, summed per campaign x SKU, then multiplied once. Not a formula in the Analysis report/TACOS sheets (matches the original workbook), but is a live formula (Spend x rate) in the 'Orders, returns, adspend' sheet."],
+    ["Spend (ex-GST) = Ad Spend without GST — the figure every ACOS / TACOS uses. Spend+Tax = Ad Spend with GST = ad spend x 1.18 (a flat 18% GST for every product) — computed from each row's raw 'spend' field, summed per campaign x SKU, then multiplied once. Used for display and CPC only. Not a formula in the Analysis report / ACOS & TACOS sheets (matches the original workbook), but is a live formula (Spend x rate) in the 'Orders, returns, adspend' sheet."],
+    ["Orders source (9 Dec 2026): the ERP Amazon orders table (amazon_orders) ONLY — nothing is filled from the daily order upload (barm_daily_am_orders). When the selected range runs past the ERP data, a READ THIS FIRST line at the top says so; the range itself is never changed."],
     ["Orders = the SUM OF ORDER QUANTITY for the SKU (units ordered), NOT the number of order records — matching the seller's own pivot. CANCELLED orders are excluded: they were never sold, so counting them would inflate Orders and depress ACOS/TACOS."],
     [
       refreshedOrderStatuses.length
@@ -2007,20 +2054,20 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     ],
     ["Total Units (#) = the SKU's ad-attributed units across ALL its campaigns, so it is the same on every campaign row for that SKU, while Advertised SKU Units (#) is just that one campaign's share. For a SKU advertised by a single campaign the two columns are equal."],
     ["Advertised SKU Units is 0 on Sponsored Brands / Display rows. Amazon attributes those units to the campaign, never to a SKU, so apportioning them by the spend weights would invent fractional units (a third of a sale) and then divide spend by them in CPC. Only Sponsored Products units — which are genuinely per-SKU in the export — are counted."],
-    ["ACOS / TACOS RULES (CEO-approved, 9 Dec 2026 — the same shared rule set as every other B-ARM report). Spend is ALWAYS ad spend EXCLUDING GST (the 'Spend (ex-GST)' column); Spend+Tax and CPC are shown for reference only and are not used in any ratio."],
-    ["ACOS = Spend ÷ Ad Sales when Ad Sales > 0 (Actual). Ad Sales 0 but Spend > 0: Estimated ACOS = Spend ÷ Selling Price (the row's Price column). Price 0 or missing, or Spend and Ad Sales both 0: N/A. Never Spend ÷ 1."],
-    ["ACOS basis legend: a plain percentage is ACTUAL (Spend ÷ real Ad Sales). A percentage followed by '(Est.)' (shown in italics) is an ESTIMATE = Spend ÷ Selling Price, because no ad revenue was recorded for that row. 'N/A' = no ratio can be computed honestly (no spend, or no ad sales and no price). TACOS is never estimated."],
-    ["TACOS = the SKU's Spend (all its campaigns, ex-GST) ÷ the SKU's Total Sales in the window; N/A when Total Sales is 0. On the Analysis report the TACOS value therefore repeats on every campaign row of a SKU — the TACOS sheet shows the SKU-level Spend (ex-GST) and Total Sales it is computed from."],
-    ["GRAND TOTAL / Key Insights ratios: Overall ACOS = Σ Spend ÷ Σ Ad Sales; Overall TACOS = Σ Spend ÷ Σ Total Sales — from summed figures, never an average of row percentages and never a price estimate. Unmapped SB/SD spend is included in Σ Spend (it is real spend) while its sales are not attributed (see below), so it is visible on the GRAND TOTAL rather than hidden."],
+    ["ACOS / TACOS RULES (user spec 9 Dec 2026 — the same shared rule set as every other B-ARM report). Spend is ALWAYS ad spend WITHOUT GST (the 'Spend (ex-GST)' / 'Ad Spend without GST' column); Spend+Tax (with GST) is used only for CPC and display. Every ACOS / TACOS cell is a plain number formatted as a percentage."],
+    ["ACOS = Spend ÷ Ad Sales. Ad Sales = the actual ad revenue Amazon reports; when a row has none, Ad Sales = Ad Orders (Advertised SKU Units) × Selling Price (the row's Price column). Ad orders 0 but Spend > 0: ACOS = Spend ÷ Selling Price (one sale) — that price is used for the ratio only and is NOT added to any Ad Sales figure or total. No spend: 0%."],
+    ["TACOS = Spend ÷ Total Sales. Total Sales = the actual order revenue; when a SKU has none, Order Quantity × Selling Price; orders 0 but Spend > 0: Spend ÷ Selling Price (ratio only, never added to Total Sales or totals). No spend: 0%. A ratio that needs a price when the SKU has no valid price is left BLANK (no price is invented) and the SKU is listed on the 'Calculation audit' sheet as a data issue — see the missing-price line below. How each ratio was obtained (actual revenue, derived from orders × price, or the price fallback) is shown per SKU on the 'Calculation audit' sheet."],
+    ["TACOS is per SKU: the SKU's Spend (all its campaigns, without GST) ÷ the SKU's Total Sales in the window. On the Analysis report the TACOS value therefore repeats on every campaign row of a SKU — the 'ACOS & TACOS' sheet shows the SKU-level Spend and Total Sales it is computed from."],
+    ["GRAND TOTAL / platform total / Key Insights ratios: Overall ACOS = Σ Spend ÷ Σ Ad Sales; Overall TACOS = Σ Spend ÷ Σ Total Sales — from summed figures, never an average of row percentages. Σ Ad Sales = actual ad revenue + derived (ad orders × price) only, never a price fallback. Unmapped SB/SD spend is included in Σ Spend (it is real spend) while its sales are not attributed (see below), so it is visible on the totals rather than hidden."],
     ["Ad Sales source: Sponsored Products = Amazon's '7 Day Total Sales' (sales_7d) per campaign x advertised SKU x day, from the SP Advertised Product upload. Sponsored Brands = the campaign's 'Sales'; Sponsored Display = the campaign's '14 Day Total Sales' (the only sales column Amazon's SD export has). SB/SD carry no SKU, so each campaign-day's Sales is split to SKUs with EXACTLY the same Campaign → SKU share used for that campaign-day's spend (the seller's own mapping on the Upload page — not a new allocation); the per-SKU slices add back up to the campaign's reported sales. An UNMAPPED campaign's spend stays in the Unmapped row and NO sales are attributed to any SKU for it" + (winAMap.unmappedAdSales > 0 ? ` (₹${winAMap.unmappedAdSales.toFixed(2)} of SB/SD sales in the 30-day window belong to unmapped campaigns and are therefore not in any SKU's Ad Sales).` : " (no unmapped SB/SD sales in the 30-day window).")],
-    [`Total Sales source: Σ item-price of the SKU's counted order lines in the window — the SAME lines as Orders (cancelled lines and non-standard order IDs excluded, statuses refreshed as described below). Amazon's item-price is the line total for the quantity, tax-inclusive. GROSS: returns are NOT deducted. ${unpricedOrderLines30.lines ? `⚠ ${unpricedOrderLines30.lines} counted 30-day order line(s) (${unpricedOrderLines30.units} unit(s)) carry no item-price (Amazon leaves it blank while an order is Pending); they count in Orders but add ₹0 to Total Sales — no revenue is invented for them, so Total Sales (and so TACOS) is understated by those lines.` : "Every counted 30-day order line has an item-price."}`],
+    [`Total Sales source (GROSS — returns are NOT deducted): Σ item-price of the SKU's counted order lines in the window — the SAME lines as Orders (cancelled lines and non-standard order IDs excluded, statuses refreshed as described below). Amazon's item-price is the line total for the quantity, tax-inclusive. A counted line with a blank item-price (Amazon leaves it blank while an order is Pending) is valued at quantity × the SKU's Selling Price (the Price column). ${winAMap.pricedFromSkuPrice.lines ? `30 days: ${winAMap.pricedFromSkuPrice.lines} such line(s), ${winAMap.pricedFromSkuPrice.units} unit(s), ₹${r2(winAMap.pricedFromSkuPrice.value).toLocaleString("en-IN")} of Total Sales derived this way (7 days: ${winBMap.pricedFromSkuPrice.lines} line(s), ₹${r2(winBMap.pricedFromSkuPrice.value).toLocaleString("en-IN")}).` : "30 days: every counted order line has an item-price, so nothing was derived."}${winAMap.unpricedNoPrice.lines ? ` ⚠ ${winAMap.unpricedNoPrice.lines} blank-price line(s) (${winAMap.unpricedNoPrice.units} unit(s)) belong to SKU(s) with no Selling Price on file (${[...winAMap.unpricedNoPrice.skus].join(", ")}), so they add ₹0 to Total Sales — a data issue, no price is invented.` : ""} Net Sales = Total Sales (gross) − returned units × Selling Price; shown separately on the Analysis report, the 'ACOS & TACOS' sheet and both totals.`],
     ["AD DATA SOURCE (9 Dec 2026, same as the Daily Ad Spend report): per day, the daily combined \"Last 7 days\" upload (barm_daily_am_ads) with the SB/SD campaign cards; a day the daily upload lacks uses the SP/SB/SD Upload-page cards. " +
       `Days from the daily upload: ${adSource.dailyDays.filter((d) => d >= win30.start).length}; days from the cards: ${adSource.cardDays.length}${adSource.cardDays.length ? ` (${adSource.cardDays.map(dotDate).join(", ")})` : ""}. ` +
       (adSource.duplicates ? `${adSource.duplicates} exact duplicate daily-upload line(s) (₹${(Math.round(adSource.duplicateSpend * 100) / 100)} spend) were counted once.` : "No duplicate daily-upload lines in the window.")],
     ...(adMissing30.length ? [[`⚠ AD DATA INCOMPLETE: no Amazon ad rows for ${adMissing30.length} day(s) of the 30-day window (${adMissing30.map(dotDate).join(", ")})${adMissing7.length ? `, ${adMissing7.length} of them in the 7-day window` : ""}. Spend and Ad Sales for those days are missing while Orders and Total Sales are counted, so ACOS/TACOS for the affected window are not complete — the GRAND TOTAL rows and the email say so.`]] : []),
-    ["Final = Orders - Returns. CPC (Analysis report, display only) = Spend+Tax / Advertised SKU Units."],
-    ["TACOS sheet is keyed PER SKU (not per campaign x SKU): it measures a SKU's whole ad cost against its whole sales, so splitting it by campaign would divide one campaign's spend by the SKU's total sales. Its CPC (display only) is a DIFFERENT metric from the Analysis report's: here CPC = Spend+Tax / Final orders (cost per net order), matching the seller's original workbook. ACOS and TACOS cells hold values, not Excel formulas, so the stored value and a formula can never disagree; Final and CPC keep their live formulas."],
-["Returns follow the Seller Returns Rule (historicalReturnsRules.ts): per SKU, if it has any AM (merchant-fulfilled) return in the window, only its AM returns count; otherwise its FBA + SellerFlex returns count. Every return type is included (courier RTO / undeliverable too). This differs from the Weekly Sales Report, which adds AM + FBA + SellerFlex for every SKU. Each SellerFlex return is counted once, at its latest upload, and not at all when its latest status says the item never came back (cancelled pick-up, abandoned, stopped by Amazon). An order line never counts more returned units than were ordered (ordered quantity from the AM return row or the 30-day orders; a line whose ordered quantity is not in this data is not capped). Raw rows are on the 'AM returns', 'FBA returns' and 'SF returns' sheets."],
+    ["Final = Orders - Returns. CPC = Spend with GST ÷ Ad Orders (Advertised SKU Units); Spend with GST when there are no ad orders — the same rule on the Analysis report, the 'ACOS & TACOS' sheet and both total rows."],
+    [`'ACOS & TACOS' sheet (renamed from 'TACOS'): keyed PER SKU (not per campaign x SKU) — a 'Last 30 days' block then a 'Last 7 days' block, columns SKU, ASIN, Product Name, Selling Price, Ad Spend without GST, Ad Spend with GST, Ad Orders, Ad Sales, Total Orders, Returns, Final Orders, Total Sales (gross), Net Sales, CPC, ACOS, TACOS. Ad Orders = Advertised SKU Units (as on the Analysis report: Sponsored Products units; SB/SD units are campaign-level and are not apportioned). Ad Sales = actual + derived (ad orders × price) of the SKU's campaign rows. A SKU is listed when it has spend, ad orders, ad sales, orders or returns in the 30-day window. Each block ends with a PLATFORM TOTAL row (Σ of the rows; ratios Σ ÷ Σ). SB/SD spend with no Campaign → SKU mapping is shown as its own '⚠ Unmapped SB/SD campaigns' row${atSheet.unmappedRows.length ? "" : " (none in this window)"}, so each block's Σ Spend and Σ Ad Sales equal the Analysis report GRAND TOTAL. Net Sales = Total Sales (gross) − returned units × Selling Price. ACOS and TACOS cells hold values, not Excel formulas; Final and CPC keep their live formulas.`],
+["Returns (all channels, 9 Dec 2026 — the same rule as the Weekly Sales Report): per SKU, AM (merchant-fulfilled) + FBA + SellerFlex returns, every distinct return counted once. Every return type is included (courier RTO / undeliverable too). Each SellerFlex return is counted once, at its latest upload, and not at all when its latest status says the item never came back (cancelled pick-up, abandoned, stopped by Amazon). An order line never counts more returned units than were ordered (ordered quantity from the AM return row or the 30-day orders; a line whose ordered quantity is not in this data is not capped) — which also stops one returned unit reported by two sources counting twice. Raw rows are on the 'AM returns', 'FBA returns' and 'SF returns' sheets."],
     [
       winAMap.cappedReturns.length
         ? `Returns capped at ordered quantity (30 days): ${winAMap.cappedReturns.map((c) => `${c.sku} ${c.orderId} returned ${c.returned}, ordered ${c.ordered}`).join("; ")}.`
@@ -2030,9 +2077,9 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     [
       hasUploadedPrice
         ? "FBA/MFN channel comes from the uploaded Price (All Listings) report."
-        : "⚠ NO Price (All Listings) report uploaded — FBA/MFN channel is unknown, and a SKU with no priced sale in the window has Price 0, so an ACOS that would need the Spend ÷ Price estimate reads N/A. Upload the Price report and regenerate. (Nothing is substituted from the live catalog.)",
+        : "⚠ NO Price (All Listings) report uploaded — FBA/MFN channel is unknown, and a SKU with no priced sale in the window has no Selling Price, so a ratio that needs the price fallback is left blank (see the missing-price line). Upload the Price report and regenerate. (Nothing is substituted from the live catalog.)",
     ],
-    [`Price basis: the median actual unit sale price (item-price / quantity) over the SKU's counted 30-day order lines (not cancelled, standard order id; an even count takes the upper middle value) — ${priceBasisCount.sale} of this report's SKU(s). A SKU with no priced sale uses the uploaded listing price, which is MRP-level — ${priceBasisCount.listing} SKU(s). Neither available: Price 0, so an ACOS with no ad sales reads N/A instead of an estimate — ${priceBasisCount.none} SKU(s). The same Price is used for both windows. Price is used ONLY for the Estimated ACOS; Actual ACOS and TACOS use real ₹ revenue.`],
+    [`Price basis: the median actual unit sale price (item-price / quantity) over the SKU's counted 30-day order lines (not cancelled, standard order id; an even count takes the upper middle value) — ${priceBasisCount.sale} of this report's SKU(s). A SKU with no priced sale uses the uploaded listing price, which is MRP-level — ${priceBasisCount.listing} SKU(s). Neither available: no Selling Price, so a ratio that needs the price is left blank — ${priceBasisCount.none} SKU(s). The same Price is used for both windows. Price is used for: Ad Sales of rows with ad orders but no ad revenue, the Spend ÷ Price fallback, Total Sales of order lines with a blank item-price, and the value of returned units in Net Sales.`],
     [
       hasUploadedLedger
         ? (ledgerIsAfterWindow
@@ -2051,7 +2098,8 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     ["SF returns sheet: raw dump of the synced SellerFlex (self-fulfilled) returns for the 30-day window — every stored copy, since the MIS table keeps one copy per re-upload. The Returns / Final / TACOS figures count each return once (per Customer Order ID + Shipment ID + mSKU), added to that SKU's AM and FBA returns (see the Returns rule above)."],
     ["'Orders, returns, adspend' sheet: 4 independent top-N lists side by side (Adspend by campaign x SKU, Adspend by SKU, Orders by SKU, Returns by SKU), each split into its own 30-day/7-day pair — a given row is NOT a joined record; the SKU in the Orders columns has no relation to whatever SKU appears in the Returns columns of that same row."],
     ["Key Insights sheet: State-wise analysis and recommendations are based on the 30-day window only."],
-    ["A delisted/discontinued SKU's leftover FBA stock no longer pulls it into the TACOS/FBA-status sheets on its own once the uploaded Price (All Listings) report marks it 'Inactive' AND it had no orders, returns or ad spend in the 30-day window — that combination was the source of SKUs appearing ONLY in this report and never in the order-driven Weekly Sales Report. A SKU with any real activity this window still appears regardless of listing status; an account without a Status column in its Price upload is unaffected (treated as unknown, not inactive)."],
+    ["A delisted/discontinued SKU's leftover FBA stock no longer pulls it into the FBA status sheet on its own once the uploaded Price (All Listings) report marks it 'Inactive' AND it had no orders, returns or ad spend in the 30-day window — that combination was the source of SKUs appearing ONLY in this report and never in the order-driven Weekly Sales Report. A SKU with any real activity this window still appears regardless of listing status; an account without a Status column in its Price upload is unaffected (treated as unknown, not inactive)."],
+    ["'Calculation audit' sheet (last tab): one row per SKU × window (and each platform total) with Selling Price, Spend (without GST), Ad Sales, Total Sales, ACOS and TACOS, and how each ratio was obtained — actual revenue, derived from orders × price, the Spend ÷ price fallback, no spend, or a data issue (no valid price / spend with no sales on file)."],
     ...(negativeFinalNote30 ? [[negativeFinalNote30]] : []),
     ...(negativeFinalNote7 ? [[negativeFinalNote7]] : []),
   ]);
@@ -2069,6 +2117,29 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   wsStatusChecks["!cols"] = [{ wch: 24 }, { wch: 26 }, { wch: 22 }, { wch: 9 }, { wch: 30 }, { wch: 18 }, { wch: 26 }];
   XLSX.utils.book_append_sheet(wb, wsStatusChecks, "Order status checks");
 
+  // ── "Calculation audit" — internal trail (acosTacosRules.auditAoa): per SKU × window, how ACOS and
+  // TACOS were obtained, so actual revenue, derived revenue and the price fallback can be told apart and
+  // a missing price shows as a data issue. Appended last so it stays the final tab.
+  const auditSheetAoa = auditAoa(atSheet.auditRows);
+  const wsAudit = XLSX.utils.aoa_to_sheet(auditSheetAoa);
+  for (let r = 1; r < auditSheetAoa.length; r++) {
+    for (const c of [8, 11]) {
+      const cell = wsAudit[XLSX.utils.encode_cell({ r, c })];
+      if (cell && typeof cell.v === "number") cell.z = PCT_FMT;
+    }
+    for (const c of [4, 5, 6, 7, 10, 13]) {
+      const cell = wsAudit[XLSX.utils.encode_cell({ r, c })];
+      if (cell && typeof cell.v === "number") cell.z = "#,##0.00";
+    }
+  }
+  for (let c = 0; c < auditSheetAoa[0].length; c++) {
+    const addr = XLSX.utils.encode_cell({ r: 0, c });
+    if (wsAudit[addr]) wsAudit[addr].s = { font: { bold: true, color: { rgb: "FFFFFF" } }, fill: { fgColor: { rgb: "374151" } }, alignment: { horizontal: "center", vertical: "center", wrapText: true } };
+  }
+  wsAudit["!cols"] = [{ wch: 9 }, { wch: 13 }, { wch: 26 }, { wch: 40 }, { wch: 11 }, { wch: 13 }, { wch: 13 }, { wch: 13 }, { wch: 9 }, { wch: 36 }, { wch: 13 }, { wch: 9 }, { wch: 36 }, { wch: 13 }];
+  wsAudit["!views"] = [{ state: "frozen", ySplit: 1 }];
+  XLSX.utils.book_append_sheet(wb, wsAudit, AUDIT_SHEET_NAME);
+
   // Tab order, to match the seller's own workbook. The sheets are built in
   // dependency order above (aggregates before the dumps they reconcile against),
   // so the final order is applied here instead: SheetNames is what the writer
@@ -2076,22 +2147,27 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   // Any sheet not listed keeps its build order at the end — that is how the two
   // extra analytical tabs (Key Insights, Notes) stay after the matched twelve.
   const SHEET_ORDER = [
-    "Analysis report", "TACOS", "Price", "FBA status", "Orders, returns, adspend",
+    "Analysis report", ACOS_TACOS_SHEET_NAME, "Price", "FBA status", "Orders, returns, adspend",
     "FBA returns", "AM returns", "SF returns", "AM orders", "Adspend",
     "Inventory ledger", "FBA inventory",
   ];
-  wb.SheetNames.sort((a, b) => {
-    const ia = SHEET_ORDER.indexOf(a), ib = SHEET_ORDER.indexOf(b);
-    return (ia < 0 ? SHEET_ORDER.length : ia) - (ib < 0 ? SHEET_ORDER.length : ib);
-  });
+  // The Calculation audit sheet always sorts after everything else.
+  const sheetRank = (name: string) => (name === AUDIT_SHEET_NAME ? SHEET_ORDER.length + 1 : SHEET_ORDER.indexOf(name) < 0 ? SHEET_ORDER.length : SHEET_ORDER.indexOf(name));
+  wb.SheetNames.sort((a, b) => sheetRank(a) - sheetRank(b));
 
   // Marketplace-prefixed so an Amazon and a Flipkart export of the same window
   // don't sit in Downloads as near-identical names (the Flipkart builder already
   // prefixes; this one used to be the odd one out).
   const filename = `Amazon_Historical_Analysis_Report_${win30.start}_to_${endDate}.xlsx`;
-  // Window totals for the email — the same figures as the Analysis report's GRAND TOTAL row.
-  const totalsJson = (t: GrandTotals): { spend: number; spendTax: number; adRevenue: number; totalRevenue: number; acos: RatioJson; tacos: RatioJson } => ({
+  // Window totals for the email — the same figures as the Analysis report GRAND TOTAL row (which the
+  // ACOS & TACOS sheet's platform total row reconciles to). adRevenue = Σ Ad Sales (actual + ad orders ×
+  // price); totalRevenue = gross Total Sales; netRevenue = gross − returned units × price.
+  const totalsJson = (t: GrandTotals): {
+    spend: number; spendTax: number; adRevenue: number; totalRevenue: number; netRevenue: number;
+    adOrders: number; orderUnits: number; returns: number; cpc: number; acos: RatioJson; tacos: RatioJson;
+  } => ({
     spend: r2(t.spend), spendTax: r2(t.spendTax), adRevenue: r2(t.adRevenue), totalRevenue: r2(t.totalRevenue),
+    netRevenue: r2(t.netRevenue), adOrders: t.advUnits, orderUnits: t.orderUnits, returns: t.returns, cpc: r2(t.cpc),
     acos: ratioJson(t.acos), tacos: ratioJson(t.tacos),
   });
   return {
@@ -2108,6 +2184,13 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     topWorstAcos,
     totals30: { ...totalsJson(grand30), adMissingDays: adMissing30 },
     totals7: { ...totalsJson(grand7), adMissingDays: adMissing7 },
+    // Data-availability lines for the mail (the same READ THIS FIRST text as the Notes sheet; never
+    // estimate or not-available labels). Empty when every source reaches the end date.
+    dataWarnings: [...ordersCoverageWarnings, ...(staleDataNote ? [staleDataNote] : []), ...returnCoverageWarnings],
+    /** SKUs with a blank ACOS / TACOS for lack of a valid selling price (listed on the Calculation audit sheet). */
+    missingPriceSkus,
+    /** Blank-price order lines valued at quantity × the SKU's selling price (30-day window). */
+    derivedSalesLines30: { lines: winAMap.pricedFromSkuPrice.lines, units: winAMap.pricedFromSkuPrice.units, value: r2(winAMap.pricedFromSkuPrice.value) },
     adSource: { dailyDays: adSource.dailyDays.length, cardDays: adSource.cardDays, duplicates: adSource.duplicates, duplicateSpend: (Math.round(adSource.duplicateSpend * 100) / 100), conflicts: adSource.conflicts },
   };
 }
@@ -2136,6 +2219,9 @@ export function slimHistoricalWorkbookForEmail(wb: XLSX.WorkBook): XLSX.WorkBook
   ]);
   about["!cols"] = [{ wch: 110 }];
   XLSX.utils.book_append_sheet(slim, about, "About this copy");
+  // The Calculation audit sheet stays the last tab in the emailed copy too.
+  const ai = slim.SheetNames.indexOf(AUDIT_SHEET_NAME);
+  if (ai >= 0) slim.SheetNames.push(...slim.SheetNames.splice(ai, 1));
   return slim;
 }
 

@@ -197,6 +197,43 @@ test("a campaign-day on either card table blocks the SKU-less row, whatever its 
   assert.deepEqual(sdRows.map((r) => r.spend), [11]);
 });
 
+test("SB/SD campaign-day in both card and daily upload: the LATER created_at wins (9 Dec 2026, Chewy Tube 2 Dec)", () => {
+  const card = [{ report_date: "2026-12-02", campaign_name: "Chewy Tube - Brand ad", spend: 127.04, sales: 682.86, created_at: "2026-12-04T05:58:00Z", raw: { Date: "Dec 2, 2026" } }];
+  const dailySkuLess = [
+    { report_date: "2026-12-02", campaign_name: "Chewy Tube - Brand ad", sku: "", spend: 182.44, sales_7d: 455.24, created_at: "2026-12-09T03:52:00Z", raw: { "Ad Type": "SB" } },
+  ];
+  const newer = dailyAmAdsReportRows(dailySkuLess, card, []);
+  assert.equal(newer.sbRows.length, 1);
+  assert.equal(newer.sbRows[0].raw.source, SKU_LESS_SOURCE);
+  assert.equal(newer.sbRows[0].spend, 182.44);
+  assert.equal(newer.sbRows[0].sales, 455.24);
+  assert.equal(newer.sbRows[0].created_at, "2026-12-09T03:52:00.000Z");
+  // card re-uploaded after the daily upload: the card wins
+  const cardLater = dailyAmAdsReportRows(dailySkuLess, [{ ...card[0], created_at: "2026-12-09T04:00:00Z" }], []);
+  assert.deepEqual(cardLater.sbRows.map((r) => [r.spend, r.sales]), [[127.04, 682.86]]);
+  // same instant, or a copy with no created_at: the card stays (earlier rule)
+  assert.deepEqual(dailyAmAdsReportRows(dailySkuLess, [{ ...card[0], created_at: "2026-12-09T03:52:00Z" }], []).sbRows.map((r) => r.spend), [127.04]);
+  assert.deepEqual(dailyAmAdsReportRows(dailySkuLess, [{ ...card[0], created_at: undefined }], []).sbRows.map((r) => r.spend), [127.04]);
+  assert.deepEqual(dailyAmAdsReportRows([{ ...dailySkuLess[0], created_at: undefined }], card, []).sbRows.map((r) => r.spend), [127.04]);
+  // an SD card row of the same campaign-day is replaced too (type-agnostic key), and other card days stay
+  const mixed = dailyAmAdsReportRows(dailySkuLess, [{ report_date: "2026-12-03", campaign_name: "Chewy Tube - Brand ad", spend: 90, created_at: "2026-12-04T05:58:00Z", raw: {} }], card);
+  assert.deepEqual(mixed.sdRows, []);
+  assert.deepEqual(mixed.sbRows.map((r) => [r.report_date, r.spend]), [["2026-12-03", 90], ["2026-12-02", 182.44]]);
+});
+
+test("newer SKU-less copy replaces the card, but a per-SKU split of that campaign-day still wins", async () => {
+  const { amazonAdRowsForReports } = await import("./amazonAdSourceRules.ts");
+  const sbCard = [{ report_date: "2026-12-02", campaign_name: "B", spend: 100, sales: 500, created_at: "2026-12-04T00:00:00Z", raw: {} }];
+  const daily = [
+    { id: 1, report_date: "2026-12-02", campaign_name: "B", ad_group_name: "", sku: "", spend: 120, sales_7d: 300, created_at: "2026-12-09T00:00:00Z", raw: { "Ad Type": "SB" } },
+    { id: 2, report_date: "2026-12-02", campaign_name: "B", ad_group_name: "", sku: "S1", spend: 60, sales_7d: 0, created_at: "2026-12-09T00:00:00Z", raw: { "Ad Type": "SB" } },
+  ];
+  const r = amazonAdRowsForReports([], sbCard, [], daily);
+  assert.deepEqual(r.sbRows.map((x) => x.spend), [120], "newer daily copy replaces the older card row");
+  const split = spCampaignDays(r.spRows);
+  assert.deepEqual(r.sbRows.filter((x) => !isSplitCoveredCampaignRow(x, split)), [], "split per SKU: the SB row is dropped as before");
+});
+
 test("daily fill: card days keep the card, days without SP card rows come from the daily upload", () => {
   const sp = [{ report_date: "2026-10-29", campaign_name: "SP1", advertised_sku: "S1", spend: 100, raw: { Date: "29 Oct" } }];
   const sb = [{ report_date: "2026-11-18", campaign_name: "Brand", spend: 70, raw: {} }];
@@ -266,4 +303,43 @@ test("amazonAdRowsForReports: daily upload per day, SP/SB/SD cards only for days
 test("missingDays lists the window days with no ad data", async () => {
   const { missingDays } = await import("./amazonAdSourceRules.ts");
   assert.deepEqual(missingDays("2026-12-01", "2026-12-04", ["2026-12-01", "2026-12-03"]), ["2026-12-02", "2026-12-04"]);
+});
+
+test("amazonSpendSheetRows: lists every line the totals count — SKU lines, SKU-less SB lines and SB/SD card rows — so Σ sheet = total", async () => {
+  const { amazonAdRowsForReports, amazonSpendSheetRows, dedupeDailyAmAdsRows, SPEND_SHEET_SOURCE } = await import("./amazonAdSourceRules.ts");
+  const daily = [
+    { id: 1, report_date: "2026-12-08", campaign_name: "SP1", ad_group_name: "g", sku: "S1", spend: 100, sales_7d: 400, created_at: "2026-12-09T03:00:00Z", raw: { "Ad Type": "SP", "Spend": 100 } },
+    // a split campaign-day: per-SKU line wins, the SB card row of that campaign-day is not counted
+    { id: 2, report_date: "2026-12-08", campaign_name: "Split", ad_group_name: "", sku: "S2", spend: 30, sales_7d: 0, created_at: "2026-12-09T03:00:00Z", raw: { "Ad Type": "SB" } },
+    // SKU-less Sponsored Brands lines (two lines, one with 0 spend but sales)
+    { id: 3, report_date: "2026-12-08", campaign_name: "Brand NoSku", ad_group_name: "a", sku: "", spend: 50, sales_7d: 200, created_at: "2026-12-09T03:00:00Z", raw: { "Ad Type": "SB" } },
+    { id: 4, report_date: "2026-12-08", campaign_name: "Brand NoSku", ad_group_name: "b", sku: "", spend: 0, sales_7d: 20, created_at: "2026-12-09T03:00:00Z", raw: { "Ad Type": "SB" } },
+    // no SKU and no campaign: in no total, so not listed
+    { id: 5, report_date: "2026-12-08", campaign_name: "", ad_group_name: "", sku: "", spend: 7, sales_7d: 0, raw: { "Ad Type": "SB" } },
+  ];
+  const sbCard = [
+    { report_date: "2026-12-08", campaign_name: "Split", spend: 31, sales: 90, created_at: "2026-12-08T00:00:00Z", raw: { Date: "x" } },
+    { report_date: "2026-12-08", campaign_name: "Card Only", spend: 12, sales: 60, created_at: "2026-12-08T00:00:00Z", raw: { Date: "x", "Campaign Name": "Card Only" } },
+  ];
+  const sdCard = [{ report_date: "2026-12-07", campaign_name: "Display", spend: 9, sales_14d: 0, raw: { Date: "y" } }];
+  const src = amazonAdRowsForReports([], sbCard, sdCard, daily);
+  const split = spCampaignDays(src.spRows);
+  const counted = (r: Record<string, unknown>) => !isSplitCoveredCampaignRow(r, split);
+  const sheet = amazonSpendSheetRows(src.spRows, src.sbRows, src.sdRows, counted, dedupeDailyAmAdsRows(daily).rows);
+  const totalSpend = src.spRows.reduce((t, r) => t + r.spend, 0) + [...src.sbRows, ...src.sdRows].filter(counted).reduce((t, r) => t + r.spend, 0);
+  assert.equal(sheet.spend, totalSpend);
+  assert.equal(sheet.spend, 100 + 30 + 50 + 12 + 9);
+  assert.equal(sheet.sales, 400 + 0 + 220 + 60 + 0);
+  assert.deepEqual(sheet.rows.map((r) => [r.raw.Source, r.raw.Campaign, r.raw["Spend (counted)"]]), [
+    [SPEND_SHEET_SOURCE.daily, "SP1", 100],
+    [SPEND_SHEET_SOURCE.daily, "Split", 30],
+    [SPEND_SHEET_SOURCE.sbCard, "Card Only", 12],
+    [SPEND_SHEET_SOURCE.daily, "Brand NoSku", 50],
+    [SPEND_SHEET_SOURCE.daily, "Brand NoSku", 0],
+    [SPEND_SHEET_SOURCE.sdCard, "Display", 9],
+  ]);
+  // the uploaded columns ride along behind the leading columns
+  assert.equal(sheet.rows[0].raw["Ad Type"], "SP");
+  assert.equal(sheet.rows[2].raw["Campaign Name"], "Card Only");
+  assert.equal(sheet.rows[0].raw["Uploaded at"], "2026-12-09T03:00:00Z");
 });

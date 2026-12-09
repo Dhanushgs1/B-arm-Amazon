@@ -102,20 +102,17 @@ export function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: strin
   const money = (v: number) => currency + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(v || 0);
   // CPC is shown as a bare number in the manual mail (no currency symbol), unlike Spend/price.
   const num = (v: number) => new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(v || 0);
-  // null means adSpendReportExport.ts's acosCell hit the "ad spend with zero attributed sales"
-  // sentinel — a genuinely undefined ratio, not 0%. Rendered as a dash, not coerced to "0%" by
-  // the `v || 0` pattern the other formatters here use (that would misleadingly read as a great,
-  // zero-cost result instead of "no signal for this window").
-  const acosPct = (v: number | null) => (v == null ? "N/A" : `${(v * 100).toFixed(1)}%`);
+  // Ratios as the workbook shows them (shared ratioText rule, 9 Dec 2026): 2 decimals, "—" only when the
+  // ratio can't be computed (spend with no sales and no valid price — a blank cell in the Excel). Never
+  // coerced to "0%" by the `v || 0` pattern the other formatters use; no spend arrives as 0 already.
+  const acosPct = (v: number | null | undefined) => (v == null ? "—" : `${(v * 100).toFixed(2)}%`);
   // Same thresholds as the Daily Digest's ACOS badge — colours ACOS so a problem product
   // is scannable without reading every number. No colour for the undefined/null case.
   const acosClass = (v: number | null) => (v == null ? "aspd-lo" : v > 0.5 ? "aspd-hi" : v > 0.25 ? "aspd-mid" : "aspd-lo");
-  // ACOS / TACOS cells — shared rule (src/lib/acosTacosRules.ts, 9 Dec 2026): the % for Actual, the %
-  // + "(Est.)" for Estimated, "N/A" when there is nothing real to divide by. Never Spend ÷ 1. The values
-  // and their basis come from the saved summary, i.e. the same figures as the attached Excel.
-  // deno-lint-ignore no-explicit-any
-  const ratioHtml = (v: number | null | undefined, basis: string | undefined) =>
-    v == null ? "N/A" : `${acosPct(v)}${basis === "Estimated" ? " (Est.)" : ""}`;
+  // ACOS / TACOS cells — shared rule (src/lib/acosTacosRules.ts, 9 Dec 2026): the number only, the same
+  // figure as the attached Excel (from the same saved summary). The basis stays on the Excel's internal
+  // Calculation audit sheet; it is not shown here.
+  const ratioHtml = (v: number | null | undefined, _basis?: string) => acosPct(v);
   // deno-lint-ignore no-explicit-any
   const acosTd = (b: any, first = false) =>
     `<td class="aspd-td ${b?.acos == null ? "" : acosClass(b.acos)}${first ? " aspd-div" : ""}">${ratioHtml(b?.acos, b?.acosBasis)}</td>`;
@@ -128,8 +125,8 @@ export function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: strin
   const META_COLOR = "#0E7490";
   const GOOGLE_COLOR = "#34A853";
   const tdDiv = 'class="aspd-td aspd-div"';
-  // Price "N/A" when no Selling Price is on file. (No Sell price column since 7 Dec 2026, user's request.)
-  const priceText = (v: number | null | undefined) => (v ? money(v) : "N/A");
+  // Price "—" when no Selling Price is on file (blank in the Excel). (No Sell price column since 7 Dec 2026.)
+  const priceText = (v: number | null | undefined) => (v ? money(v) : "—");
   const adOrdersText = (v: number | null | undefined) => (v == null ? "-" : String(v));
 
   // Every cell below carries a class instead of a repeated inline style attribute — with
@@ -163,14 +160,14 @@ export function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: strin
   const socialProducts = socialMedia ? (socialMedia.products?.length ? socialMedia.products : [socialMedia]) : [];
   const socialSpan = socialProducts.length > 1 ? ` rowspan="${socialProducts.length}"` : "";
   // Meta channel ACOS (Spend ÷ Shopify sales from a Meta ad click — see SocialMediaEmailSummary),
-  // one cell on the first row spanning the products; "N/A" when unverified. A summary without the
+  // one cell on the first row spanning the products; "—" when uncomputable. A summary without the
   // field (built before Meta ACOS existed) renders "-" on every row, exactly as before.
   const metaAcosKnown = socialMedia != null && socialMedia.dayAcos !== undefined;
   const metaAcosCell = (v: number | null | undefined, i: number) =>
     !metaAcosKnown
       ? `<td ${td}>-</td>`
       : i === 0
-        ? `<td class="aspd-td ${acosClass(v ?? null)}"${socialSpan}>${v == null ? "N/A" : acosPct(v)}</td>`
+        ? `<td class="aspd-td ${acosClass(v ?? null)}"${socialSpan}>${acosPct(v)}</td>`
         : "";
   // Per-product Meta figures (24 Nov 2026, seller's request) — only when the report carries them
   // (productBreakdown, see SocialMediaEmailSummary): each product row gets its own Orders and ACOS
@@ -178,24 +175,24 @@ export function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: strin
   // Same columns as before; a report saved without productBreakdown renders exactly as before.
   const metaPerProduct = socialMedia?.productBreakdown === true;
   const subLine = (text: string) => `<br><span style="font-size:11px;font-weight:600;color:#4b5563;">${text}</span>`;
-  const metaOrdersCell = (orders: number, sales: number | null | undefined) =>
-    `<td ${td}>${!metaPerProduct ? "-" : sales == null ? "N/A" : orders}</td>`;
+  // Orders / Sales with none on file read 0 (as in the Excel).
+  const metaOrdersCell = (orders: number | null | undefined, _sales?: number | null) =>
+    `<td ${td}>${!metaPerProduct ? "-" : orders ?? 0}</td>`;
   const metaProductAcosCell = (v: number | null | undefined, sales: number | null | undefined) =>
-    `<td class="aspd-td ${acosClass(v ?? null)}">${v == null ? "N/A" : acosPct(v)}${subLine(`Sales ${sales == null ? "N/A" : money(sales)}`)}</td>`;
+    `<td class="aspd-td ${acosClass(v ?? null)}">${acosPct(v)}${subLine(`Sales ${money(sales ?? 0)}`)}</td>`;
   // v3 (25 Nov 2026, seller's request): Product -> Ad name layout inside the same Social Media block,
   // same 16 columns. Per product: a heading row, one row per Meta ad, a product total row; then one
   // grand total row. ACOS = spend ÷ attributed sales (each total from its own summed spend and sales,
-  // never an average of ad ACOS), "N/A" when sales are unavailable/unverified; "Sales ₹X" rides under
+  // never an average of ad ACOS), "—" when uncomputable; "Sales ₹X" rides under
   // the ACOS (no Sales column in this table). Only for summaries that carry adBreakdown — anything
   // older renders exactly as before. Rows are written without indentation to stay under Gmail's clip.
   // ad/product/grand-total sales sub-line label: "Meta-reported" when the summary uses Meta's own purchase value
   const metaAdSalesLabel = socialMedia?.adSalesSource === "meta_reported" ? "Meta-reported" : "Sales";
   const metaAdLayout = socialMedia?.adBreakdown === true && socialProducts.every((p) => Array.isArray(p.ads) && p.total);
   // deno-lint-ignore no-explicit-any
-  // No-sales ACOS (Spend ÷ 1) arrives as spend ÷ 100 since 27 Nov 2026, so it shows like any ACOS: ₹315.59 -> "316%".
-  const adAcosText = (b: any) => (b.acos == null ? "N/A" : acosPct(b.acos));
+  const adAcosText = (b: any) => acosPct(b.acos);
   // deno-lint-ignore no-explicit-any
-  const adCells = (b: any, first: boolean) => `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>${b.orders == null ? "N/A" : b.orders}</td><td ${td}>${b.orders == null ? "N/A" : b.orders}</td><td ${td}>-</td><td class="aspd-td ${b.acos == null ? "" : acosClass(b.acos)}"${b.acos == null ? ' style="color:#6b7280;font-weight:700;"' : ""}>${adAcosText(b)}${subLine(`${metaAdSalesLabel} ${b.sales == null ? "N/A" : money(b.sales)}`)}</td><td ${td}>-</td>`;
+  const adCells = (b: any, first: boolean) => `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>${b.orders ?? 0}</td><td ${td}>${b.orders ?? 0}</td><td ${td}>-</td><td class="aspd-td ${b.acos == null ? "" : acosClass(b.acos)}"${b.acos == null ? ' style="color:#6b7280;font-weight:700;"' : ""}>${adAcosText(b)}${subLine(`${metaAdSalesLabel} ${money(b.sales ?? 0)}`)}</td><td ${td}>-</td>`;
   // deno-lint-ignore no-explicit-any
   const adRow = (label: string, w: { day: any; range: any }, price: string, strong: boolean) =>
     `<tr${strong ? ' style="font-weight:800;background:#f9fafb;"' : ""}><td ${tdName}>${label}</td><td ${td}>${price}</td>${adCells(w.day, false)}${adCells(w.range, true)}</tr>`;
@@ -316,21 +313,22 @@ export function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: strin
           <p style="margin:0 0 6px;font-size:13px;font-weight:700;color:#111;">Overall ACOS &amp; TACOS (ad spend without GST; Σ spend ÷ Σ revenue)</p>
           <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-size:12px;">
             <thead><tr>
-              <th ${td}>Platform</th><th ${td}>Window</th><th ${td}>Ad spend</th><th ${td}>Ad revenue</th><th ${td}>Total sales</th><th ${td}>ACOS</th><th ${td}>TACOS</th>
+              <th ${td}>Platform</th><th ${td}>Window</th><th ${td}>Ad spend</th><th ${td}>Ad Sales</th><th ${td}>Total sales</th><th ${td}>ACOS</th><th ${td}>TACOS</th>
             </tr></thead>
             <tbody>${overallPlatforms.map((p: any) => ([["day", "Day"], ["range", "Range"]] as const).map(([w, label]) => {
               const o = p.overall[w];
-              const adRev = o.adRevenue > 0 ? money(o.adRevenue) : o.estimatedAdRevenue > 0 ? `${money(o.estimatedAdRevenue)} (Est.)` : money(0);
+              // Ad Sales = actual + ad orders × price (the Excel's "Ad Sales (total)" column).
+              const adRev = money((o.adRevenue || 0) + (o.derivedAdRevenue ?? o.estimatedAdRevenue ?? 0));
               return `<tr><td ${td}>${p.platform}</td><td ${td}>${label}</td><td ${td}>${money(o.spend)}</td><td ${td}>${adRev}</td><td ${td}>${money(o.totalSales)}</td><td ${td}>${ratioHtml(o.acos?.value, o.acos?.basis)}</td><td ${td}>${ratioHtml(o.tacos?.value, o.tacos?.basis)}</td></tr>`;
             }).join("")).join("")}</tbody>
           </table>
-          <p style="margin:6px 0 0;color:#6b7280;font-size:11px;">ACOS = Spend ÷ actual ad revenue. (Est.) = no actual ad revenue — Spend ÷ Selling Price (Meesho: ÷ Orders by ad × price). N/A = nothing real to divide by. TACOS = Spend ÷ total sales.</p>
+          <p style="margin:6px 0 0;color:#6b7280;font-size:11px;">ACOS = Σ Spend ÷ Σ Ad Sales (actual ad revenue; ad orders × price where there is none, e.g. Meesho). TACOS = Σ Spend ÷ Σ total sales. No spend = 0%; — = spend with no sales on file.</p>
         </td></tr>` : "";
 
   const platformRows = platforms.map((p) => {
     const products = p.topProducts.length
       ? p.topProducts
-      : [{ name: "(no ad spend in range)", price: 0, sellPrice: null, day: { spend: 0, spendTax: 0, orders: 0, cpc: 0, acos: null, tacos: null, adOrders: null }, range: { spend: 0, spendTax: 0, orders: 0, cpc: 0, acos: null, tacos: null, adOrders: null } }];
+      : [{ name: "(no ad spend in range)", price: 0, sellPrice: null, day: { spend: 0, spendTax: 0, orders: 0, cpc: 0, acos: 0, tacos: 0, adOrders: null }, range: { spend: 0, spendTax: 0, orders: 0, cpc: 0, acos: 0, tacos: 0, adOrders: null } }];
     const n = products.length;
     // deno-lint-ignore no-explicit-any
     return products.map((prod: any, i: number) => `
@@ -525,7 +523,7 @@ export function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: strin
           <p style="margin:16px 0 0;color:#9ca3af;font-size:11px;line-height:1.6;">
             ${data.productCount || 0} advertised products across platforms${data.lowSpendCampaignCount ? ` &#183; ${data.lowSpendCampaignCount} low-spend campaigns flagged` : ""}.
             Full per-product breakdown, Ad Status Report, Action Sheet and Low Spend Campaigns are in the attached workbook.<br/>
-            ACOS = ad spend (without tax) &#247; actual ad revenue. (Est.) = no actual ad revenue: spend &#247; selling price (Meesho: &#247; Orders by ad &#215; price). N/A = nothing real to divide by. TACOS = ad spend (without tax) &#247; total sales of every order. Totals are &#931; spend &#247; &#931; revenue.
+            ACOS = ad spend (without tax) &#247; ad sales: actual ad revenue; with none, ad orders &#215; selling price (Meesho: Orders by ad &#215; price); with no ad orders, spend &#247; selling price. No spend = 0%; &#8212; = no valid selling price on file (blank in the workbook). TACOS = ad spend (without tax) &#247; total sales of every order. CPC = ad spend (with tax) &#247; ad orders (ad spend with tax when there are none). Totals are &#931; spend &#247; &#931; sales.
           </p>
         </td></tr>
         <tr><td align="center" style="padding-top:24px;">

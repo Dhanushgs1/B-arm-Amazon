@@ -11,6 +11,7 @@ import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/p
 import { returnsOnlyPrice, returnUnitValue, periodFigures, orderLineGross } from "@/lib/amazonReturnRules";
 import { erpFeedLagWarning, expectedErpThrough } from "@/lib/erpFeedRules";
 import { istToday } from "@/lib/amazonOrderTimeRules";
+import { weeklyReturnsBySkuPeriod, type WeeklyReturnRow } from "@/lib/weeklyReturnsRules";
 
 // Per-SKU, per-period Amazon sales figures from the app's synced MIS tables (orders, AM/FBA/
 // SellerFlex returns) — never live SellerMate. Shared by the Weekly Sales Report (two periods:
@@ -161,13 +162,8 @@ export async function loadAmazonSkuPeriodData(opts: {
   // days than the one it's compared against, and every Growth % reads
   // catastrophically negative for no reason other than missing data — see
   // the identical check in flipkartWeeklySalesExport.ts, which this mirrors.
-  // fetchMisAmazonOrders already adds the verified daily-upload orders the ERP feed is missing
-  // (raw.source = "daily_upload"), so every Amazon report reads the same orders.
-  const filledByDay = new Map<string, number>();
-  orderRows.forEach((r) => {
-    if ((r.raw as Record<string, unknown> | undefined)?.source !== "daily_upload" || !r.purchase_date) return;
-    filledByDay.set(r.purchase_date, (filledByDay.get(r.purchase_date) || 0) + 1);
-  });
+  // fetchMisAmazonOrders adds verified daily-upload orders the ERP feed is missing (raw.source =
+  // "daily_upload") — except with erpOnly (Weekly / Historical), which read the ERP feed only.
   const orderDates = orderRows.map((r) => r.purchase_date).filter((d): d is string => !!d).sort();
   const dataThrough = orderDates.length ? orderDates[orderDates.length - 1] : null;
   const staleDays = dataThrough
@@ -183,7 +179,7 @@ export async function loadAmazonSkuPeriodData(opts: {
       { label: "SellerFlex returns (amazon_seller_flex_return)", maxDate: coverage.sf_return?.maxDate ?? null, error: coverage.sf_return?.error },
     ],
     rangeEnd,
-    "All Returns and Customer Returns are understated for those days, so Total Orders and Total Sales are overstated.",
+    "All Returns and Customer Returns are understated for those days, so Total Orders and Net Sales are overstated.",
     fmtDot
   );
   {
@@ -192,9 +188,11 @@ export async function loadAmazonSkuPeriodData(opts: {
     const lag = rangeEnd >= expectedErpThrough(today) ? erpFeedLagWarning("amazon_orders", erpDays[erpDays.length - 1] ?? null, today) : null;
     if (lag) returnCoverageWarnings.push(lag);
   }
-  if (filledByDay.size) {
-    returnCoverageWarnings.push(
-      `ℹ ${[...filledByDay.values()].reduce((t, n) => t + n, 0)} order line(s) missing from the MIS (ERP) amazon_orders feed were taken from the verified daily "AM ord" upload (barm_daily_am_orders): ${[...filledByDay.entries()].sort().map(([d, n]) => `${fmtDot(d)} ${n}`).join(", ")}. An order already in the ERP feed is never added again; once the ERP feed receives these orders the upload copies stop counting.`
+  // ERP-only reports (Weekly): the selected range is never extended or changed, so say plainly when it
+  // runs past the ERP order data.
+  if (opts.erpOnly && staleDays > 0 && dataThrough) {
+    returnCoverageWarnings.unshift(
+      `⚠ Data availability: the ERP order table (amazon_orders) only reaches ${fmtDot(dataThrough)}, but the selected range runs to ${fmtDot(rangeEnd)}. The range is kept as selected — the last ${staleDays} day(s) have no ERP orders yet, so their orders and sales read 0 in this report.`
     );
   }
 
@@ -321,47 +319,54 @@ export async function loadAmazonSkuPeriodData(opts: {
   // showed as its raw SKU and could be filed under "Other", which the report hides (amazonReturnRules.ts).
   const returnNameBySku = new Map<string, string>();
   const amReturnsBySku = new Map<string, { order_amount?: unknown; order_quantity?: unknown }[]>();
+  // Returns (user decision 9 Dec 2026): AM + FBA + SellerFlex, every distinct return, each order line
+  // capped at its ordered quantity — the SAME sellerReturnsBySku the Historical 7/30 report uses
+  // (weeklyReturnsRules.ts), so Weekly and Historical return counts match for identical ranges.
+  // Customer Returns (genuine only) stays a separate column.
+  const returnLines: WeeklyReturnRow[] = [];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   amReturnRows.forEach((r: any) => {
     if (!r.merchant_sku || !r.return_request_date) return;
-    const pd = periodForDate(String(r.return_request_date).slice(0, 10));
-    if (!pd) return;
+    const day = String(r.return_request_date).slice(0, 10);
+    if (!periodForDate(day)) return;
     if (r.item_name && !returnNameBySku.has(r.merchant_sku)) returnNameBySku.set(r.merchant_sku, r.item_name);
     const list = amReturnsBySku.get(r.merchant_sku) || [];
     list.push(r);
     amReturnsBySku.set(r.merchant_sku, list);
-    const qty = r.return_quantity || 0;
-    const s = ensurePeriodStat(r.merchant_sku, pd.label);
-    s.allReturns += qty;
-    if (isGenuineAmReturn(r)) s.returns += qty;
+    returnLines.push({ day, source: "am", orderId: r.order_id || "", sku: r.merchant_sku, qty: r.return_quantity || 0, orderedQty: r.order_quantity || 0, genuine: isGenuineAmReturn(r) });
   });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   fbaReturnRows.forEach((r: any) => {
     if (!r.sku || !r.return_date) return;
-    // IST calendar day, same reasoning as the orders block above —
-    // return_date is a timestamptz, and slicing its raw UTC value put a
-    // late-evening-IST return on the wrong day relative to the Historical
-    // Analysis Report, which already bucketed FBA returns by IST.
-    const pd = periodForDate(istDateOnly(r.return_date));
-    if (!pd) return;
+    // IST calendar day, same reasoning as the orders block above (return_date is a timestamptz).
+    const day = istDateOnly(r.return_date);
+    if (!periodForDate(day)) return;
     if (r.product_name && !returnNameBySku.has(r.sku)) returnNameBySku.set(r.sku, r.product_name);
-    const qty = r.quantity || 0;
-    const s = ensurePeriodStat(r.sku, pd.label);
-    s.allReturns += qty;
-    if (isGenuineFbaReturn(r)) s.returns += qty;
+    returnLines.push({ day, source: "fba", orderId: r.order_id || "", sku: r.sku, qty: r.quantity || 0, genuine: isGenuineFbaReturn(r) });
   });
   // The MIS amazon_seller_flex_return table holds each return several times over (one copy per
   // re-upload), so each (order, shipment, mSKU) counts once — see dedupeSellerFlexReturns.
-  // pickup_date is already an IST calendar date.
+  // pickup_date is already an IST calendar date. SF's "Return Type" uses the AM returns' split.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   dedupeSellerFlexReturns(sfReturnRows as any[]).forEach((r: any) => {
-    const pd = periodForDate(r.pickup_date);
-    if (!pd) return;
-    const qty = r.units || 0;
-    const s = ensurePeriodStat(r.msku, pd.label);
-    s.allReturns += qty;
-    // SF's "Return Type" uses the same UNDELIVERED / CUSTOMER_RETURN split as AM returns.
-    if (isGenuineAmReturn(r)) s.returns += qty;
+    if (!r.msku || !r.pickup_date || !periodForDate(r.pickup_date)) return;
+    returnLines.push({ day: r.pickup_date, source: "sf", orderId: r.customer_order_id || "", sku: r.msku, qty: r.units || 0, genuine: isGenuineAmReturn(r) });
+  });
+  // Ordered quantity per order line (largest seen), from the fetched orders — as the Historical does;
+  // a return of an order placed before the range has no entry and is not capped.
+  const orderedByLine = new Map<string, number>();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  orderRows.forEach((r: any) => {
+    if (!r.amazon_order_id || !r.sku) return;
+    const k = `${r.amazon_order_id}|${r.sku}`;
+    orderedByLine.set(k, Math.max(orderedByLine.get(k) || 0, r.quantity || 0));
+  });
+  weeklyReturnsBySkuPeriod(returnLines, periods, orderedByLine).forEach((byPeriod, sku) => {
+    byPeriod.forEach((v, label) => {
+      const s = ensurePeriodStat(sku, label);
+      s.allReturns += v.allReturns;
+      s.returns += v.returns;
+    });
   });
 
   // ── Stock-on-hand (best-effort — only used for the Growth Summary's "Low stock" reason) ──

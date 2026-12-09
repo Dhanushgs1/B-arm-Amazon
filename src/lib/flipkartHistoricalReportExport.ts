@@ -11,8 +11,11 @@ import {
   realisedAspBySku,
   resolvePrice,
 } from "@/lib/flipkartEarnMoreRules";
-import { acos as acosRule, ratioCell, ratioText, extractEstimatedCells, applyEstimatedFormats, PCT_FMT, type Ratio } from "@/lib/acosTacosRules";
-import { flipkartWindowRatios, historicalTotals, worstAcos, type HistoricalTotals } from "@/lib/historicalReportRatios";
+import { acos as acosRule, ratioCell, ratioText, cpc as cpcRule, adSalesValue, PCT_FMT, type Ratio } from "@/lib/acosTacosRules";
+import { flipkartWindowRatios, historicalTotals, worstAcos } from "@/lib/historicalReportRatios";
+import {
+  ACOS_TACOS_SHEET_NAME, AUDIT_SHEET_NAME, buildAcosTacosAoa, acosTacosWorksheet, auditWorksheet, acosTacosNotes, type AcosTacosWindowTotals,
+} from "@/lib/historicalAcosTacosSheet";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, gstMultiplierFromTax } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 
@@ -48,11 +51,13 @@ import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/p
 //                                   come from fk_orders only — no daily-upload fill.
 //   Stock / listing price / status  barm_flipkart_listings snapshot
 //
-// ACOS / TACOS (CEO-approved rules, acosTacosRules.ts via historicalReportRatios.ts), spend ex-GST:
-//   ACOS  = Ad Spent ÷ FSN Total Revenue (Actual); no ad revenue but spend → Ad Spent ÷ Price
-//           (Estimated); no price, or nothing spent → N/A. Totals = Σ spend ÷ Σ ad revenue.
-//   TACOS = Ad Spent ÷ (Price × net units) — ALWAYS Estimated: no table holds Flipkart order
-//           revenue for recent windows (fk_orders has no prices; MIS / earn-more end earlier).
+// ACOS / TACOS (user rules 9 Dec 2026, acosTacosRules.ts via historicalReportRatios.ts), spend WITHOUT GST:
+//   ACOS  = Ad Spent ÷ Ad Sales; Ad Sales = FSN Total Revenue (actual), else ad units × price;
+//           spend but no ad units → Ad Spent ÷ Price; nothing spent → 0%; no valid price where one
+//           is needed → blank. Totals = Σ spend ÷ Σ ad sales.
+//   TACOS = Ad Spent ÷ Total Sales; Total Sales = Price × ordered units (GROSS, returns not
+//           deducted — fk_orders has no prices). Net Sales = Price × (Orders − Returns), shown
+//           separately. CPC = Spend with GST ÷ ad units (Spend with GST when there are none).
 //
 // Unlike Amazon, Flipkart's ad export IS per-SKU for every campaign type, so
 // there is no campaign -> SKU weighting step and no "unmapped campaign" bucket:
@@ -145,10 +150,9 @@ const emptyWindowAgg = (): WindowAgg => ({
   spendTax: 0, spend: 0, adUnits: 0, adRevenue: 0, totalUnits: 0, orderUnits: 0, returns: 0,
 });
 
-// CPC is display-only (Spend+Tax per ad unit). ACOS / TACOS never use it — they follow the
-// CEO-approved rules in acosTacosRules.ts via historicalReportRatios.ts (spend ex-GST).
+// CPC = Spend with GST ÷ ad units (Spend with GST when there are none) — acosTacosRules.cpc.
 function computeCpc(w: WindowAgg): number {
-  return w.adUnits > 0 ? w.spendTax / w.adUnits : w.spendTax;
+  return cpcRule(w.spendTax, w.adUnits);
 }
 
 interface SkuMeta {
@@ -164,9 +168,11 @@ interface SkuMeta {
   hasListing: boolean;
   fulfilment: string;
   category: string;
+  /** Flipkart FSN (from the order / returns report or listing); "" when none is on file. */
+  fsn: string;
 }
 const emptyMeta = (sku: string): SkuMeta => ({
-  sku, name: sku, campaignName: "", price: 0, mrp: 0, stock: 0, listingStatus: "", hasListing: false, fulfilment: "", category: "",
+  sku, name: sku, campaignName: "", price: 0, mrp: 0, stock: 0, listingStatus: "", hasListing: false, fulfilment: "", category: "", fsn: "",
 });
 
 // ── workbook builder ────────────────────────────────────────────────────────
@@ -287,6 +293,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     const m = ensureMeta(r.sku);
     if (r.product_title && m.name === m.sku) m.name = r.product_title;
     if (r.fulfilment_type && !m.fulfilment) m.fulfilment = r.fulfilment_type;
+    if (r.fsn && !m.fsn) m.fsn = String(r.fsn);
   });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   earnRows.forEach((r: any) => {
@@ -324,6 +331,12 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       m.mrp = num(listing.mrp);
       m.stock = num(listing.stock_count);
       m.listingStatus = listing.listing_status || "";
+      if (!m.fsn && (listing.fsn || listing.fsn_id)) m.fsn = String(listing.fsn || listing.fsn_id);
+    }
+    if (!m.fsn) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const ret = (returnsRows as any[]).find((r) => r.sku === sku && r.fsn);
+      if (ret) m.fsn = String(ret.fsn);
     }
     // 0 means no listed price and no realised ASP — kept as 0 here and printed as
     // PRICE_MISSING_LABEL wherever a ratio would otherwise be built on it.
@@ -525,18 +538,16 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   //
   //   * the 7-DAY block comes FIRST, then the 30-day one, and Stock sits up
   //     front as a lead column rather than in a trailing listing block.
-  //   * cpc / real time CPC (Spend+Tax per ad unit / per final order) stay as
-  //     display columns from their sheet, but ACOS and TACOS follow the
-  //     CEO-approved rules (9 Dec 2026): pre-tax Ad Spent ÷ Ad Sales (FSN Total
-  //     Revenue) for ACOS, Ad Spent ÷ Total Sales for TACOS. Their old "Real
-  //     Time ACOS" (real time CPC ÷ Price) is replaced by TACOS, and "Ad Sales" /
-  //     "Total Sales (Est.)" columns sit in each block so both ratios can be
-  //     checked by hand. Total Sales = Price × max(0, Final Orders), an estimate
-  //     (Flipkart's order report has no prices), so TACOS is always "(Est.)".
-  const FK_WIN_7 = ["Ad Spent ", "Ad Spent with Tax ", "Orders by Ad spent ", "Ad Sales ", "Orders ", "Returns ", "Final Orders ", "Total Sales (Est.) ", "cpc", "acos", "real time CPC ", "TACOS "];
-  const FK_WIN_30 = ["Ad Spent ", "Ad spent with Tax ", "Orders by Ads ", "Ad Sales ", "Orders ", "Returns ", "Final Orders ", "Total Sales (Est.) ", "cpc", "acos ", "real Time cpc", "TACOS "];
+  //   * ACOS, TACOS and CPC follow the user rules (9 Dec 2026): Ad Spent (without
+  //     GST) ÷ Ad Sales (FSN Total Revenue, else ad units × price) for ACOS, Ad
+  //     Spent ÷ Total Sales for TACOS, CPC = Spend with GST ÷ ad units. Total Sales
+  //     = Price × ordered units (GROSS — Flipkart's order report has no prices) and
+  //     Net Sales = Price × (Orders − Returns) sit side by side. The old "real time
+  //     CPC" (Spend+Tax ÷ Final Orders) was dropped: CPC never divides by final orders.
+  const FK_WIN_7 = ["Ad Spent ", "Ad Spent with Tax ", "Orders by Ad spent ", "Ad Sales ", "Orders ", "Returns ", "Final Orders ", "Total Sales ", "Net Sales ", "cpc", "acos", "TACOS "];
+  const FK_WIN_30 = ["Ad Spent ", "Ad spent with Tax ", "Orders by Ads ", "Ad Sales ", "Orders ", "Returns ", "Final Orders ", "Total Sales ", "Net Sales ", "cpc", "acos ", "TACOS "];
   // Positions inside one window block.
-  const P_SPEND = 0, P_SPENDTAX = 1, P_ADUNITS = 2, P_ADSALES = 3, P_ORDERS = 4, P_RETURNS = 5, P_FINAL = 6, P_TOTSALES = 7, P_CPC = 8, P_ACOS = 9, P_RTCPC = 10, P_TACOS = 11;
+  const P_SPEND = 0, P_SPENDTAX = 1, P_ADUNITS = 2, P_ADSALES = 3, P_ORDERS = 4, P_RETURNS = 5, P_FINAL = 6, P_TOTSALES = 7, P_NETSALES = 8, P_CPC = 9, P_ACOS = 10, P_TACOS = 11;
   // Trailing helper column (after both blocks): Orders /
   // Returns / Final repeat on every campaign row of a multi-campaign SKU, so
   // SUMming those columns double-counts. A 1 marks the one row per SKU that is
@@ -553,7 +564,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
 
   // The Analysis sheet's own headers are just "7 Days " / "30 DAYS " to match
   // their workbook, so the dated labels are only used by the other sheets
-  // (TACOS, non-advertised sales) and the Notes sheet.
+  // (ACOS & TACOS, non-advertised sales) and the Notes sheet.
   const label30 = `Last 30 days (${dotDate(win30.start)} to ${dotDate(win30.end)})`;
   const label7 = `Last 7 days (${dotDate(win7.start)} to ${dotDate(win7.end)})`;
 
@@ -567,29 +578,19 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   // Their header carries no dates (just "7 Days " / "30 DAYS "), so the exact
   // windows live on the Notes sheet instead of being baked into the labels.
   const priceCell = priceCellValue;
-  // ACOS / TACOS / estimated Total Sales of one window. w.orderUnits / w.returns are SKU-level
-  // (repeated on every campaign row of that SKU), so totalSalesEst is the SKU's whole estimated
+  // ACOS / TACOS / Total Sales (gross) / Net Sales of one window. w.orderUnits / w.returns are
+  // SKU-level (repeated on every campaign row of that SKU), so totalSales is the SKU's whole gross
   // sales and a campaign row's TACOS is that campaign's spend over it.
   const ratiosOf = (w: WindowAgg, price: number) =>
-    flipkartWindowRatios({ spend: w.spend, adRevenue: w.adRevenue, price, netUnits: w.orderUnits - w.returns, salesIncomplete: staleDays > 0 });
+    flipkartWindowRatios({ spend: w.spend, adRevenue: w.adRevenue, adUnits: w.adUnits, price, orderUnits: w.orderUnits, returns: w.returns });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const fkWinCells = (w: WindowAgg, price: number): any[] => {
-    const spendTax = w.spendTax;
     const orders = w.orderUnits;
-    // computeCpc already falls back to the untouched spend when there are no
-    // ad-attributed orders, which is what their sheet shows (a row with 0
-    // "Orders by Ad spent" reads cpc = Ad Spent with Tax). Display only.
-    const cpc = computeCpc(w);
-    // Real-time CPC is measured per FINAL order (Orders - Returns), not per
-    // gross order — the seller's rule. No net orders -> untouched spend, same
-    // fallback the ad-attributed cpc uses. Display only.
     const final = orders - w.returns;
-    const rtCpc = final > 0 ? spendTax / final : spendTax;
     const r = ratiosOf(w, price);
     return [
-      w.spend, spendTax, w.adUnits, w.adRevenue, orders, w.returns, final, r.totalSalesEst,
-      cpc, ratioCell(r.acos),
-      rtCpc, ratioCell(r.tacos),
+      w.spend, w.spendTax, w.adUnits, r.adSales, orders, w.returns, final, r.totalSales, r.netSales,
+      computeCpc(w), ratioCell(r.acos), ratioCell(r.tacos),
     ];
   };
 
@@ -621,20 +622,25 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   });
 
   // Window totals. Ad Spent, Spend+Tax, ad units and Ad Sales are per campaign x SKU so they sum
-  // plainly over the pair rows given; Orders, Returns and Total Sales are SKU figures, summed over
-  // the DEDUPLICATED per-SKU rows given. Ratios come from those sums (Σ spend ÷ Σ revenue), never
-  // averaged from the per-row ratios.
-  const windowTotals = (pairWs: WindowAgg[], skuWs: { w: WindowAgg; price: number }[]) => {
-    let spendTax = 0, spend = 0, adUnits = 0, adRevenue = 0;
-    pairWs.forEach((w) => { spendTax += w.spendTax; spend += w.spend; adUnits += w.adUnits; adRevenue += w.adRevenue; });
-    let orders = 0, returns = 0, totalSalesEst = 0;
+  // plainly over the pair rows given; Orders, Returns, Total Sales and Net Sales are SKU figures,
+  // summed over the DEDUPLICATED per-SKU rows given. Ratios come from those sums (Σ spend ÷ Σ ad
+  // sales, Σ spend ÷ Σ total sales), never averaged from the per-row ratios.
+  const windowTotals = (pairWs: { w: WindowAgg; price: number }[], skuWs: { w: WindowAgg; price: number }[]) => {
+    let spendTax = 0, spend = 0, adUnits = 0, adSales = 0;
+    pairWs.forEach(({ w, price }) => {
+      spendTax += w.spendTax; spend += w.spend; adUnits += w.adUnits;
+      adSales += adSalesValue(w.adRevenue, w.adUnits, price);
+    });
+    let orders = 0, returns = 0, totalSales = 0, netSales = 0;
     skuWs.forEach(({ w, price }) => {
       orders += w.orderUnits;
       returns += w.returns;
-      totalSalesEst += ratiosOf(w, price).totalSalesEst;
+      const r = ratiosOf(w, price);
+      totalSales += r.totalSales;
+      netSales += r.netSales;
     });
-    const t = historicalTotals({ spend, spendTax, adRevenue, totalRevenue: totalSalesEst, totalRevenueEstimated: true, salesIncomplete: staleDays > 0 });
-    return { spend, spendTax, adUnits, adRevenue, orders, returns, totalSalesEst, acos: t.acos, tacos: t.tacos, json: t.json };
+    const t = historicalTotals({ spend, spendTax, adRevenue: adSales, totalRevenue: totalSales });
+    return { spend, spendTax, adUnits, adSales, orders, returns, totalSales, netSales, acos: t.acos, tacos: t.tacos, json: t.json };
   };
 
   // Grand total of the Analysis report = ADVERTISED SKUs only (the rows above); Orders / Returns /
@@ -643,15 +649,14 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const fkTotalCells = (getW: (r: Row) => WindowAgg, getSkuW: (r: SkuRow) => WindowAgg): any[] => {
     const t = windowTotals(
-      rows.map(getW),
+      rows.map((r) => ({ w: getW(r), price: r.meta.price })),
       skuRows.filter((r) => shownSkus.has(r.sku)).map((r) => ({ w: getSkuW(r), price: r.meta.price })),
     );
     const final = t.orders - t.returns;
     return [
-      t.spend, t.spendTax, t.adUnits, t.adRevenue, t.orders, t.returns, final, t.totalSalesEst,
-      t.adUnits > 0 ? t.spendTax / t.adUnits : t.spendTax,
+      t.spend, t.spendTax, t.adUnits, t.adSales, t.orders, t.returns, final, t.totalSales, t.netSales,
+      cpcRule(t.spendTax, t.adUnits),
       ratioCell(t.acos),
-      final > 0 ? t.spendTax / final : t.spendTax,
       ratioCell(t.tacos),
     ];
   };
@@ -664,15 +669,14 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     "",
   ]);
 
-  const estCellsAnalysis = extractEstimatedCells(aoa);
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   const totalCols = header.length;
 
   // Live formulas so an analyst can change an orders figure or the GST multiplier in Excel and
-  // watch Spend+Tax / Final / the CPC columns follow. These are set on cells that already hold a
-  // computed value, which matters: xlsx-js-style DROPS a formula cell that has no cached value.
-  // ACOS / TACOS cells deliberately carry NO formula: they are computed values (Actual, Estimated
-  // or N/A under the approved rules), so a cached value and a formula can never disagree.
+  // watch Spend+Tax / Final / CPC follow. These are set on cells that already hold a computed
+  // value, which matters: xlsx-js-style DROPS a formula cell that has no cached value.
+  // ACOS / TACOS cells deliberately carry NO formula: they are computed values under the shared
+  // rules (with price fallbacks), so a cached value and a formula can never disagree.
   for (const blockStart of [B7, B30]) {
     const adSpendCol = colLetter(blockStart + P_SPEND);
     const spendTaxCol = colLetter(blockStart + P_SPENDTAX);
@@ -681,7 +685,6 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     const returnsCol = colLetter(blockStart + P_RETURNS);
     const finalCol = colLetter(blockStart + P_FINAL);
     const cpcCol = colLetter(blockStart + P_CPC);
-    const rtCpcCol = colLetter(blockStart + P_RTCPC);
     for (let r = 1; r < grandRowIdx; r++) {
       const n = r + 1; // 1 header row, so aoa row 1 is Excel row 2
       const set = (col: string, f: string) => { if (ws[`${col}${n}`]) ws[`${col}${n}`].f = f };
@@ -691,7 +694,6 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       set(spendTaxCol, `${adSpendCol}${n}*${gst}`);
       set(finalCol, `${ordersCol}${n}-${returnsCol}${n}`);
       set(cpcCol, `IF(${byAdCol}${n}=0,${spendTaxCol}${n},${spendTaxCol}${n}/${byAdCol}${n})`);
-      set(rtCpcCol, `IF(${finalCol}${n}<=0,${spendTaxCol}${n},${spendTaxCol}${n}/${finalCol}${n})`);
     }
   }
 
@@ -755,13 +757,14 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
         style.numFmt = "#,##0";
         style.font = { color: { rgb: "4338CA" }, bold: true };
       } else if (pos >= 0) {
-        if (pos === P_SPEND || pos === P_SPENDTAX || pos === P_ADSALES || pos === P_TOTSALES || pos === P_CPC || pos === P_RTCPC) style.numFmt = "#,##0.00";
+        if (pos === P_SPEND || pos === P_SPENDTAX || pos === P_ADSALES || pos === P_TOTSALES || pos === P_NETSALES || pos === P_CPC) style.numFmt = "#,##0.00";
         else if (pos === P_ADUNITS || pos === P_ORDERS || pos === P_RETURNS || pos === P_FINAL) style.numFmt = "#,##0";
         if (pos === P_FINAL && typeof cell.v === "number" && cell.v < 0) {
           style.font = { color: { rgb: "B91C1C" }, bold: true };
         }
         if (pos === P_ACOS || pos === P_TACOS) {
           style.numFmt = PCT_FMT;
+          if (typeof cell.v === "number") cell.z = PCT_FMT;
           if (typeof cell.v === "number" && cell.v > 0) {
             style.fill = { fgColor: { rgb: acosColor(cell.v) } };
             style.font = { color: { rgb: cell.v > 0.4 ? "FFFFFF" : "000000" }, bold: true };
@@ -774,8 +777,6 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       cell.s = style;
     }
   }
-  // After the column formats above, so the "(Est.)" format wins on estimated ratios.
-  applyEstimatedFormats(ws, estCellsAnalysis, XLSX.utils.encode_cell);
 
   const cols = [{ wch: 52 }, { wch: 24 }, { wch: 9 }, { wch: 8 }];
   cols.push({ wch: 9 });                                   // "7 Days " label
@@ -859,89 +860,48 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   XLSX.utils.book_append_sheet(wb, wsNa, "Non-advertised sales");
 
   // ═══════════════════════════════════════════════════════════════════════
-  // TACOS — per SKU (not per campaign x SKU): a SKU's whole ad cost against its
-  // whole net order volume. CPC here is therefore a DIFFERENT metric from the
-  // Analysis report's — Spend+Tax / Final orders, i.e. cost per net order.
+  // ACOS & TACOS — per SKU (all campaigns of a SKU summed), one block per window
+  // (30 days, then 7 days), each with a Flipkart total row. Built by the shared
+  // historicalAcosTacosSheet.ts so Flipkart / Meesho / Shopify read the same way.
+  // Its totals are the WHOLE account (advertised and non-advertised SKUs, plus
+  // any FSN spend that carries no SKU) and feed the Historical mail.
   // ═══════════════════════════════════════════════════════════════════════
-  const TACOS_WIN = ["Ad Spend (ex-GST)", "Spend+Tax", "Ad Sales", "Orders", "Returns", "Final", "Total Sales (Est.)", "CPC (per net order)", "ACOS", "TACOS"];
-  const TW = TACOS_WIN.length;
-  const TS_C30 = 3, TS_C7 = 3 + TW, TS_COLS = 3 + 2 * TW;
-  const tacosHead0: string[] = Array(TS_COLS).fill("");
-  tacosHead0[0] = "Per SKU — ACOS = Ad Spend ÷ Ad Sales; TACOS = Ad Spend ÷ Total Sales (Est.)";
-  tacosHead0[TS_C30] = label30;
-  tacosHead0[TS_C7] = label7;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const tacosAoa: any[][] = [tacosHead0, ["SKU ID", "Product", "Price", ...TACOS_WIN, ...TACOS_WIN]];
   const tacosSkuRows = [...skuRows].sort((a, b) => (excelSortKey(a.sku) < excelSortKey(b.sku) ? -1 : 1));
-  const tacosWin = (w: WindowAgg, price: number) => {
-    const final = Math.max(0, w.orderUnits - w.returns);
-    const cpc = final > 0 ? w.spendTax / final : w.spendTax;
-    const r = ratiosOf(w, price);
-    return [w.spend, w.spendTax, w.adRevenue, w.orderUnits, w.returns, final, r.totalSalesEst, cpc, ratioCell(r.acos), ratioCell(r.tacos)];
-  };
-  tacosSkuRows.forEach((r) => {
-    tacosAoa.push([
-      r.sku, r.meta.name, priceCell(r.meta.price),
-      ...tacosWin(r.wA, r.meta.price),
-      ...tacosWin(r.wB, r.meta.price),
-    ]);
+  // FSN rows with no SKU are skipped by aggregateWindow; their spend still goes on the sheet's
+  // unmapped row so the SKU rows add up to the platform total.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const unmappedOf = (rowsF: any[]) =>
+    rowsF.filter((r) => !r.sku_id).reduce(
+      (a, r) => {
+        const s = num(r.ad_spend);
+        a.spend += s;
+        a.spendTax += s * gstMultiplierFromTax(undefined);
+        a.adOrders += num(r.direct_units_sold) + num(r.indirect_units_sold);
+        a.adRevenue += num(r.total_revenue);
+        return a;
+      },
+      { spend: 0, spendTax: 0, adOrders: 0, adRevenue: 0 },
+    );
+  const atWin = (w: WindowAgg, price: number) => ({
+    spend: w.spend, spendTax: w.spendTax, adOrders: w.adUnits, adRevenue: w.adRevenue,
+    orders: w.orderUnits, returns: w.returns, price,
   });
-  // Whole-account total (advertised AND non-advertised SKUs): Σ spend ÷ Σ revenue.
-  const accountTotals = (get: (r: SkuRow) => WindowAgg) =>
-    windowTotals(skuRows.map(get), skuRows.map((r) => ({ w: get(r), price: r.meta.price })));
-  const acct30 = accountTotals((r) => r.wA);
-  const acct7 = accountTotals((r) => r.wB);
-  const acctCells = (t: ReturnType<typeof accountTotals>) => {
-    const final = Math.max(0, t.orders - t.returns);
-    return [t.spend, t.spendTax, t.adRevenue, t.orders, t.returns, final, t.totalSalesEst, final > 0 ? t.spendTax / final : t.spendTax, ratioCell(t.acos), ratioCell(t.tacos)];
-  };
-  const tacosGrandIdx = tacosAoa.length;
-  tacosAoa.push(["GRAND TOTAL (all SKUs)", "", "", ...acctCells(acct30), ...acctCells(acct7)]);
-  const estCellsTacos = extractEstimatedCells(tacosAoa);
-  const wsTacos = XLSX.utils.aoa_to_sheet(tacosAoa);
-  wsTacos["!merges"] = [
-    { s: { r: 0, c: TS_C30 }, e: { r: 0, c: TS_C7 - 1 } },
-    { s: { r: 0, c: TS_C7 }, e: { r: 0, c: TS_COLS - 1 } },
-  ];
-  for (let r = 0; r <= 1; r++) {
-    for (let c = 0; c < TS_COLS; c++) {
-      const addr = XLSX.utils.encode_cell({ r, c });
-      if (!wsTacos[addr]) wsTacos[addr] = { t: "s", v: "" };
-      wsTacos[addr].s = {
-        font: { bold: true, color: { rgb: "FFFFFF" }, sz: 10 },
-        fill: { fgColor: { rgb: c >= TS_C7 ? (r === 0 ? "3730A3" : "6366F1") : r === 0 ? "312E81" : "4F46E5" } },
-        alignment: { horizontal: "center", vertical: "center", wrapText: true },
-      };
-    }
-  }
-  for (let r = 2; r < tacosAoa.length; r++) {
-    for (let c = 0; c < TS_COLS; c++) {
-      const cell = wsTacos[XLSX.utils.encode_cell({ r, c })];
-      if (!cell) continue;
-      const pos = c >= TS_C7 ? c - TS_C7 : c >= TS_C30 ? c - TS_C30 : -1;
+  const atSheet = buildAcosTacosAoa({
+    platform: "Flipkart",
+    idHeader: "FSN",
+    label30,
+    label7,
+    skus: tacosSkuRows.map((r) => ({ sku: r.sku, productId: r.meta.fsn, name: r.meta.name, w30: atWin(r.wA, r.meta.price), w7: atWin(r.wB, r.meta.price) })),
+    unmapped: {
+      w30: unmappedOf(fsnRows),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const style: any = { alignment: { vertical: "center", horizontal: c <= 1 ? "left" : "center" } };
-      if (r === tacosGrandIdx) {
-        style.font = { bold: true };
-        style.border = { top: { style: "medium", color: { rgb: "312E81" } } };
-      }
-      if (c === 2) style.numFmt = "#,##0";
-      else if (pos === 0 || pos === 1 || pos === 2 || pos === 6 || pos === 7) style.numFmt = "#,##0.00";
-      else if (pos >= 3 && pos <= 5) style.numFmt = "#,##0";
-      else if (pos === 8 || pos === 9) {
-        style.numFmt = PCT_FMT;
-        if (typeof cell.v === "number" && cell.v > 0) {
-          style.fill = { fgColor: { rgb: acosColor(cell.v) } };
-          style.font = { color: { rgb: cell.v > 0.4 ? "FFFFFF" : "000000" }, bold: true };
-        }
-      }
-      cell.s = style;
-    }
-  }
-  applyEstimatedFormats(wsTacos, estCellsTacos, XLSX.utils.encode_cell);
-  wsTacos["!cols"] = [{ wch: 24 }, { wch: 55 }, { wch: 9 }, ...Array(2 * TW).fill({ wch: 12 })];
-  wsTacos["!views"] = [{ state: "frozen", xSplit: 3, ySplit: 2 }];
-  XLSX.utils.book_append_sheet(wb, wsTacos, "TACOS");
+      w7: unmappedOf(fsnRows.filter((r: any) => r.report_date >= win7.start)),
+    },
+  });
+  XLSX.utils.book_append_sheet(wb, acosTacosWorksheet(atSheet), ACOS_TACOS_SHEET_NAME);
+  const acct30 = atSheet.totals30;
+  const acct7 = atSheet.totals7;
+  const missingPriceSkus = [...new Set(atSheet.missingPrice.map((m) => m.sku))];
   // ═══════════════════════════════════════════════════════════════════════
   // Orders, returns, adspend — four INDEPENDENT top-20 lists side by side.
   // A given row is not a joined record: the SKU in the Orders columns has no
@@ -1062,15 +1022,14 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   const shownSkuRows = skuRows.filter((r) => shownSkus.has(r.sku));
   const gOrderUnits = shownSkuRows.reduce((s, r) => s + r.wA.orderUnits, 0);
   const gReturns = shownSkuRows.reduce((s, r) => s + r.wA.returns, 0);
-  const gGrossSales = skuRows.reduce((s, r) => s + (winA.skus.get(r.sku)?.saleAmount || 0), 0);
   const gSpend = rows.reduce((s, r) => s + r.wA.spend, 0);
-  // SKUs with ad or order activity but no price. Their Price shows the label; an ACOS without ad
-  // revenue and every TACOS for them is N/A (nothing to estimate from).
+  // SKUs with ad or order activity but no valid price. Their Price shows the label; a ratio that
+  // needs the price is left blank for them (no price is invented) and their units are not in Total Sales.
   const unpricedSkuCount = skuRows.filter((r) => r.meta.price <= 0 && (r.wA.spendTax > 0 || r.wA.orderUnits > 0)).length;
-  const unpricedNetUnits30 = skuRows.filter((r) => r.meta.price <= 0).reduce((s, r) => s + Math.max(0, r.wA.orderUnits - r.wA.returns), 0);
-  // Per-pair ACOS for the best / worst lists (N/A rows left out).
+  const unpricedUnits30 = skuRows.filter((r) => r.meta.price <= 0).reduce((s, r) => s + Math.max(0, r.wA.orderUnits), 0);
+  // Per-pair ACOS for the best / worst lists (blank ratios left out).
   const pairAcos30 = rows
-    .map((r) => ({ r, a: acosRule({ spend: r.wA.spend, adRevenue: r.wA.adRevenue, sellingPrice: r.meta.price }) }))
+    .map((r) => ({ r, a: acosRule({ spend: r.wA.spend, adRevenue: r.wA.adRevenue, adOrders: r.wA.adUnits, sellingPrice: r.meta.price }) }))
     .filter((x): x is { r: Row; a: Ratio & { value: number } } => x.r.wA.spend > 0 && x.a.value !== null);
 
   // Zero-order spend is the cleanest waste signal Flipkart's export gives:
@@ -1113,8 +1072,8 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   const returnsReconcile = gReturns + nonAdsReturns30 === directReturnsTotal30;
 
   const pct = (v: number) => `${(v * 100).toFixed(2)}%`;
-  // Advertised bucket (= the Analysis report's GRAND TOTAL) and whole account (= TACOS sheet's).
-  const adv30 = windowTotals(rows.map((r) => r.wA), shownSkuRows.map((r) => ({ w: r.wA, price: r.meta.price })));
+  // Advertised bucket (= the Analysis report's GRAND TOTAL) and whole account (= ACOS & TACOS sheet's).
+  const adv30 = windowTotals(rows.map((r) => ({ w: r.wA, price: r.meta.price })), shownSkuRows.map((r) => ({ w: r.wA, price: r.meta.price })));
   const insightsAoa: (string | number)[][] = [
     ["🔍 FLIPKART — KEY INSIGHTS & RECOMMENDATIONS (Last 30 days)", "", "", ""],
     ["Window", `${dotDate(win30.start)} to ${dotDate(win30.end)}`, "", ""],
@@ -1123,8 +1082,8 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     ["Campaign x SKU rows analysed", rows.length, "", ""],
     ["Distinct SKUs analysed", skuRows.length, "", ""],
     ["Ad Spend excl. GST (₹)", Math.round(gSpend), "", ""],
-    ["Ad Spend + Tax (₹, display only)", Math.round(gSpendTax), "", ""],
-    ["Ad Sales — FSN Total Revenue (₹, actual)", Math.round(gAdRevenue), "", ""],
+    ["Ad Spend with GST (₹)", Math.round(gSpendTax), "", ""],
+    ["Ad revenue — FSN Total Revenue (₹, actual)", Math.round(gAdRevenue), "", ""],
     ["Ad-attributed units", gAdUnits, "", ""],
     ["Blended ROAS (ad revenue ÷ ad spend excl. GST)", gSpend > 0 ? Number((gAdRevenue / gSpend).toFixed(2)) : 0, "", ""],
     // Advertised-only, matching the Analysis report's GRAND TOTAL. The
@@ -1136,13 +1095,13 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     ["Orders on NON-ADVERTISED SKUs (see that sheet)", noAdsRows.reduce((s, r) => s + r.wA.orderUnits, 0), "", ""],
     ["Returns on NON-ADVERTISED SKUs", noAdsRows.reduce((s, r) => s + r.wA.returns, 0), "", ""],
     ["TOTAL Orders, whole account (units)", gOrderUnits + noAdsRows.reduce((s, r) => s + r.wA.orderUnits, 0), "", ""],
-    ["Final sale value (₹) — listing Price × valid order units (cancelled excluded)", Math.round(gGrossSales), "", ""],
-    ["Total Sales (Est.) (₹) — listing Price × net units (Orders − Returns), whole account", Math.round(acct30.totalSalesEst), "", ""],
-    ["Overall ACOS — Σ Ad Spend ÷ Σ Ad Sales (actual)", ratioText(acct30.acos, 2), "", ""],
-    ["Overall TACOS (Est.) — Σ Ad Spend ÷ Σ Total Sales (Est.), whole account", ratioText(acct30.tacos, 2), "", ""],
-    ["Overall TACOS (Est.) — advertised SKUs only (Analysis report GRAND TOTAL)", ratioText(adv30.tacos, 2), "", ""],
-    ...(unpricedNetUnits30 > 0
-      ? [[`${unpricedSkuCount} SKU(s) have no price: ${unpricedNetUnits30} net unit(s) of theirs are NOT in Total Sales (nothing to estimate from), so TACOS reads slightly high.`, "", "", ""]]
+    ["Total Sales (₹, gross) — listing Price × ordered units (cancelled excluded, returns not deducted), whole account", Math.round(acct30.totalSales), "", ""],
+    ["Net Sales (₹) — listing Price × (Orders − Returns), whole account", Math.round(acct30.netSales), "", ""],
+    ["Overall ACOS — Σ Ad Spend ÷ Σ Ad Sales, whole account", ratioText(acct30.acos, 2), "", ""],
+    ["Overall TACOS — Σ Ad Spend ÷ Σ Total Sales, whole account", ratioText(acct30.tacos, 2), "", ""],
+    ["Overall TACOS — advertised SKUs only (Analysis report GRAND TOTAL)", ratioText(adv30.tacos, 2), "", ""],
+    ...(unpricedUnits30 > 0
+      ? [[`${unpricedSkuCount} SKU(s) have no valid price: ${unpricedUnits30} ordered unit(s) of theirs are not in Total Sales (no price is invented), so TACOS reads slightly high.`, "", "", ""]]
       : []),
     ["", "", "", ""],
     ["✅ DATA INTEGRITY CHECKS (run before publishing)", "", "", ""],
@@ -1177,7 +1136,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       .slice(0, 5)
       .map(({ r, a }) => [r.campaign || r.meta.name, r.sku, ratioText(a, 2), Math.round(r.wA.spend)]),
     ["", "", "", ""],
-    ["⚠️ WORST PERFORMING (highest ACOS, spend > 0; (Est.) = no ad sales, Spend ÷ Price)", "SKU", "ACOS", "Ad Spend excl. GST (₹)"],
+    ["⚠️ WORST PERFORMING (highest ACOS, spend > 0; no ad sales → Spend ÷ Price)", "SKU", "ACOS", "Ad Spend excl. GST (₹)"],
     ...[...pairAcos30]
       .sort((a, b) => b.a.value - a.a.value)
       .slice(0, 5)
@@ -1236,38 +1195,54 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   // ═══════════════════════════════════════════════════════════════════════
   // Notes
   // ═══════════════════════════════════════════════════════════════════════
+  // Data availability: the selected range is never changed; a gap is reported instead (Notes + mail).
+  const erpStaleDays = maxOrder
+    ? Math.max(0, Math.round((Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${maxOrder}T00:00:00Z`)) / 86_400_000))
+    : 0;
+  const dataAvailabilityWarnings: string[] = [
+    ...(!maxOrder
+      ? [`⚠ Data availability: fk_orders (Flipkart ERP orders) has no order on or before ${dotDate(endDate)} — Orders, Returns and Total Sales are empty for the selected range.`]
+      : erpStaleDays > 0
+        ? [`⚠ Data availability: Flipkart ERP orders (fk_orders) only reach ${dotDate(maxOrder)}, but the selected range runs to ${dotDate(endDate)} — the last ${erpStaleDays} day(s) of each window have no order data yet (missing, not zero). The range is not changed: Total Sales cover only the days on file while ad spend covers the whole range, so TACOS reads high until those days are loaded.`]
+        : []),
+    ...(staleDays > 0 && dataThrough
+      ? [`⚠ Data availability: the newest row in any source (FSN ads, fk_orders, earn more) is from ${dotDate(dataThrough)}, but both windows end on the selected date ${dotDate(endDate)} — the last ${staleDays} day(s) have no data yet. Upload / load the newer files, or pick ${dotDate(dataThrough)} as the end date.`]
+      : []),
+    ...(missingOrderDays.length
+      ? [`⚠ Data availability: fk_orders has no Flipkart orders for ${missingOrderDays.map(dotDate).join(", ")} (not loaded yet, or missing from the load). These days are NOT zero sales: their orders and sales are simply not in this report yet. They fill in when the next fk_orders load covers them. The daily upload is deliberately not used to fill them.`]
+      : []),
+  ];
   const wsNote = XLSX.utils.aoa_to_sheet([
     ["Flipkart Historical Analysis Report"],
     [`Account: ${accountName || "Barm — Flipkart"}`],
     [`Last 30 days: ${dotDate(win30.start)} to ${dotDate(win30.end)}`],
     [`Last 7 days: ${dotDate(win7.start)} to ${dotDate(win7.end)}`],
+    ...dataAvailabilityWarnings.map((w) => [w]),
     ...(unpricedSkuCount > 0
-      ? [[`⚠️ ${unpricedSkuCount} SKU(s) have no listed price and no realised ASP in this window. Their Price shows "${PRICE_MISSING_LABEL}". Their ACOS is still Actual when the FSN report has ad revenue for them, otherwise N/A (no price to estimate from); their TACOS is N/A and their units are left out of Total Sales (Est.), not guessed.`]]
-      : []),
-    ...(missingOrderDays.length
-      ? [[`⚠️ DATA NOT AVAILABLE — fk_orders has no Flipkart orders for ${missingOrderDays.map(dotDate).join(", ")} (not loaded yet, or missing from the load). These days are NOT zero sales: their orders and sales are simply not in this report yet. They fill in when the next fk_orders load covers them. The daily upload is deliberately not used to fill them.`]]
-      : []),
-    ...(staleDays > 0
-      ? [[`⚠️ Both windows end on the selected date ${dotDate(endDate)}, but the newest uploaded row is from ${dotDate(dataThrough!)} — the last ${staleDays} day(s) of both windows have no data yet, so every TACOS reads N/A (spend covers the whole window, sales would not). Upload the newer files, or pick ${dotDate(dataThrough!)} as the end date, to remove that empty tail.`]]
+      ? [[`⚠️ ${unpricedSkuCount} SKU(s) have no listed price and no realised ASP in this window. Their Price shows "${PRICE_MISSING_LABEL}". Their ACOS uses the FSN report's actual ad revenue when there is any; a ratio that needs the price is left blank (no price is invented), and their units are not in Total Sales.${missingPriceSkus.length ? ` Blank ACOS / TACOS: ${missingPriceSkus.slice(0, 20).join(", ")}${missingPriceSkus.length > 20 ? " …" : ""} (see the Calculation audit sheet).` : ""}`]]
       : []),
     [""],
-    [`Built entirely from the four exports uploaded on the Flipkart "Upload Reports" page — ${Object.values(FK_REPORT_LABEL).join(", ")}. Flipkart exposes no ads API, so uploaded files are the only source; nothing here is live-fetched. The only estimates are the ones marked "(Est.)" — see the ACOS / TACOS lines below.`],
+    [`Built entirely from the four exports uploaded on the Flipkart "Upload Reports" page — ${Object.values(FK_REPORT_LABEL).join(", ")}. Flipkart exposes no ads API, so uploaded files are the only source; nothing here is live-fetched. Orders and returns come from the ERP tables fk_orders / fk_returns only (no daily-upload fill).`],
     ["Both windows end on the DATE SELECTED ON THE DASHBOARD, verbatim — 'Last 30 days' is that date and the 29 before it, 'Last 7 days' that date and the 6 before it. The selected date is never moved. Both are recomputed from the SAME 30-day fetch (the 7-day block is simply the last 7 days of that data, not a second query), so the two can never disagree. If the newest uploaded row predates the selected date, the window still runs to the selected date and a warning naming the gap appears at the top of this sheet — the fix is to upload the newer files or pick an earlier end date, not to have the report quietly report a different period than the one asked for."],
     ["GRAIN — the Analysis report has ONE ROW PER CAMPAIGN x SKU. Only Spend+Tax, Ad Units and Ad Revenue are CAMPAIGN-LEVEL — safe to sum directly, row over row. Total Units, Orders, Returns and Final are SKU-LEVEL (the Order report is order-item level, with no campaign dimension at all), so a SKU advertised by two campaigns shows the SAME Orders/Returns on both of its rows. Summing an Orders column therefore double-counts such SKUs — the GRAND TOTAL row deliberately sums those three columns over distinct SKUs instead, which is why it will not equal a plain SUM() of the column above it."],
-    ["'First Row (SKU)?' column — a live =COUNTIF(...)=1 helper flag, 1 only on a SKU's first campaign row. If you build your own pivot or SUM() on this sheet (rather than reading the GRAND TOTAL row or the Key Insights sheet), multiply the SKU-level columns (Orders, Returns, Final Orders, Total Sales (Est.)) by this flag first — e.g. =SUMPRODUCT(FlagColumn, OrdersColumn) — or you will double/triple-count any SKU running in more than one campaign. Ad Spent, Spend+Tax, Ad Units, Ad Sales, CPC and ACOS need no such flag; they are genuinely one row = one value."],
+    ["'First Row (SKU)?' column — a live =COUNTIF(...)=1 helper flag, 1 only on a SKU's first campaign row. If you build your own pivot or SUM() on this sheet (rather than reading the GRAND TOTAL row or the Key Insights sheet), multiply the SKU-level columns (Orders, Returns, Final Orders, Total Sales, Net Sales) by this flag first — e.g. =SUMPRODUCT(FlagColumn, OrdersColumn) — or you will double/triple-count any SKU running in more than one campaign. Ad Spent, Spend with GST, Ad Units, Ad Sales, CPC and ACOS need no such flag; they are genuinely one row = one value."],
     ["Key Insights' 'DATA INTEGRITY CHECKS' section re-derives the Orders/Returns totals a second, independent way (straight off the per-SKU aggregate, bypassing the advertised/non-advertised split) and flags a FAIL if they don't reconcile, or if a naive SUM() over this sheet's Orders column happens to equal the deduped total despite multi-campaign SKUs existing — either would mean the dedup logic broke."],
     ["Unlike the Amazon report, there is no campaign -> SKU weighting: Flipkart's FSN export carries the SKU on every ad row, for every campaign type, so all spend is already attributed, and there is no unmapped-campaign bucket."],
     [`A SKU that sold in the window but was NEVER advertised (no FSN row at all) is reported on the separate "Non-advertised sales" sheet, not in the Analysis report. The Analysis report is one row per campaign x SKU and only covers advertised pairs, so its GRAND TOTAL is the ADVERTISED total — add the "Non-advertised sales" grand total to it for the account-wide Orders/Returns figure. ${noAdsRows.length} SKU(s) fell into that bucket this window.`],
     ["Spend+Tax = Ad Spend x (1 + that SKU's GST rate), from the product master's per-SKU Tax column (18% used when a SKU has none on file), summed per campaign x SKU and multiplied once."],
-    ["Ad Units = Direct Units Sold + Indirect Units Sold from the FSN report. Ad Sales = its 'Total Revenue (Rs.)' column — the revenue Flipkart itself attributes to the ad, so ACOS and ROAS over it are ACTUAL, not derived from price x units. Ad Spent is the FSN report's 'Ad Spend', which is excl. GST."],
+    ["Ad Units = Direct Units Sold + Indirect Units Sold from the FSN report. Ad Sales = its 'Total Revenue (Rs.)' column — the revenue Flipkart itself attributes to the ad (actual); only when a row has no ad revenue but has ad units is Ad Sales = ad units x Price. Ad Spent is the FSN report's 'Ad Spend', which is WITHOUT GST."],
     ["Orders = every Order report row's Quantity for that SKU/window EXCEPT status CANCELLED (a cancelled unit was never sold, so counting it would inflate Orders and depress ACOS/TACOS). A partially-returned line item exports as two rows sharing one order_item_id (e.g. quantity=2 RETURNED + quantity=1 DELIVERED) — summing both recovers the original gross order. Final = Orders - Returns. This switched from the earn more report to the Order report because earn more is typically uploaded for far fewer days, which starved Orders for most of the 30-day window; the Order report is order-item level so this now needs no netting Flipkart didn't already hand over."],
     returnsRows.length
       ? ["Returns = the Quantity of every row in the dedicated Returns report whose Return Requested Date falls in this window, per SKU — it tracks a return from the moment it's requested through in-transit/completed, which the Order report's order_item_status can still show as pending (RETURN_REQUESTED) or can miss entirely if the underlying order falls outside this window."]
       : ["Returns = the Quantity of Order report rows with status RETURNED (no dedicated Returns report was uploaded for this window, so this is the fallback — upload one to get the fuller, more accurate figure described above)."],
     ["Total Units (#) = the SKU's ad-attributed units across ALL its campaigns, so it repeats on every campaign row for that SKU, while Ad Units (#) is just that one campaign's share. For a SKU advertised by a single campaign the two are equal."],
-    ["Total Sales (Est.) = listing Price × max(0, Final Orders) per SKU (Final = Orders − Returns). It is an ESTIMATE: the Flipkart order report carries no prices and no table holds Flipkart order revenue for this window (MIS invoices / earn-more data end earlier), so every TACOS on this report is labelled (Est.). 'Final sale value' on Key Insights (Price × valid order units, before returns) is the Weekly / Overview figure and is not used in any ratio. No ERP invoice data is used."],
-    ["RATIOS (CEO-approved rules, 9 Dec 2026; spend is ALWAYS Ad Spent excl. GST — Spend+Tax and the CPC columns are display only). ACOS = Ad Spent ÷ Ad Sales when Ad Sales > 0 (Actual). Ad Sales 0 but Ad Spent > 0 → ACOS (Est.) = Ad Spent ÷ Price — an italic cell with '(Est.)' after the percent; no price → N/A; nothing spent and no ad sales → N/A. Never Ad Spent ÷ 1. TACOS = Ad Spent ÷ Total Sales (Est.), so always '(Est.)', N/A when Total Sales is 0. On a campaign row TACOS is that campaign's spend over the SKU's whole Total Sales. GRAND TOTAL ratios = Σ Ad Spent ÷ Σ Ad Sales and Σ Ad Spent ÷ Σ Total Sales — never an average of row percentages. ACOS / TACOS cells hold values, not formulas. CPC = Spend+Tax / Ad Units; real time CPC = Spend+Tax / Final Orders (untouched Spend+Tax when Final is 0 or less); Spend+Tax, Final and both CPCs are live Excel formulas."],
-    ["TACOS sheet is keyed PER SKU (all campaigns of a SKU summed) with the same ACOS / TACOS rules; its CPC is Spend+Tax / Final orders (cost per net order). Its GRAND TOTAL covers the whole account (advertised and non-advertised SKUs), so its TACOS can be lower than the Analysis report's advertised-only GRAND TOTAL."],
+    ["Total Sales = listing Price × ordered units per SKU (every non-cancelled ordered unit, returns NOT deducted — GROSS, the same definition as Amazon / Meesho; the Flipkart order report carries no prices). Net Sales = Price × (Orders − Returns), shown next to it and not used in any ratio. Before 9 Dec 2026 this report's Total Sales was the net figure. No ERP invoice data is used."],
+    ["RATIOS (user rules, 9 Dec 2026; spend is ALWAYS Ad Spent WITHOUT GST). ACOS = Ad Spent ÷ Ad Sales (FSN Total Revenue; else ad units × Price; with spend but no ad units, Ad Spent ÷ Price). TACOS = Ad Spent ÷ Total Sales (with spend but no orders, Ad Spent ÷ Price). Nothing spent → 0.00%. A ratio that needs a price when the SKU has none is left blank. On a campaign row TACOS is that campaign's spend over the SKU's whole Total Sales. GRAND TOTAL ratios = Σ Ad Spent ÷ Σ Ad Sales and Σ Ad Spent ÷ Σ Total Sales — never an average of row percentages. ACOS / TACOS cells hold values, not formulas. CPC = Spend with GST ÷ Ad Units (Spend with GST when there are none); Spend with GST, Final and CPC are live Excel formulas."],
+    ["The Analysis report's GRAND TOTAL covers advertised SKUs only; the ACOS & TACOS sheet's Flipkart total covers the whole account (advertised and non-advertised SKUs), so its TACOS can be lower."],
+    ...acosTacosNotes("Flipkart", {
+      adSalesLine: "Ad Sales = the FSN report's Total Revenue (actual ad revenue); where a SKU has ad units but no ad revenue, ad units × Selling Price.",
+      totalSalesLine: "Total Orders = ordered units (cancelled excluded). Total Sales (gross) = Selling Price × Total Orders. FSN comes from the order / returns report (blank when none is on file).",
+    }).map((line) => [line]),
     [
       hasListings
         ? "Price comes from the barm_flipkart_listings snapshot (selling_price), with Stock / MRP / Listing Status alongside it. Where a SKU has no listing row, Price falls back to the window's realised ASP from the Earn more report (final sale value / final units), when Earn more has rows."
@@ -1284,8 +1259,21 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   wsNote["!cols"] = [{ wch: 120 }];
   wsNote["A1"].s = { font: { bold: true, sz: 13, color: { rgb: "312E81" } } };
   XLSX.utils.book_append_sheet(wb, wsNote, "Notes");
+  // Internal: how every ratio on the ACOS & TACOS sheet was obtained (always the last sheet).
+  XLSX.utils.book_append_sheet(wb, auditWorksheet(atSheet.audit), AUDIT_SHEET_NAME);
 
   const filename = `Flipkart_Historical_Analysis_Report_${win30.start}_to_${endDate}.xlsx`;
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  const totalsJson = (T: AcosTacosWindowTotals) => ({
+    ...T.json,
+    adOrders: T.adOrders,
+    adSales: r2(T.adSales),
+    orders: T.orders,
+    returns: T.returns,
+    final: T.final,
+    netSales: r2(T.netSales),
+    cpc: r2(T.cpc),
+  });
   return {
     wb,
     filename,
@@ -1293,15 +1281,20 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     skuCount: skuRows.length,
     spendTax30: gSpendTax,
     spendTax7: rows.reduce((s, r) => s + r.wB.spendTax, 0),
-    /** Whole-account window totals (all SKUs): spend ex-GST, Spend+Tax, actual ad revenue (FSN),
-     *  Total Sales (Est.) = price × net units, and ACOS (Actual) / TACOS (Estimated) from the sums. */
-    totals30: acct30.json as HistoricalTotals,
-    totals7: acct7.json as HistoricalTotals,
-    /** Up to 5 SKUs (Spend+Tax > ₹500, 30 days) with the highest ACOS; acos is a fraction. */
+    /** Whole-account window totals (= the ACOS & TACOS sheet's Flipkart total rows): HistoricalTotals
+     *  (spend ex-GST, spendTax, adRevenue = Σ ad sales, totalRevenue = GROSS Total Sales, acos / tacos
+     *  RatioJson) plus adOrders, orders, returns, final, netSales, cpc. */
+    totals30: totalsJson(acct30),
+    totals7: totalsJson(acct7),
+    /** Up to 5 SKUs (Spend with GST > ₹500, 30 days) with the highest ACOS; acos is a fraction. */
     topWorstAcos: worstAcos(skuRows.map((r) => ({
       sku: r.sku, name: r.meta.name, spend: r.wA.spend, spendTax: r.wA.spendTax,
-      acos: acosRule({ spend: r.wA.spend, adRevenue: r.wA.adRevenue, sellingPrice: r.meta.price }),
+      acos: acosRule({ spend: r.wA.spend, adRevenue: r.wA.adRevenue, adOrders: r.wA.adUnits, sellingPrice: r.meta.price }),
     }))),
+    /** "⚠ Data availability" lines (ERP gap, empty tail, missing fk_orders days) for the mail notes. */
+    dataAvailabilityWarnings,
+    /** SKUs whose ACOS / TACOS is blank for lack of a valid selling price. */
+    missingPriceSkus,
     wastedSpend30: wastedSpend,
     /** Latest date any source has a row for, and how many days of the window
      *  trail past it. staleDays > 0 means the tail of both windows is empty —

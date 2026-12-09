@@ -2,6 +2,10 @@ import * as XLSX from "xlsx-js-style";
 import { CATEGORY_COLORS } from "@/lib/categoryMap";
 import { loadAmazonSkuPeriodData, EXCLUDED_CATEGORIES, type PeriodWindow } from "@/lib/amazonSkuPeriodData";
 import { grossOf as grossOfStat } from "@/lib/channelSalesReportRules";
+import { fetchAllRows } from "@/lib/historicalAnalysisReportExport";
+import { spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
+import { amazonAdRowsForReports } from "@/lib/amazonAdSourceRules";
+import { weekAdKpis, weeklyKpis, weekSalesTotals, weeklyKpiSheetRows, type WeeklyKpiPair } from "@/lib/weeklyEmailKpis";
 
 // SKU-wise Weekly Sales Report, built for the Weekly Report email attachment (and the weekly
 // download). Fixed to exactly two periods (last week / this week — the same windows the email
@@ -33,7 +37,7 @@ export type WeeklySkuPeriodData = Pick<
  *  source-specific lines. */
 export interface WeeklyChannel {
   name: string;
-  /** Header of the per-SKU sheet's sales column (defaults to "Total Sales"). */
+  /** Header of the per-SKU sheet's sales column (defaults to "Net Sales"). */
   salesHeader?: string;
   /** False when the channel has no returns data — the per-SKU sheet's return cells then read "Not tracked" instead of 0. */
   returnsTracked?: boolean;
@@ -51,15 +55,87 @@ export interface WeeklyChannel {
   methodNotes: string[];
 }
 
+/** One week's platform ad totals for the Sales & Ads Summary: spend WITHOUT GST, sum of ad sales
+ *  (actual + ad orders x price), ad orders. */
+export interface WeekAdTotals {
+  spend: number;
+  adSales: number;
+  adOrders: number;
+}
+
+/** The workbook's "Sales & Ads Summary" sheet (first sheet) — rendered from the same WeeklyKpis the
+ *  weekly mail body uses (weeklyEmailKpis.ts), so mail = attachment = download. */
+export function appendWeeklyKpiSheet(wb: XLSX.WorkBook, opts: { channelName: string; lastLabel: string; thisLabel: string; kpis: WeeklyKpiPair; notes?: string[] }) {
+  const { aoa, formats } = weeklyKpiSheetRows(opts.lastLabel, opts.thisLabel, opts.kpis);
+  const title = [`${opts.channelName} Weekly Sales — Sales & Ads Summary`];
+  const explain = [
+    "Ad spend is shown without GST and with GST (× 1.18). ACOS = spend without GST ÷ ad sales; TACOS = spend without GST ÷ GROSS sales; CPC = spend with GST ÷ ad orders. Gross Sales = order value before returns; Net Sales = Gross − returned units × price.",
+  ];
+  const rows: (string | number)[][] = [title, explain, [], ...aoa, [], ...(opts.notes || []).map((n) => [n])];
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  const HEAD = 3; // header row index in `rows`
+  ws["!cols"] = [{ wch: 46 }, { wch: 26 }, { wch: 26 }, { wch: 12 }];
+  if (ws.A1) ws.A1.s = { font: { bold: true, sz: 13, color: { rgb: "312E81" } } };
+  if (ws.A2) ws.A2.s = { font: { italic: true, color: { rgb: "4B5563" } } };
+  for (let c = 0; c < 4; c++) {
+    const addr = XLSX.utils.encode_cell({ r: HEAD, c });
+    if (ws[addr]) ws[addr].s = { font: { bold: true, color: { rgb: "FFFFFF" } }, fill: { fgColor: { rgb: "4F46E5" } }, alignment: { horizontal: c ? "center" : "left" } };
+  }
+  formats.forEach((f, i) => {
+    if (i === 0) return;
+    const r = HEAD + i;
+    const label = ws[XLSX.utils.encode_cell({ r, c: 0 })];
+    if (label) label.s = { font: { bold: true, color: { rgb: "111827" } } };
+    for (let c = 1; c <= 3; c++) {
+      const cell = ws[XLSX.utils.encode_cell({ r, c })];
+      if (!cell || typeof cell.v !== "number") continue;
+      const z = c === 3 ? "0.0%" : f === "money" ? "#,##0.00" : f === "pct" ? "0.00%" : f === "int" ? "#,##0" : "0.00";
+      cell.z = z;
+      cell.s = { numFmt: z, font: { bold: c === 2, color: { rgb: "111827" } } };
+    }
+  });
+  XLSX.utils.book_append_sheet(wb, ws, "Sales & Ads Summary");
+  // First sheet, so the headline numbers are what opens.
+  wb.SheetNames = ["Sales & Ads Summary", ...wb.SheetNames.filter((n) => n !== "Sales & Ads Summary")];
+}
+
+/** Amazon ad totals per week from the ONE Amazon ad-row source shared with the Daily Ad Spend and
+ *  Historical 7/30 reports (amazonAdRowsForReports): the daily combined upload per day with the SB/SD
+ *  cards, the Upload-page cards only for a day the daily upload lacks. A split-covered SB/SD campaign-day
+ *  is dropped whole (its spend and sales are already on the SP split rows). Spend is ex-GST. */
+export async function loadAmazonWeeklyAdTotals(periods: PeriodWindow[]): Promise<Record<string, WeekAdTotals>> {
+  const start = periods[0].start, end = periods[periods.length - 1].end;
+  /* eslint-disable @typescript-eslint/no-explicit-any */
+  const [spCard, sbCard, sdCard, daily] = await Promise.all([
+    fetchAllRows("barm_amazon_sp_advertised_product", (q: any) => q.gte("report_date", start).lte("report_date", end)),
+    fetchAllRows("barm_amazon_sb_campaign", (q: any) => q.gte("report_date", start).lte("report_date", end)),
+    fetchAllRows("barm_amazon_sd_campaign", (q: any) => q.gte("report_date", start).lte("report_date", end)),
+    fetchAllRows("barm_daily_am_ads", (q: any) => q.gte("report_date", start).lte("report_date", end)),
+  ]);
+  /* eslint-enable @typescript-eslint/no-explicit-any */
+  const src = amazonAdRowsForReports(spCard, sbCard, sdCard, daily);
+  const splitDays = spCampaignDays(src.spRows);
+  const notSplit = (r: Parameters<typeof isSplitCoveredCampaignRow>[0]) => !isSplitCoveredCampaignRow(r, splitDays);
+  const sb = src.sbRows.filter(notSplit), sd = src.sdRows.filter(notSplit);
+  return Object.fromEntries(periods.map((p) => [p.label, weekAdKpis(src.spRows, sb, sd, p.start, p.end)]));
+}
+
 const AMAZON_CHANNEL: WeeklyChannel = {
   name: "Amazon",
+  grossSalesHeader: "Gross Sales (order value)",
+  salesHeader: "Net Sales (Gross − returns × price)",
+  revenueLabel: "Net Sales",
+  totalRow: true,
   listingCheck: "listing status, buy box and search visibility",
   pulledAtNote: (dataPulledAt) =>
     `Data pulled at: ${dataPulledAt} (compare against the Historical Analysis Report's own "Data pulled at" — a per-SKU difference between the two files is expected, not a bug, when they were generated far enough apart to see different uploads).`,
   methodNotes: [
-    "Orders/returns are bucketed by IST calendar day (purchase_datetime / return_date shifted +5:30), matching the Historical Analysis Report's convention, not by the raw UTC date — an order or return from the last ~5.5 hours of the UTC day would otherwise land on the wrong day in one report but not the other.",
-    "All Returns = AM returns + FBA returns + SellerFlex returns (each SF return counted once — the MIS table stores repeat uploads of the same return). Customer Returns excludes courier RTO / undelivered parcels from all three.",
-    "Total Orders = Orders − All Returns, left UNCLAMPED — it can go negative for a SKU that had a return recorded this period with no matching order in it (the order belongs to an earlier period). Matches the Historical Analysis Report's 'Final' column, which is unclamped for the same reason.",
+    "Orders come from the ERP order table (amazon_orders) ONLY — never mixed with the daily 'AM ord' upload — strictly within the selected dates. The range is never extended or changed; when it runs past the ERP data a data-availability warning is shown above.",
+    "Orders/returns are bucketed by IST calendar day (purchase_datetime / return_date shifted +5:30), matching the Historical Analysis Report's convention, not by the raw UTC date.",
+    "All Returns = AM returns + FBA returns + SellerFlex returns, every distinct return (each SF return counted once — the MIS table stores repeat uploads), each order line capped at the units ordered on it — the same rule the Historical 7/30 report uses, so both count the same returns for the same dates. Customer Returns excludes courier RTO / undelivered parcels.",
+    "Total Orders = Orders − All Returns, left UNCLAMPED — it can go negative for a SKU that had a return recorded this period with no matching order in it (the order belongs to an earlier period).",
+    "GROSS vs NET: 'Gross Sales (order value)' = Amazon's item-price (line total) of every non-cancelled order line in the week, before returns — the same figure the Historical 7-day block calls Total Sales; a Pending line with no price yet counts quantity × listing price. 'Net Sales' = Gross − returned units × price (Price = Gross ÷ Orders). Growth %, the health scores and every recommendation use Net Sales; TACOS uses Gross.",
+    "Advertising (Sales & Ads Summary): spend from the same Amazon ad source as the Daily Ad Spend and Historical reports, without GST; with GST = × 1.18. Ad Sales = Sponsored Products 7-day sales + Brands sales + Display sales. Ad Orders = Sponsored Products 7-day units. CPC = spend with GST ÷ ad orders.",
   ],
 };
 
@@ -75,8 +151,12 @@ export async function buildWeeklySalesWorkbookFromHistorical(opts: {
   lastWeek: { start: string; end: string };
 }) {
   const periods = weeklyPeriods(opts.thisWeek, opts.lastWeek);
-  const data = await loadAmazonSkuPeriodData({ periods });
-  return renderWeeklySalesWorkbook({ ...opts, periods, data, channel: AMAZON_CHANNEL });
+  // ERP ONLY (user rule, 9 Dec 2026): amazon_orders + the ERP return tables, never the daily upload.
+  const [data, adTotals] = await Promise.all([
+    loadAmazonSkuPeriodData({ periods, erpOnly: true }),
+    loadAmazonWeeklyAdTotals(periods),
+  ]);
+  return renderWeeklySalesWorkbook({ ...opts, periods, data, channel: AMAZON_CHANNEL, adTotals });
 }
 
 export function renderWeeklySalesWorkbook(opts: {
@@ -85,6 +165,9 @@ export function renderWeeklySalesWorkbook(opts: {
   periods: PeriodWindow[];
   data: WeeklySkuPeriodData;
   channel: WeeklyChannel;
+  /** Platform ad totals per period label (spend ex-GST, sum of ad sales, ad orders). Omitted = the
+   *  platform has no ad data (Shopify, BARM): spend 0, ACOS / TACOS 0.00%. */
+  adTotals?: Record<string, WeekAdTotals> | null;
 }) {
   const { thisWeek, lastWeek, periods, channel } = opts;
   const {
@@ -380,10 +463,11 @@ export function renderWeeklySalesWorkbook(opts: {
   const growthConsistency = scoredCats.length > 0 ? Math.max(growingCatsCount, decliningCatsCount) / scoredCats.length : 0;
   const growthConfidencePct = Math.round(30 + growthConsistency * 40);
 
-  // Gross (before returns) totals — only for a channel with a separate gross column (Meesho);
-  // every score/decision above stays on totalSales (net for that channel).
-  const hasGross = !!channel.grossSalesHeader;
-  const grossOf = (label: string) => visibleRows.reduce((t, p) => t + (p.periods[label]?.grossSales || 0), 0);
+  // Gross (before returns) and Net (after returns) are both shown on every channel (user, 9 Dec 2026);
+  // every score/decision above stays on totalSales (Net Sales).
+  const hasGross = true;
+  const grossHeader = channel.grossSalesHeader ?? "Gross Sales";
+  const grossOf = (label: string) => visibleRows.reduce((t, p) => t + grossOfStat(p.periods[label]), 0);
   const totalThisGross = grossOf(thisLabel);
   const totalLastGross = grossOf(lastLabel);
   const grossGrowth = totalLastGross > 0 ? totalThisGross / totalLastGross - 1 : totalThisGross > 0 ? 1 : 0;
@@ -406,7 +490,7 @@ export function renderWeeklySalesWorkbook(opts: {
   const headerRow2: any[] = ["", "", ""];
   periods.forEach(() => {
     headerRow1.push(...Array(COLS_PER_PERIOD).fill(""));
-    headerRow2.push("Orders", "All Returns", "Customer Returns", "Total Orders", "Price", ...(hasGross ? [channel.grossSalesHeader] : []), channel.salesHeader ?? "Total Sales", "Growth %");
+    headerRow2.push("Orders", "All Returns", "Customer Returns", "Total Orders", "Price", ...(hasGross ? [grossHeader] : []), channel.salesHeader ?? "Net Sales", "Growth %");
   });
   periods.forEach((pd, i) => { headerRow1[LEAD_COLS + i * COLS_PER_PERIOD] = pd.label; });
 
@@ -431,7 +515,7 @@ export function renderWeeklySalesWorkbook(opts: {
       const totalSales = stat?.totalSales || 0;
       const growth = prevTotalSales !== null && prevTotalSales !== 0 ? (totalSales - prevTotalSales) / prevTotalSales : "";
       const noReturns = channel.returnsTracked === false ? "Not tracked" : null;
-      rowData.push(orders, noReturns ?? allReturns, noReturns ?? returns, totalOrders, price, ...(hasGross ? [stat?.grossSales || 0] : []), totalSales, growth);
+      rowData.push(orders, noReturns ?? allReturns, noReturns ?? returns, totalOrders, price, ...(hasGross ? [grossOfStat(stat)] : []), totalSales, growth);
       prevTotalSales = totalSales;
     });
     aoa.push(rowData);
@@ -448,7 +532,7 @@ export function renderWeeklySalesWorkbook(opts: {
       const noReturns = channel.returnsTracked === false ? "Not tracked" : null;
       row.push(
         sum((s) => s.orders), noReturns ?? sum((s) => s.allReturns), noReturns ?? sum((s) => s.returns), sum((s) => s.totalOrders), "",
-        ...(hasGross ? [sum((s) => s.grossSales || 0)] : []), sales, prev !== null && prev !== 0 ? (sales - prev) / prev : ""
+        ...(hasGross ? [sum((s) => grossOfStat(s))] : []), sales, prev !== null && prev !== 0 ? (sales - prev) / prev : ""
       );
       prev = sales;
     });
@@ -996,11 +1080,11 @@ export function renderWeeklySalesWorkbook(opts: {
     const catHeader2: any[] = [""];
     periods.forEach(() => {
       catHeader1.push(...Array(CAT_COLS_PER_PERIOD).fill(""));
-      catHeader2.push("Sales", "Units", "Growth %");
+      catHeader2.push("Net Sales", "Units", "Growth %");
     });
     periods.forEach((pd, i) => { catHeader1[1 + i * CAT_COLS_PER_PERIOD] = pd.label; });
     catHeader1.push("", "", "");
-    catHeader2.push("Total Sales", "Total Units", "Share %");
+    catHeader2.push("Net Sales", "Total Units", "Share %");
     // Enhanced per-category columns — additive only, appended after the existing Totals columns so
     // every column position/format above is untouched.
     const EXTRA_COLS = 6;
@@ -1780,7 +1864,7 @@ export function renderWeeklySalesWorkbook(opts: {
       [channel.pulledAtNote(dataPulledAt)],
       [""],
       ...(staleDays > 0
-        ? [[`⚠ READ THIS FIRST — the uploaded/synced Orders data only reaches ${fmtDot(dataThrough!)}, but "this week" runs to ${fmtDot(thisWeek.end)}. So this week is measured over ${Math.max(0, 7 - staleDays)} day(s) of data against a full 7 for last week, and EVERY Growth % below is therefore far more negative than reality. This is missing data, not falling demand. Either sync/upload newer orders, or set the dashboard end date to ${fmtDot(dataThrough!)} and regenerate.`]]
+        ? [[`⚠ READ THIS FIRST — data availability: the order data only reaches ${fmtDot(dataThrough!)}, but "this week" runs to ${fmtDot(thisWeek.end)}. The selected range is kept as is (never extended or shifted), so this week is measured over ${Math.max(0, 7 - staleDays)} day(s) of data against a full 7 for last week, and EVERY Growth % below is therefore more negative than reality. This is missing data, not falling demand. Regenerate once the order table covers the full week, or pick an end date of ${fmtDot(dataThrough!)}.`]]
         : []),
       ...returnCoverageWarnings.map((w) => [w]),
       ...channel.methodNotes.map((n) => [n]),
@@ -1808,11 +1892,33 @@ export function renderWeeklySalesWorkbook(opts: {
     });
   }
 
+  // ── Sales & Ads Summary — the platform KPIs the weekly mail body shows, from this workbook's own rows
+  // (Gross / Net / units / returns over exactly the visible rows) and the platform ad totals.
+  const kpiFor = (label: string) => {
+    const t = weekSalesTotals(visibleRows, label);
+    const ad = opts.adTotals?.[label];
+    const returnsTracked = channel.returnsTracked !== false;
+    return weeklyKpis({
+      units: t.units, allReturns: returnsTracked ? t.allReturns : 0,
+      customerReturns: returnsTracked ? t.customerReturns : undefined, returnsTracked,
+      grossSales: t.grossSales, netSales: t.netSales,
+      hasAds: !!opts.adTotals, spend: ad?.spend || 0, adSales: ad?.adSales || 0, adOrders: ad?.adOrders || 0,
+    });
+  };
+  const kpis: WeeklyKpiPair = { last: kpiFor(lastLabel), now: kpiFor(thisLabel) };
+  appendWeeklyKpiSheet(wb, {
+    channelName: channel.name, lastLabel, thisLabel, kpis,
+    notes: [
+      ...(!opts.adTotals ? [`${channel.name} has no ad data in this report, so ad spend reads 0 and ACOS / TACOS read 0.00%.`] : []),
+      ...returnCoverageWarnings.filter((w) => w.startsWith("⚠ Data availability")),
+    ],
+  });
+
   const filename = `${channel.name}_Weekly_Sales_Report_${lastWeek.start}_to_${thisWeek.end}.xlsx`;
   // The same visible rows, with the Product Master name/department the sheets use, so the email's
   // movers and department lines can't diverge from the attachment either.
   const productPeriods = visibleRows.map((p) => ({ sku: p.sku, name: p.name, category: catBySku.get(p.sku) || "Other", periods: p.periods }));
-  return { wb, filename, dataThrough, staleDays, periodTotals, productPeriods, returnCoverageWarnings };
+  return { wb, filename, dataThrough, staleDays, periodTotals, productPeriods, returnCoverageWarnings, kpis };
 }
 
 // Browser entry point (Upload Reports page) — same "this week vs last week" windows the email

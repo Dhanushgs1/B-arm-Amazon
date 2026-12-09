@@ -1,52 +1,58 @@
 import * as XLSX from "xlsx-js-style";
 import type { PeriodWindow } from "@/lib/amazonSkuPeriodData";
 import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
-import { ratioCell, extractEstimatedCells, applyEstimatedFormats, PCT_FMT, NA, type Ratio } from "@/lib/acosTacosRules";
-import { meeshoWindowRatios, historicalTotals, worstAcos, type HistoricalTotals, type WorstAcosEntry } from "@/lib/historicalReportRatios";
+import { ratioCell, PCT_FMT, type Ratio } from "@/lib/acosTacosRules";
+import { worstAcos, type HistoricalTotals, type WorstAcosEntry } from "@/lib/historicalReportRatios";
+import {
+  ACOS_TACOS_SHEET_NAME, AUDIT_SHEET_NAME, acosTacosRow, acosTacosTotals, buildAcosTacosAoa, acosTacosWorksheet, auditWorksheet, acosTacosNotes,
+  type AcosTacosRow, type AcosTacosSkuInput, type AcosTacosWindowInput, type AcosTacosWindowTotals,
+} from "@/lib/historicalAcosTacosSheet";
 
 // Historical 7/30 Days Analysis Report for Meesho and Shopify — per SKU, 30-day block then 7-day
-// block, both ending on the selected date, built from the same per-SKU loaders the Weekly Sales
-// Report uses (meeshoSkuPeriodData.ts / shopifySkuPeriodData.ts). Amazon and Flipkart keep their own
-// builders (historicalAnalysisReportExport.ts / flipkartHistoricalReportExport.ts).
+// block, both ending on the selected date (never moved), built from the same per-SKU loaders the
+// Weekly Sales Report uses (meeshoSkuPeriodData.ts / shopifySkuPeriodData.ts). Amazon and Flipkart
+// keep their own builders (historicalAnalysisReportExport.ts / flipkartHistoricalReportExport.ts).
 //
-// ACOS / TACOS follow the CEO-approved rules (acosTacosRules.ts, via historicalReportRatios.ts).
-// Spend is ALWAYS ad spend excl. GST; Spend+Tax and CPC are display columns only.
-//   Meesho  ACOS  = Spend ÷ (Ad Orders × Price) — the ad export has "Orders by ad" but no ₹
-//                   revenue, so ACOS is ALWAYS Estimated; Spend ÷ Price when there are no ad
-//                   orders; N/A when nothing was spent (or no price).
-//           TACOS = Spend ÷ Total Sales, Total Sales = Σ Quantity × Supplier Listed Price of the
-//                   window's non-cancelled order lines (real order values) — Actual; N/A at 0.
-//           GRAND TOTAL ACOS = Σ Spend ÷ Σ (Ad Orders × Price) (Est.), TACOS = Σ Spend ÷ Σ Total Sales.
-//   Shopify Google / Meta ad spend is not split per product and the report reads no channel-level
-//           ad revenue, so Spend, Ad Sales, ACOS and TACOS are N/A on every row and the total.
+// ACOS / TACOS / CPC follow the ONE rule set (acosTacosRules.ts, user spec 9 Dec 2026) through
+// historicalAcosTacosSheet.ts. Spend is ALWAYS ad spend WITHOUT GST; Spend with GST = × 1.18.
+//   Meesho  Ad Sales = "Orders by ad" × selling price (the ad export has no ₹ revenue).
+//           ACOS = Spend ÷ Ad Sales; spend but no ad orders → Spend ÷ price; no spend → 0%.
+//           Total Sales = Σ Quantity × Supplier Listed Price of the window's non-cancelled ERP order
+//           lines (meesho_barm_ord only — Weekly / Historical use ERP tables only); TACOS = Spend ÷
+//           Total Sales (always computed for the selected range; a data-availability warning is shown
+//           when the range runs past the ERP data). Totals are Σ ÷ Σ.
+//   Shopify No ad spend data (Google / Meta spend is not split per product): Spend 0, ACOS / TACOS 0.00%.
+// No cell, header, note or payload text here says "Est.", "Estimated" or "N/A".
 
 export type HistoricalChannel = "meesho" | "shopify";
 
 const GST = 1.18;
 
-const CHANNEL_INFO: Record<HistoricalChannel, { name: string; hasAds: boolean; notes: string[] }> = {
+const CHANNEL_INFO: Record<HistoricalChannel, { name: string; hasAds: boolean; erpTable: string; notes: string[] }> = {
   meesho: {
     name: "Meesho",
     hasAds: true,
+    erpTable: "meesho_barm_ord",
     notes: [
-      "Sources (Supabase): meesho_barm_ord + barm_daily_ms_barm_orders (Units, Orders, Total Sales, Price), meesho_barm_return_intransit / _ofd / _delivered (Returns), barm_daily_ms_barm_ads (Spend, Orders by ad) — the same data as the Meesho Weekly Sales Report.",
+      "Sources (Supabase), ERP tables only (Weekly / Historical rule, 9 Dec 2026): meesho_barm_ord (Units, Orders, Total Sales, Price — the daily upload table barm_daily_ms_barm_orders is NOT merged in), meesho_barm_return_intransit / _ofd / _delivered (Returns), barm_daily_ms_barm_ads (Ad Spend, Orders by ad).",
       "Units = units ordered by Order Date, every status except CANCELLED, each Sub Order No once at its latest status. Returns = all returns (customer + courier RTO) by Return Created Date.",
-      "Total Sales = Σ Quantity × Supplier Listed Price (Incl. GST + Commission) over the window's non-cancelled order lines — real order values, gross (before returns). Price = Total Sales ÷ Units.",
-      "Ad Spend = the Meesho ad export's Spend (excl. GST). Spend+Tax = Spend × 1.18 (display only). CPC = Spend+Tax ÷ Ad Orders (Spend+Tax when there are none) — display only.",
-      "ACOS (Est.) — the Meesho ad export reports an order count ('Orders by ad') but NO ₹ ad revenue, so every Meesho ACOS is an ESTIMATE: Ad Sales (Est.) = Ad Orders × Price, ACOS = Spend ÷ Ad Sales (Est.); with spend but no ad orders, ACOS = Spend ÷ Price (one sale's worth). N/A when nothing was spent or there is no price. Estimated cells are italic with '(Est.)' after the percent.",
-      "TACOS = Spend ÷ Total Sales (Actual — Total Sales are real order values); N/A when Total Sales is 0.",
-      "PRICE (9 Dec 2026, same rule as the Daily Ad Spend and Weekly reports — meeshoPriceRules.ts): each window block has its own Price = the quantity-weighted Supplier Listed Price of that window's non-cancelled orders; a SKU with no sale in the window uses its latest earlier order's listed price; no price → ACOS N/A. The scraped meesho_price_marketing price is not used (last updated 3 Sep 2026, above the actual order prices). The Price column at the left is the 30-day price.",
-      "GRAND TOTAL: ACOS = Σ Spend ÷ Σ Ad Sales (Est.) (Est.); TACOS = Σ Spend ÷ Σ Total Sales — sums, never an average of the row percentages. Spend on a SKU with no ad orders adds to Σ Spend but not to Σ Ad Sales (Est.).",
+      "Total Sales = Σ Quantity × Supplier Listed Price (Incl. GST + Commission) over the window's non-cancelled order lines — real order values, gross (before returns). Net Sales = Total Sales − Returns × Price.",
+      "Ad Spend = the Meesho ad export's Spend (without GST). Spend with GST = Spend × 1.18. CPC = Spend with GST ÷ Ad Orders (Spend with GST when there are no ad orders).",
+      "ACOS — the Meesho ad export reports an order count ('Orders by ad') but no ₹ ad revenue, so Ad Sales = Ad Orders × Price and ACOS = Spend ÷ Ad Sales; with spend but no ad orders, ACOS = Spend ÷ Price (one sale). No spend → 0.00%. No valid price → the cell is left blank and the SKU is listed below.",
+      "TACOS = Spend ÷ Total Sales; with spend but no orders, Spend ÷ Price. No spend → 0.00%.",
+      "PRICE (same rule as the Daily Ad Spend and Weekly reports — meeshoPriceRules.ts): each window has its own Price = the quantity-weighted Supplier Listed Price of that window's non-cancelled orders; a SKU with no sale in the window uses its latest earlier order's listed price. The scraped meesho_price_marketing price is not used. The Price column at the left is the 30-day price.",
+      "GRAND TOTAL: ACOS = Σ Spend ÷ Σ Ad Sales; TACOS = Σ Spend ÷ Σ Total Sales — sums, never an average of the row percentages. A SKU with ad spend but no order in the 30 days still gets a row, so Σ Spend is the whole ad export's spend.",
     ],
   },
   shopify: {
     name: "Shopify",
     hasAds: false,
+    erpTable: "Shopify orders",
     notes: [
       "Source: live Shopify orders (webhook feed), read the same way as the Shopify tab — India-time order day, test and cancelled orders left out.",
       "Units = quantity − refunded quantity per product · variant. Total Sales = order total (incl. tax and shipping) shared across the order's products by line value. Price = Total Sales ÷ Units.",
-      "Returns are not in the Shopify feed (Final = Units).",
-      "Google / Meta ad spend is not split per product, and this report reads no channel-level ad spend or ad revenue, so Spend, Ad Sales, ACOS and TACOS read N/A on every row and on the GRAND TOTAL (nothing is allocated or estimated).",
+      "Returns are not in the Shopify feed (Final = Units, Net Sales = Total Sales).",
+      "No ad spend data for Shopify: Google / Meta ad spend is not split per product, so Spend, Ad Orders, Ad Sales and CPC are 0 and ACOS / TACOS read 0.00% on every row and on the GRAND TOTAL (nothing is allocated).",
     ],
   },
 };
@@ -58,17 +64,20 @@ function isoAdd(iso: string, days: number): string {
 }
 const dot = (iso: string) => iso.split("-").reverse().join(".");
 
-async function loadFor(channel: HistoricalChannel, period: PeriodWindow): Promise<WeeklySkuPeriodData> {
+type LoadedData = WeeklySkuPeriodData & { priceOf?: PriceOf; adSkus?: string[] };
+
+async function loadFor(channel: HistoricalChannel, period: PeriodWindow): Promise<LoadedData> {
   if (channel === "meesho") {
     const { loadMeeshoSkuPeriodData } = await import("@/lib/meeshoSkuPeriodData");
-    return loadMeeshoSkuPeriodData({ periods: [period] });
+    // ERP tables only (meesho_barm_ord), strictly the selected window.
+    return loadMeeshoSkuPeriodData({ periods: [period], erpOnly: true });
   }
   const { loadShopifySkuPeriodData } = await import("@/lib/shopifySkuPeriodData");
   return loadShopifySkuPeriodData({ periods: [period] });
 }
 
 interface WinRow {
-  /** Ad spend excl. GST. */
+  /** Ad spend WITHOUT GST. */
   spend: number;
   spendTax: number;
   adOrders: number;
@@ -81,9 +90,11 @@ interface WinRow {
   price: number;
 }
 
-function windowRow(data: WeeklySkuPeriodData, sku: string, label: string, win?: PeriodWindow): WinRow {
+type PriceOf = (sku: string, start: string, end: string) => { price: number; source: string };
+
+function windowRow(data: LoadedData, sku: string, label: string, win: PeriodWindow, hasAds: boolean): WinRow {
   const p = data.visibleRows.find((r) => r.sku === sku)?.periods[label];
-  const ads = data.adsOf(sku, label) as { spend?: number; adUnits?: number } | undefined;
+  const ads = hasAds ? (data.adsOf(sku, label) as { spend?: number; adUnits?: number } | undefined) : undefined;
   const units = p?.orders || 0;
   const returns = p?.allReturns || 0;
   const sales = p?.grossSales ?? p?.totalSales ?? 0;
@@ -99,19 +110,24 @@ function windowRow(data: WeeklySkuPeriodData, sku: string, label: string, win?: 
     sales,
     // Meesho: the shared price rule for THIS window (meeshoPriceRules.ts) — the same price the Daily
     // Ad Spend and Weekly reports use for the same SKU and dates. Shopify: its own average order value.
-    price: priceOfData(data) && win ? priceOfData(data)!(sku, win.start, win.end).price : units > 0 ? sales / units : 0,
+    price: data.priceOf ? data.priceOf(sku, win.start, win.end).price : units > 0 ? sales / units : 0,
   };
 }
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
-type PriceOf = (sku: string, start: string, end: string) => { price: number; source: string };
-const priceOfData = (data: WeeklySkuPeriodData): PriceOf | undefined => (data as WeeklySkuPeriodData & { priceOf?: PriceOf }).priceOf;
-const NA_RATIO: Ratio = { value: null, basis: "N/A" };
 
-/** ACOS / TACOS / estimated ad sales of one window, by the approved rules. */
-function windowRatios(w: WinRow, price: number, hasAds: boolean, salesIncomplete = false): { acos: Ratio; tacos: Ratio; adSalesEst: number } {
-  if (!hasAds) return { acos: NA_RATIO, tacos: NA_RATIO, adSalesEst: 0 };
-  return meeshoWindowRatios({ spend: w.spend, adOrders: w.adOrders, price, totalRevenue: w.sales, salesIncomplete });
+const toWindowInput = (w: WinRow): AcosTacosWindowInput => ({
+  spend: w.spend, spendTax: w.spendTax, adOrders: w.adOrders, adRevenue: 0,
+  orders: w.units, returns: w.returns, totalSales: w.sales, price: r2(w.price),
+});
+
+/** Ratios of one window by the shared rules (Shopify: no ads → 0%). */
+const rowOf = (sku: string, name: string, w: WinRow, hasAds: boolean): AcosTacosRow => acosTacosRow(sku, "", name, toWindowInput(w), !hasAds);
+
+/** Data-availability warning when the selected range runs past the last order on file (pure). */
+export function dataAvailabilityWarning(o: { platform: string; table: string; dataThrough: string | null; endDate: string; staleDays: number }): string | null {
+  if (!(o.staleDays > 0) || !o.dataThrough) return null;
+  return `⚠ Data availability: ${o.platform} orders (${o.table}) only reach ${dot(o.dataThrough)}, but the selected range runs to ${dot(o.endDate)} — the last ${o.staleDays} day(s) of each window have no order data yet (missing, not zero). The range is not changed: Total Sales cover only the days on file while ad spend covers the whole range, so TACOS reads high until those days are loaded.`;
 }
 
 export async function buildChannelHistoricalReportWorkbook(opts: { channel: HistoricalChannel; endDate: string }) {
@@ -124,14 +140,16 @@ export async function buildChannelHistoricalReportWorkbook(opts: { channel: Hist
     throw new Error(`No ${info.name} orders between ${win30.start} and ${win30.end}. Pick an end date the data covers.`);
   }
 
-  // Rows: every SKU active in the 30-day window (the 7-day window is inside it), sorted by 30-day sales.
+  // Rows: every SKU active in the 30-day window (the 7-day window is inside it), sorted by 30-day
+  // sales, then every SKU with ad spend but no visible sale row (so Σ Spend is the whole ad export).
   const skus = d30.rowsByCategory.map((r) => r.sku);
+  const known = new Set(skus);
+  const adOnlySkus = info.hasAds ? [...new Set([...(d30.adSkus ?? []), ...(d7.adSkus ?? [])])].filter((s) => !known.has(s)).sort() : [];
+  const allSkus = [...skus, ...adOnlySkus];
   const nameOf = new Map(d30.visibleRows.map((r) => [r.sku, r.name]));
-  const WIN_COLS = info.hasAds
-    ? ["Price", "Spend", "Spend+Tax", "Ad Orders", "Ad Sales (Est.)", "Units", "Orders", "Returns", "Final", "Total Sales", "CPC", "ACOS", "TACOS"]
-    : ["Spend", "Ad Sales", "Units", "Orders", "Returns", "Final", "Total Sales", "ACOS", "TACOS"];
+  const WIN_COLS = ["Price", "Spend", "Spend+Tax", "Ad Orders", "Ad Sales", "Units", "Orders", "Returns", "Final", "Total Sales", "Net Sales", "CPC", "ACOS", "TACOS"];
   const ratioCols = WIN_COLS.map((h, i) => (h === "ACOS" || h === "TACOS" ? i : -1)).filter((i) => i >= 0);
-  const moneyCols = WIN_COLS.map((h, i) => (["Price", "Spend", "Spend+Tax", "Ad Sales (Est.)", "Total Sales", "CPC"].includes(h) ? i : -1)).filter((i) => i >= 0);
+  const moneyCols = WIN_COLS.map((h, i) => (["Price", "Spend", "Spend+Tax", "Ad Sales", "Total Sales", "Net Sales", "CPC"].includes(h) ? i : -1)).filter((i) => i >= 0);
   const LEAD = ["Category", "Product", "SKU ID", "Price"];
   const label30 = `Last 30 days (${dot(win30.start)} – ${dot(win30.end)})`;
   const label7 = `Last 7 days (${dot(win7.start)} – ${dot(win7.end)})`;
@@ -140,61 +158,46 @@ export async function buildChannelHistoricalReportWorkbook(opts: { channel: Hist
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const aoa: any[][] = [header0, header1];
 
-  const emptyTot = () => ({ spend: 0, spendTax: 0, adOrders: 0, adSalesEst: 0, units: 0, orders: 0, returns: 0, final: 0, sales: 0 });
-  const tot = { 30: emptyTot(), 7: emptyTot() };
+  const rows30: AcosTacosRow[] = [];
+  const rows7: AcosTacosRow[] = [];
+  const skuInputs: AcosTacosSkuInput[] = [];
+  const unitTot = { 30: { orders: 0 }, 7: { orders: 0 } };
   const worstCandidates: { sku: string; name: string; spend: number; spendTax: number; acos: Ratio }[] = [];
 
-  for (const sku of skus) {
-    const w30 = windowRow(d30, sku, win30.label, win30);
-    const w7 = windowRow(d7, sku, win7.label, win7);
+  const cells = (w: WinRow, r: AcosTacosRow) => [
+    r.price > 0 ? r.price : "", r2(r.spend), r2(r.spendTax), r.adOrders, r2(r.adSales), w.units, w.orders, w.returns, w.final,
+    r2(r.totalSales), r2(r.netSales), r2(r.cpc), ratioCell(r.acos), ratioCell(r.tacos),
+  ];
+  for (const sku of allSkus) {
+    const name = nameOf.get(sku) || sku;
+    const w30 = windowRow(d30, sku, win30.label, win30, info.hasAds);
+    const w7 = windowRow(d7, sku, win7.label, win7, info.hasAds);
+    const a30 = rowOf(sku, name, w30, info.hasAds);
+    const a7 = rowOf(sku, name, w7, info.hasAds);
+    rows30.push(a30);
+    rows7.push(a7);
+    skuInputs.push({ sku, productId: "", name, w30: toWindowInput(w30), w7: toWindowInput(w7) });
     const price = r2(w30.price || w7.price);
-    const cells = (w: WinRow) => {
-      // Freshness rule (historicalReportRatios.ts): orders ending before the window end → TACOS N/A.
-      const m = windowRatios(w, r2(w.price), info.hasAds, d30.staleDays > 0);
-      if (!info.hasAds) return [NA, NA, w.units, w.orders, w.returns, w.final, r2(w.sales), ratioCell(m.acos), ratioCell(m.tacos)];
-      const cpc = w.adOrders > 0 ? w.spendTax / w.adOrders : w.spendTax;
-      return [
-        r2(w.price), r2(w.spend), r2(w.spendTax), w.adOrders, r2(m.adSalesEst), w.units, w.orders, w.returns, w.final, r2(w.sales),
-        r2(cpc), ratioCell(m.acos), ratioCell(m.tacos),
-      ];
-    };
-    aoa.push([d30.catBySku.get(sku) || "Uncategorised", nameOf.get(sku) || sku, sku, price, ...cells(w30), ...cells(w7)]);
-    for (const [k, w] of [[30, w30], [7, w7]] as const) {
-      const t = tot[k];
-      t.spend += w.spend; t.spendTax += w.spendTax; t.adOrders += w.adOrders; t.units += w.units; t.orders += w.orders;
-      t.returns += w.returns; t.final += w.final; t.sales += w.sales;
-      t.adSalesEst += windowRatios(w, r2(w.price), info.hasAds).adSalesEst;
-    }
-    if (info.hasAds) {
-      worstCandidates.push({ sku, name: nameOf.get(sku) || sku, spend: w30.spend, spendTax: w30.spendTax, acos: windowRatios(w30, r2(w30.price), true).acos });
-    }
+    aoa.push([d30.catBySku.get(sku) || (known.has(sku) ? "Uncategorised" : "Ad spend, no order"), name, sku, price > 0 ? price : "", ...cells(w30, a30), ...cells(w7, a7)]);
+    if (info.hasAds) worstCandidates.push({ sku, name, spend: w30.spend, spendTax: w30.spendTax, acos: a30.acos });
   }
   // An order with several products counts once in the GRAND TOTAL (the per-SKU Orders add up to more).
   const distinctOrders = (data: WeeklySkuPeriodData, label: string) => {
     const ids = new Set<string>();
-    for (const sku of skus) data.orderIdsBySkuPeriod.get(`${sku}|${label}`)?.forEach((id) => ids.add(id));
+    for (const sku of allSkus) data.orderIdsBySkuPeriod.get(`${sku}|${label}`)?.forEach((id) => ids.add(id));
     return ids.size;
   };
-  tot[30].orders = distinctOrders(d30, win30.label);
-  tot[7].orders = distinctOrders(d7, win7.label);
+  unitTot[30].orders = distinctOrders(d30, win30.label);
+  unitTot[7].orders = distinctOrders(d7, win7.label);
   // Overall ratios from the sums (never an average of row percentages).
-  const totalsOf = (t: (typeof tot)[30]) =>
-    historicalTotals({
-      spend: t.spend, spendTax: t.spendTax, adRevenue: 0, estAdRevenue: t.adSalesEst,
-      totalRevenue: t.sales, noAds: !info.hasAds, salesIncomplete: d30.staleDays > 0,
-    });
-  const T30 = totalsOf(tot[30]);
-  const T7 = totalsOf(tot[7]);
-  const totCells = (t: (typeof tot)[30], T: ReturnType<typeof totalsOf>) =>
-    info.hasAds
-      ? [
-          "", r2(t.spend), r2(t.spendTax), t.adOrders, r2(t.adSalesEst), t.units, t.orders, t.returns, t.final, r2(t.sales),
-          r2(t.adOrders > 0 ? t.spendTax / t.adOrders : t.spendTax), ratioCell(T.acos), ratioCell(T.tacos),
-        ]
-      : [NA, NA, t.units, t.orders, t.returns, t.final, r2(t.sales), ratioCell(T.acos), ratioCell(T.tacos)];
-  aoa.push(["GRAND TOTAL", "", "", "", ...totCells(tot[30], T30), ...totCells(tot[7], T7)]);
+  const T30 = acosTacosTotals(rows30, !info.hasAds);
+  const T7 = acosTacosTotals(rows7, !info.hasAds);
+  const totCells = (T: AcosTacosWindowTotals, orders: number) => [
+    "", r2(T.spend), r2(T.spendTax), T.adOrders, r2(T.adSales), T.orders, orders, T.returns, T.final,
+    r2(T.totalSales), r2(T.netSales), r2(T.cpc), ratioCell(T.acos), ratioCell(T.tacos),
+  ];
+  aoa.push(["GRAND TOTAL", "", "", "", ...totCells(T30, unitTot[30].orders), ...totCells(T7, unitTot[7].orders)]);
 
-  const estCells = extractEstimatedCells(aoa);
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   const lastRow = aoa.length - 1;
   const n30 = LEAD.length, n7 = LEAD.length + WIN_COLS.length;
@@ -228,41 +231,70 @@ export async function buildChannelHistoricalReportWorkbook(opts: { channel: Hist
       }
     }
   }
-  // After the formats above, so "(Est.)" wins on estimated ratios.
-  applyEstimatedFormats(ws, estCells, XLSX.utils.encode_cell);
+
+  // ACOS & TACOS sheet (per SKU, both windows, platform total rows) + internal audit sheet.
+  const sheet = buildAcosTacosAoa({ platform: info.name, idHeader: "Product ID", label30, label7, skus: skuInputs, noAds: !info.hasAds });
+  const wsAt = acosTacosWorksheet(sheet);
+
+  // Data availability (selected range is never changed; the gap is reported instead).
+  const availability = dataAvailabilityWarning({ platform: info.name, table: info.erpTable, dataThrough: d30.dataThrough, endDate, staleDays: d30.staleDays });
+  const loaderWarnings = d30.returnCoverageWarnings.filter((w) => !(channel === "shopify" && /orders only reach/.test(w)));
+  const dataAvailabilityWarnings = [...(availability ? [availability] : []), ...loaderWarnings];
+  const missingPriceSkus = [...new Set(sheet.missingPrice.map((m) => m.sku))];
 
   const notes = [
     [`${info.name} Historical 7/30 Days Analysis Report`],
-    [`Both windows end on ${dot(endDate)}: Last 30 days = ${dot(win30.start)} – ${dot(win30.end)}, Last 7 days = ${dot(win7.start)} – ${dot(win7.end)}.`],
+    [`Both windows end on the selected date ${dot(endDate)} (never moved): Last 30 days = ${dot(win30.start)} – ${dot(win30.end)}, Last 7 days = ${dot(win7.start)} – ${dot(win7.end)}.`],
     [`Data pulled at: ${d30.dataPulledAt}.${d30.dataThrough ? ` Latest order on file: ${dot(d30.dataThrough)}.` : ""}`],
-    ...(d30.staleDays > 0 && d30.dataThrough ? [[`⚠ Orders only reach ${dot(d30.dataThrough)}, so the last ${d30.staleDays} day(s) of each window have no data (missing, not zero). TACOS reads N/A in both windows until those days are loaded (spend covers the whole window, sales would not).`]] : []),
+    ...dataAvailabilityWarnings.map((w) => [w]),
+    ...(missingPriceSkus.length
+      ? [[`⚠ No valid selling price for ${missingPriceSkus.length} SKU(s) with ad spend: ${missingPriceSkus.slice(0, 20).join(", ")}${missingPriceSkus.length > 20 ? " …" : ""}. Their ACOS / TACOS cells are blank (no price is invented); see the Calculation audit sheet.`]]
+      : []),
     ...info.notes.map((n) => [n]),
     ["Orders = distinct orders containing the product. The GRAND TOTAL counts each order once, so it is less than the sum of the rows when an order has several products."],
-    ["Final = Units − Returns. ACOS / TACOS cells are values (no formulas); spend in every ratio is ad spend EXCLUDING GST (CEO-approved rules, 9 Dec 2026). Never Spend ÷ 1: a ratio with nothing real to divide by reads N/A."],
-    ...d30.returnCoverageWarnings.map((w) => [w]),
+    ["Final = Units − Returns. ACOS / TACOS cells are values (no formulas); spend in every ratio is ad spend WITHOUT GST (user rules, 9 Dec 2026)."],
+    ...acosTacosNotes(info.name, {
+      noAds: !info.hasAds,
+      adSalesLine: "Ad Sales = Ad Orders ('Orders by ad') × Selling Price — the Meesho ad export has no ₹ ad revenue.",
+      totalSalesLine: `Total Orders on the "${ACOS_TACOS_SHEET_NAME}" sheet = units ordered (the Units column of the Analysis Report). Total Sales (gross) = the window's real order value, before returns.`,
+    }).map((n) => [n]),
   ];
   const wsNotes = XLSX.utils.aoa_to_sheet(notes);
   wsNotes["!cols"] = [{ wch: 160 }];
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "Analysis Report");
+  XLSX.utils.book_append_sheet(wb, wsAt, ACOS_TACOS_SHEET_NAME);
   XLSX.utils.book_append_sheet(wb, wsNotes, "Notes");
+  XLSX.utils.book_append_sheet(wb, auditWorksheet(sheet.audit), AUDIT_SHEET_NAME);
   const filename = `${info.name}_Historical_7-30_Days_Report_${endDate}.xlsx`;
-  // totals keep their old fields (units, orders, sales, spendTax …) and add the approved-rule ones
-  // (spend ex-GST, adRevenue, estAdRevenue, totalRevenue, acos / tacos as RatioJson).
-  const totalsJson = (t: (typeof tot)[30], T: ReturnType<typeof totalsOf>): HistoricalTotals & typeof t => ({ ...t, ...T.json });
+  // totals keep their old fields (units, orders, sales, spendTax, adSalesEst …) and carry the shared
+  // HistoricalTotals ones (spend ex-GST, adRevenue = Σ ad sales, totalRevenue, acos / tacos RatioJson),
+  // plus netSales / adSales / cpc. adSalesEst / estAdRevenue are kept for saved-payload compatibility.
+  const totalsJson = (T: AcosTacosWindowTotals, orders: number) => ({
+    adOrders: T.adOrders,
+    adSales: r2(T.adSales), adSalesEst: r2(T.adSales),
+    units: T.orders, orders, returns: T.returns, final: T.final,
+    sales: r2(T.totalSales), netSales: r2(T.netSales), cpc: r2(T.cpc),
+    ...T.json,
+  }) satisfies HistoricalTotals & Record<string, unknown>;
   const topWorstAcos: WorstAcosEntry[] = worstAcos(worstCandidates);
   return {
     wb,
     filename,
-    skuCount: skus.length,
+    skuCount: allSkus.length,
     win30,
     win7,
-    totals30: totalsJson(tot[30], T30),
-    totals7: totalsJson(tot[7], T7),
+    totals30: totalsJson(T30, unitTot[30].orders),
+    totals7: totalsJson(T7, unitTot[7].orders),
     dataThrough: d30.dataThrough,
     staleDays: d30.staleDays,
     topWorstAcos,
+    /** "⚠ Data availability" + return-coverage warnings, for the mail notes. */
+    dataAvailabilityWarnings,
+    /** SKUs whose ACOS / TACOS is blank for lack of a valid selling price. */
+    missingPriceSkus,
+    noAds: !info.hasAds,
   };
 }
 
