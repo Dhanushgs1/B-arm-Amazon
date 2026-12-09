@@ -12,8 +12,9 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import * as XLSX from "xlsx-js-style";
 import { checkSessionOrInternal, guard } from "@/lib/apiAuth";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
-import { WEEKLY_MONTHLY_RECIPIENTS } from "@/lib/channelSalesReportRules";
+import { WEEKLY_HISTORICAL_REPORT_RECIPIENTS } from "@/lib/channelSalesReportRules";
 import { meeshoWeeklyWindows } from "@/lib/meeshoWeeklySalesExport";
+import { overallAcos, tacos as tacosRule, ratioText, type Ratio } from "@/lib/acosTacosRules";
 
 export const config = { maxDuration: 300 };
 
@@ -72,6 +73,23 @@ const fmtLabel = (a: string, b: string) => {
   const f = (x: string) => new Date(x + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" });
   return `${f(a)} – ${f(b)}`;
 };
+type WeekAd = { spend: number; adRevenue: number; estAdRevenue: number };
+/** ACOS = Σ spend ÷ Σ ad revenue (Est. when only Meesho's ad orders × price exist), TACOS = Σ spend ÷
+ *  the week's total sales — the same acosTacosRules.ts the Excel uses; N/A when nothing to divide by. */
+function weekRatioRows(ad: { last: WeekAd; now: WeekAd; salesEstimated: boolean }, lastSales: number, nowSales: number) {
+  const a = (w: WeekAd) => overallAcos(w.spend, w.adRevenue, w.estAdRevenue);
+  const t = (w: WeekAd, sales: number): Ratio => {
+    const r = tacosRule(w.spend, sales);
+    return ad.salesEstimated && r.basis === "Actual" ? { ...r, basis: "Estimated" } : r;
+  };
+  const d = (x: Ratio, y: Ratio) => (x.value == null || y.value == null ? NaN : pctChange(x.value, y.value));
+  const al = a(ad.last), an = a(ad.now), tl = t(ad.last, lastSales), tn = t(ad.now, nowSales);
+  return [
+    { label: "Ad Spend (ex-GST)", lastStr: inr(ad.last.spend), thisStr: inr(ad.now.spend), deltaPct: pctChange(ad.last.spend, ad.now.spend), goodUp: false },
+    { label: "ACOS", lastStr: ratioText(al), thisStr: ratioText(an), deltaPct: d(al, an), goodUp: false },
+    { label: "TACOS", lastStr: ratioText(tl), thisStr: ratioText(tn), deltaPct: d(tl, tn), goodUp: false },
+  ];
+}
 function weeklyEmailData(o: {
   channel: string;
   products: EmailProduct[];
@@ -80,6 +98,9 @@ function weeklyEmailData(o: {
   salesLabel: string;
   returnsTracked: boolean;
   adSpend?: { label: string; last: number; now: number };
+  /** Week ad totals for the shared ACOS/TACOS rules: spend is ex-GST; adRevenue is the ads report's
+   *  own revenue (actual); estAdRevenue is Meesho's ad orders × price (no ₹ revenue in its ads data). */
+  ad?: { last: WeekAd; now: WeekAd; salesEstimated: boolean };
   notes: string[];
 }) {
   const sum = (label: string, f: (s: { orders: number; allReturns: number; totalSales: number }) => number) =>
@@ -95,6 +116,7 @@ function weeklyEmailData(o: {
     ...(o.adSpend
       ? [{ label: o.adSpend.label, lastStr: inr(o.adSpend.last), thisStr: inr(o.adSpend.now), deltaPct: pctChange(o.adSpend.last, o.adSpend.now), goodUp: false }]
       : []),
+    ...(o.ad ? weekRatioRows(o.ad, L.sales, T.sales) : []),
   ];
   const movers = o.products
     .map((p) => {
@@ -142,7 +164,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   if (report !== "weekly" && report !== "historical") return res.status(400).json({ error: "report must be weekly or historical" });
   const endDate = bodyEnd && /^\d{4}-\d{2}-\d{2}$/.test(bodyEnd) ? bodyEnd : yesterdayIst();
   const name = NAME[channel];
-  const to = WEEKLY_MONTHLY_RECIPIENTS.join(",");
+  const to = WEEKLY_HISTORICAL_REPORT_RECIPIENTS.join(",");
 
   try {
     let wb: XLSX.WorkBook, filename: string, subject: string, body: string;
@@ -160,6 +182,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       let salesLabel = "Total Sales";
       let returnsTracked = true;
       let adSpend: { label: string; last: number; now: number } | undefined;
+      let ad: { last: WeekAd; now: WeekAd; salesEstimated: boolean } | undefined;
       const notes: string[] = [];
       let staleDays = 0, dataThrough: string | null = null;
       if (channel === "flipkart") {
@@ -170,6 +193,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         salesLabel = "Sales (Price × Orders)";
         const adOf = (label: string) => built.productPeriods.reduce((a, p) => a + (p.periods[label]?.adSpendTax || 0), 0);
         adSpend = { label: "Ad Spend (incl. GST)", last: adOf(lastP.label), now: adOf(nowP.label) };
+        const wk = (label: string): WeekAd => built.productPeriods.reduce((a, p) => {
+          const s = p.periods[label];
+          return { spend: a.spend + (s?.adSpend || 0), adRevenue: a.adRevenue + (s?.adRevenue || 0), estAdRevenue: 0 };
+        }, { spend: 0, adRevenue: 0, estAdRevenue: 0 });
+        ad = { last: wk(lastP.label), now: wk(nowP.label), salesEstimated: true };
         notes.push("Flipkart's order report has no prices, so Sales = listing price × units ordered (before returns).");
         if (!built.hasListings) notes.push("⚠ No Flipkart Listings snapshot is uploaded, so Price and Sales read 0.");
         else {
@@ -186,8 +214,13 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         wb = built.wb; filename = built.filename; staleDays = built.staleDays; dataThrough = built.dataThrough;
         products = built.productPeriods;
         salesLabel = "Net Sales (after returns)";
-        const adOf = (label: string) => built.data.visibleRows.reduce((a, p) => a + (built.data.adsOf(p.sku, label)?.spend || 0), 0);
-        adSpend = { label: "Ad Spend", last: adOf(lastP.label), now: adOf(nowP.label) };
+        // Meesho ads carry no ₹ revenue: ACOS is Estimated on ad orders × that week's price.
+        const wk = (label: string): WeekAd => built.data.visibleRows.reduce((a, p) => {
+          const ads = built.data.adsOf(p.sku, label);
+          const price = p.periods[label]?.price || 0;
+          return { spend: a.spend + (ads?.spend || 0), adRevenue: 0, estAdRevenue: a.estAdRevenue + (Number((ads as { adUnits?: number } | undefined)?.adUnits) || 0) * price };
+        }, { spend: 0, adRevenue: 0, estAdRevenue: 0 });
+        ad = { last: wk(lastP.label), now: wk(nowP.label), salesEstimated: false };
       } else {
         const { buildShopifyWeeklySalesWorkbook } = await import("@/lib/shopifyWeeklySalesExport");
         const built = await buildShopifyWeeklySalesWorkbook({ thisWeek, lastWeek });
@@ -198,7 +231,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         notes.push("Shopify's feed has no returns data, so returns are not tracked here.");
       }
       if (staleDays > 0 && dataThrough) notes.push(`⚠ Orders only reach ${dot(dataThrough)}, so this week is missing ${staleDays} day(s) of data.`);
-      const email = weeklyEmailData({ channel: name, products, last: lastP, now: nowP, salesLabel, returnsTracked, adSpend, notes });
+      const email = weeklyEmailData({ channel: name, products, last: lastP, now: nowP, salesLabel, returnsTracked, adSpend, ad, notes });
       mailType = "weeklyReport";
       mailData = email.data;
       subject = `📈 ${name} Weekly Performance Report — ${dot(thisWeek.start)} to ${dot(thisWeek.end)}`;
@@ -218,7 +251,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           channel: name, currency: "INR", endDate: dot(endDate),
           win30Start: dot(isoAddDays(endDate, -29)), win7Start: dot(isoAddDays(endDate, -6)),
           skuCount: built.skuCount, pairCount: built.pairCount,
-          totalSpend30: built.spendTax30, totalSpend7: built.spendTax7, topWorstAcos: [], notes,
+          totalSpend30: built.spendTax30, totalSpend7: built.spendTax7,
+          topWorstAcos: built.topWorstAcos, totals30: built.totals30, totals7: built.totals7, notes,
         };
       } else {
         const { buildChannelHistoricalReportWorkbook } = await import("@/lib/channelHistoricalReportExport");
@@ -233,7 +267,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           skuCount: built.skuCount, units30: built.totals30.units,
           noAds: channel === "shopify", sales30: built.totals30.sales, sales7: built.totals7.sales,
           totalSpend30: built.totals30.spendTax, totalSpend7: built.totals7.spendTax,
-          topWorstAcos: built.topWorstAcos, notes,
+          topWorstAcos: built.topWorstAcos, totals30: built.totals30, totals7: built.totals7, notes,
         };
       }
       mailType = "historicalReport";

@@ -13,7 +13,7 @@ import * as XLSX from "xlsx-js-style";
 import { buildHistoricalAnalysisReportWorkbook, slimHistoricalWorkbookForEmail } from "@/lib/historicalAnalysisReportExport";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
-import { WEEKLY_MONTHLY_RECIPIENTS } from "@/lib/channelSalesReportRules";
+import { WEEKLY_HISTORICAL_REPORT_RECIPIENTS } from "@/lib/channelSalesReportRules";
 
 // See send-email.ts's own config comment — this route does the slow part (Supabase fetch across
 // 30/7-day windows) before even calling send-email, so it needs the same raised Vercel timeout.
@@ -72,11 +72,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   // While the platform reports are being tested, the Reports page "Send" goes to Dhanush only
   // (user, 1 Dec 2026) — no cc. DEFAULT_TO / DEFAULT_CC stay here for when the full list returns.
   void DEFAULT_TO; void DEFAULT_CC;
-  const toAddr = trusted && to !== undefined ? to : WEEKLY_MONTHLY_RECIPIENTS.join(",");
+  const toAddr = trusted && to !== undefined ? to : WEEKLY_HISTORICAL_REPORT_RECIPIENTS.join(",");
   const ccAddr = trusted && cc !== undefined ? cc : "";
 
   try {
-    const result = await buildHistoricalAnalysisReportWorkbook({ endDate, accountName });
+    // Same "Account:" line as the Reports page download (its B-ARM account), so download and mail match.
+    const result = await buildHistoricalAnalysisReportWorkbook({ endDate, accountName: accountName || "B-ARM" });
     // The emailed copy leaves out the raw upload dumps (slimHistoricalWorkbookForEmail) — the full
     // workbook was ~50 MB uncompressed and ~11.7 MB even compressed, while this request can carry at
     // most 4.5 MB. Same bookSST + DEFLATE options as the download.
@@ -111,6 +112,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           totalSpend30: result.totalSpend30,
           totalSpend7: result.totalSpend7,
           topWorstAcos: result.topWorstAcos,
+          totals30: result.totals30,
+          totals7: result.totals7,
         },
         attachments: [{ filename: result.filename, content: buf.toString("base64"), encoding: "base64" }],
       }),

@@ -87,10 +87,10 @@ test("Final is Orders minus Returns, subtracted once, with SellerFlex inside Ret
     orderedByLine: NONE,
   });
   const totals = computeGrandTotals(
-    [{ sku: "E", price: 100, spendTax: 0, advUnits: 0 }, { sku: "F", price: 100, spendTax: 0, advUnits: 0 }],
+    [{ sku: "E", spend: 0, spendTax: 0, advUnits: 0, adRevenue: 0 }, { sku: "F", spend: 0, spendTax: 0, advUnits: 0, adRevenue: 0 }],
     [
-      { sku: "E", price: 100, totalUnits: 0, orderUnits: 10, returns: r.bySku.get("E") || 0 },
-      { sku: "F", price: 100, totalUnits: 0, orderUnits: 4, returns: r.bySku.get("F") || 0 },
+      { sku: "E", totalUnits: 0, orderUnits: 10, returns: r.bySku.get("E") || 0, totalRevenue: 0 },
+      { sku: "F", totalUnits: 0, orderUnits: 4, returns: r.bySku.get("F") || 0, totalRevenue: 0 },
     ],
   );
   assert.equal(totals.returns, 4, "E 2 (AM) + F 2 (FBA 1 + SellerFlex 1)");

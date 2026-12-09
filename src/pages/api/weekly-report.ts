@@ -10,13 +10,14 @@ import { buildWeeklySalesWorkbookFromHistorical } from "@/lib/weeklySalesExport"
 import { fetchAllRows } from "@/lib/historicalAnalysisReportExport";
 import { spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
 import { isSpCardRow, isCampaignCardRow } from "@/lib/amazonAdSourceRules";
-import { weekAdKpis, roasOf, acosPctOf, productMapForPeriod } from "@/lib/weeklyEmailKpis";
+import { weekAdKpis, roasOf, productMapForPeriod } from "@/lib/weeklyEmailKpis";
+import { overallAcos, tacos as tacosRule, ratioText, type Ratio } from "@/lib/acosTacosRules";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
 import { readEmailSettings } from "@/lib/emailSettingsStore";
 import * as XLSX from "xlsx-js-style";
 import { istToday } from "@/lib/amazonOrderTimeRules";
-import { WEEKLY_MONTHLY_RECIPIENTS, latestCompletedThursday, reportDataCompleteness, holdNotice, RETURNS_LAG_ALLOWED_DAYS, dot as dotIso } from "@/lib/channelSalesReportRules";
+import { WEEKLY_MONTHLY_RECIPIENTS, WEEKLY_HISTORICAL_REPORT_RECIPIENTS, latestCompletedThursday, reportDataCompleteness, holdNotice, RETURNS_LAG_ALLOWED_DAYS, dot as dotIso } from "@/lib/channelSalesReportRules";
 import { loadChannelReportData } from "@/lib/channelSalesReportData";
 
 // See send-email.ts's own config comment — this route's Supabase fetches (MIS orders/returns
@@ -109,7 +110,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   // B-ARM's weekly email goes to Dhanush only (user, 30 Nov 2026), from every path (cron, Settings
   // button, Reports button). The Lkn slot (A) keeps its recipients unchanged.
   const barm = slot !== "A";
-  const to = barm ? WEEKLY_MONTHLY_RECIPIENTS.join(",") : toBody !== undefined ? toBody : DEFAULT_TO;
+  const to = barm ? WEEKLY_HISTORICAL_REPORT_RECIPIENTS.join(",") : toBody !== undefined ? toBody : DEFAULT_TO;
   const cc = barm ? undefined : toBody !== undefined ? ccBody : DEFAULT_CC;
 
   // Windows: this week = [end-6, end]; last week = [end-13, end-7]. Default end = yesterday.
@@ -145,16 +146,22 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const { spRows, sbRows, sdRows } = await fetchWeeklyAdRows(L.start, T.end);
     const tAd = adKpisForWeek(spRows, sbRows, sdRows, T.start, T.end);
     const lAd = adKpisForWeek(spRows, sbRows, sdRows, L.start, L.end);
-    const roas = roasOf, acos = acosPctOf;
+    const roas = roasOf;
+    // Shared rules (acosTacosRules.ts): ad-report spend is already ex-GST; ACOS = Σ spend ÷ Σ ad sales,
+    // TACOS = Σ spend ÷ the workbook's Total Sales; N/A when there is nothing to divide by.
+    const acosR = (a: { spend: number; adSales: number }) => overallAcos(a.spend, a.adSales);
+    const ratioDelta = (x: Ratio, y: Ratio) => (x.value == null || y.value == null ? NaN : pctChange(x.value, y.value));
+    const lAcos = acosR(lAd), tAcos = acosR(tAd), lTacos = tacosRule(lAd.spend, lSalesTotal), tTacos = tacosRule(tAd.spend, tSalesTotal);
 
     const money = (v: number) => (currency === "INR" ? "₹" : "$") + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Math.round(v || 0));
     const compare = [
       { label: "Total Sales", lastStr: money(lSalesTotal), thisStr: money(tSalesTotal), deltaPct: pctChange(lSalesTotal, tSalesTotal), goodUp: true },
       { label: "Units Ordered", lastStr: String(lUnitsTotal || 0), thisStr: String(tUnitsTotal || 0), deltaPct: pctChange(lUnitsTotal, tUnitsTotal), goodUp: true },
-      { label: "Ad Spend", lastStr: money(lAd.spend), thisStr: money(tAd.spend), deltaPct: pctChange(lAd.spend, tAd.spend), goodUp: false },
+      { label: "Ad Spend (ex-GST)", lastStr: money(lAd.spend), thisStr: money(tAd.spend), deltaPct: pctChange(lAd.spend, tAd.spend), goodUp: false },
       { label: "Ad Sales", lastStr: money(lAd.adSales), thisStr: money(tAd.adSales), deltaPct: pctChange(lAd.adSales, tAd.adSales), goodUp: true },
       { label: "ROAS", lastStr: roas(lAd).toFixed(2) + "x", thisStr: roas(tAd).toFixed(2) + "x", deltaPct: pctChange(roas(lAd), roas(tAd)), goodUp: true },
-      { label: "ACOS", lastStr: acos(lAd).toFixed(1) + "%", thisStr: acos(tAd).toFixed(1) + "%", deltaPct: pctChange(acos(lAd), acos(tAd)), goodUp: false },
+      { label: "ACOS", lastStr: ratioText(lAcos), thisStr: ratioText(tAcos), deltaPct: ratioDelta(lAcos, tAcos), goodUp: false },
+      { label: "TACOS", lastStr: ratioText(lTacos), thisStr: ratioText(tTacos), deltaPct: ratioDelta(lTacos, tTacos), goodUp: false },
       // Week-over-week % tracks All Returns — the figure Total Orders is reduced by.
       { label: "Returns", lastStr: returnsStr(lTot), thisStr: returnsStr(tTot), deltaPct: pctChange(lTot.allReturns, tTot.allReturns), goodUp: false },
     ];

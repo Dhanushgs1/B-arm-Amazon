@@ -1,49 +1,52 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isRankable, rankableAcos, bestPerforming, worstPerforming } from "./historicalRankingRules.ts";
+import { isRankable, rankAcos, bestPerforming, worstPerforming } from "./historicalRankingRules.ts";
+import { ratioText } from "./acosTacosRules.ts";
 
-const camp = (name: string, spendTax: number, advUnits: number, price: number) => ({ name, spendTax, advUnits, price });
+const camp = (name: string, spend: number, adRevenue: number, price: number) => ({ name, spend, adRevenue, price });
 
-test("a campaign with zero or missing price is not rankable and gets no ACOS", () => {
-  assert.equal(isRankable({ spendTax: 500, advUnits: 4, price: 0 }), false);
-  assert.equal(rankableAcos({ spendTax: 500, advUnits: 4, price: 0 }), null);
-  assert.equal(rankableAcos({ spendTax: 500, advUnits: 4, price: Number.NaN }), null);
+test("actual ACOS = pre-tax spend ÷ ad sales", () => {
+  assert.deepEqual(rankAcos({ spend: 200, adRevenue: 1000, price: 499 }), { value: 0.2, basis: "Actual" });
 });
 
-test("a campaign with no attributed units is not rankable, even with spend", () => {
-  assert.equal(rankableAcos({ spendTax: 500, advUnits: 0, price: 1000 }), null);
+test("no ad sales with spend: estimated ACOS = spend ÷ selling price", () => {
+  const r = rankAcos({ spend: 250, adRevenue: 0, price: 500 });
+  assert.deepEqual(r, { value: 0.5, basis: "Estimated" });
+  assert.equal(ratioText(r), "50.0% (Est.)");
 });
 
-test("a campaign with no spend is not rankable", () => {
-  assert.equal(rankableAcos({ spendTax: 0, advUnits: 5, price: 1000 }), null);
+test("no ad sales and zero price: N/A and not rankable (never Spend ÷ 1)", () => {
+  assert.deepEqual(rankAcos({ spend: 500, adRevenue: 0, price: 0 }), { value: null, basis: "N/A" });
+  assert.equal(isRankable({ spend: 500, adRevenue: 0, price: 0 }), false);
+  assert.equal(isRankable({ spend: 500, adRevenue: 0, price: Number.NaN }), false);
 });
 
-test("ACOS is CPC divided by price", () => {
-  // CPC = 1000 / 5 = 200; ACOS = 200 / 1000 = 0.2
-  assert.equal(rankableAcos({ spendTax: 1000, advUnits: 5, price: 1000 }), 0.2);
+test("no spend is not rankable", () => {
+  assert.equal(isRankable({ spend: 0, adRevenue: 1000, price: 1000 }), false);
 });
 
-test("best performing ignores zero-price 0% campaigns and returns the lowest real ACOS", () => {
+test("best performing uses only actual ACOS and ignores N/A and estimated rows", () => {
   const rows = [
-    camp("Catch All (no price)", 800, 0, 0),        // would read 0% under the old code
-    camp("Branded", 1000, 10, 1000),                // ACOS 0.1
-    camp("Generic", 1000, 2, 1000),                 // ACOS 0.5
-    camp("Zero spend", 0, 3, 1000),
+    camp("No price, no sales", 800, 0, 0),   // N/A
+    camp("Estimate", 50, 0, 1000),            // 5% (Est.) — would be "best" if estimates were ranked
+    camp("Branded", 100, 1000, 1000),         // 10%
+    camp("Generic", 500, 1000, 1000),         // 50%
+    camp("Zero spend", 0, 3000, 1000),
   ];
-  const best = bestPerforming(rows, 5).map((r) => r.name);
-  assert.deepEqual(best, ["Branded", "Generic"]);
+  assert.deepEqual(bestPerforming(rows, 5).map((r) => r.name), ["Branded", "Generic"]);
 });
 
-test("optimize list ranks highest ACOS first and skips unrankable rows", () => {
+test("optimize list ranks highest ACOS first, includes estimates, skips N/A", () => {
   const rows = [
-    camp("Low", 1000, 10, 1000),                    // 0.1
-    camp("High", 1000, 1, 1000),                    // 1.0
-    camp("No units", 900, 0, 1000),
+    camp("Low", 100, 1000, 1000),      // 10%
+    camp("NoSales", 900, 0, 1000),     // 90% (Est.)
+    camp("High", 600, 1000, 1000),     // 60%
+    camp("NA", 900, 0, 0),             // N/A
   ];
-  assert.deepEqual(worstPerforming(rows, 5).map((r) => r.name), ["High", "Low"]);
+  assert.deepEqual(worstPerforming(rows, 5).map((r) => r.name), ["NoSales", "High", "Low"]);
 });
 
 test("limit is applied after ranking, and ties keep input order", () => {
-  const rows = [camp("A", 1000, 5, 1000), camp("B", 1000, 5, 1000), camp("C", 2000, 5, 1000)];
+  const rows = [camp("A", 100, 1000, 1), camp("B", 100, 1000, 1), camp("C", 200, 1000, 1)];
   assert.deepEqual(bestPerforming(rows, 2).map((r) => r.name), ["A", "B"]);
 });

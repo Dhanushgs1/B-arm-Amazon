@@ -122,6 +122,15 @@ export function dailyAmAdsReportRows(dailyRows: Row[], cardSbRows: Row[], cardSd
       });
     }
   }
+  // Ad sales of the SKU-less rows, per campaign-day, carried on the row built below (additive field
+  // `sales`) so a report that spreads this spend over SKUs can spread the same campaign-day's sales
+  // with the same share (9 Dec 2026, consistent ACOS scope).
+  const skuLessSales = new Map<string, number>();
+  for (const r of dailyRows) {
+    if (String(r.sku ?? "").trim()) continue;
+    const k = dayCampaign(r.report_date ? String(r.report_date).slice(0, 10) : null, String(r.campaign_name ?? ""));
+    skuLessSales.set(k, (skuLessSales.get(k) || 0) + num(r.sales_7d));
+  }
   const sbCard = cardSbRows.filter(isCampaignCardRow);
   const sdCard = cardSdRows.filter(isCampaignCardRow);
   const onCard = new Set([...sbCard, ...sdCard].map((r) => dayCampaign(r.report_date, r.campaign_name)));
@@ -129,7 +138,7 @@ export function dailyAmAdsReportRows(dailyRows: Row[], cardSbRows: Row[], cardSd
   const sdRows = [...sdCard];
   for (const d of collectSkuLessSpend(skuLessInput).campaignDays) {
     if (onCard.has(dayCampaign(d.report_date, d.campaign_name))) continue;
-    const row = { report_date: d.report_date, campaign_name: d.campaign_name, spend: d.spend, raw: { source: SKU_LESS_SOURCE, ad_type: d.ad_type, rows: d.rows } };
+    const row = { report_date: d.report_date, campaign_name: d.campaign_name, spend: d.spend, sales: skuLessSales.get(dayCampaign(d.report_date, d.campaign_name)) || 0, raw: { source: SKU_LESS_SOURCE, ad_type: d.ad_type, rows: d.rows } };
     (d.ad_type === "SD" ? sdRows : sbRows).push(row);
   }
   return { spRows, sbRows, sdRows };

@@ -19,6 +19,11 @@ export const SALES_CHANNELS: SalesChannel[] = ["amazon", "flipkart", "meesho", "
 /** B-ARM weekly and monthly emails go to Dhanush only (user, 30 Nov 2026). The daily emails keep
  *  their own lists (saved Settings / their routes) and are not affected. */
 export const WEEKLY_MONTHLY_RECIPIENTS = ["dhanush@stratai.io"];
+/** The 8 B-ARM Weekly Sales (Amazon, Flipkart, Meesho, Shopify) and Historical 7/30 Days reports
+ *  (user, 9 Dec 2026): Dhanush stays, Kavya and Akshaya are added — the same addresses the Daily
+ *  Ad Spend mail already uses (send-ad-spend-email.ts). Manual and scheduled sends both read this.
+ *  Hold notices, test sends and the Monthly/Channel Sales reports keep WEEKLY_MONTHLY_RECIPIENTS. */
+export const WEEKLY_HISTORICAL_REPORT_RECIPIENTS = ["dhanush@stratai.io", "kaviyapriyabarm@gmail.com", "akshaya.v@b-arm.com"];
 /** Test sends of the Weekly / Monthly Sales Report — the same single recipient. */
 export const TEST_RECIPIENTS = WEEKLY_MONTHLY_RECIPIENTS;
 

@@ -43,6 +43,8 @@ interface PeriodStats {
   price: number;
   computedSales: number;
   adSpendTax: number;
+  adSpend: number;
+  adRevenue: number;
 }
 
 interface ProductRow {
@@ -149,7 +151,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     if (sku && r.product_title && !nameBySku.has(sku)) nameBySku.set(sku, String(r.product_title));
   });
 
-  const statsBySkuPeriod = new Map<string, Map<string, { orders: number; returns: number; adSpendTax: number }>>();
+  const statsBySkuPeriod = new Map<string, Map<string, { orders: number; returns: number; adSpendTax: number; adSpend: number; adRevenue: number }>>();
   // Distinct Flipkart orders (order_id) per SKU per week — an order can hold several lines/units, so
   // Orders and Units are different numbers, as on the Amazon report.
   const orderIdsBySkuPeriod = new Map<string, Set<string>>();
@@ -158,7 +160,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     let m = statsBySkuPeriod.get(sku);
     if (!m) { m = new Map(); statsBySkuPeriod.set(sku, m); }
     let s = m.get(label);
-    if (!s) { s = { orders: 0, returns: 0, adSpendTax: 0 }; m.set(label, s); }
+    if (!s) { s = { orders: 0, returns: 0, adSpendTax: 0, adSpend: 0, adRevenue: 0 }; m.set(label, s); }
     return s;
   };
 
@@ -208,7 +210,11 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     if (!sku || !r.report_date) return;
     const pd = periodForDate(String(r.report_date).slice(0, 10));
     if (!pd) return;
-    ensureStat(sku, pd.label).adSpendTax += num(r.ad_spend) * gstMultiplierFromTax(resolveSkuidTax(sku));
+    const st = ensureStat(sku, pd.label);
+    st.adSpendTax += num(r.ad_spend) * gstMultiplierFromTax(resolveSkuidTax(sku));
+    // Ex-GST spend and the ads export's own revenue: the weekly email's ACOS/TACOS (acosTacosRules.ts).
+    st.adSpend += num(r.ad_spend);
+    st.adRevenue += num(r.revenue);
   });
   // Clicks per SKU per week, from the same FSN report — used only by the Growth
   // Summary/CEO Decision Center "Campaign Performance" diagnosis (Executive
@@ -253,6 +259,8 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
         price,
         computedSales,
         adSpendTax: raw.adSpendTax,
+        adSpend: raw.adSpend,
+        adRevenue: raw.adRevenue,
       };
       p.grandComputedSales += computedSales;
     });
@@ -1798,7 +1806,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     name: p.name,
     category: catBySku.get(p.sku) || "Other",
     periods: Object.fromEntries(
-      Object.entries(p.periods).map(([label, s]) => [label, { orders: s.orders, allReturns: s.returns, totalSales: s.computedSales, adSpendTax: s.adSpendTax }])
+      Object.entries(p.periods).map(([label, s]) => [label, { orders: s.orders, allReturns: s.returns, totalSales: s.computedSales, adSpendTax: s.adSpendTax, adSpend: s.adSpend, adRevenue: s.adRevenue, price: s.price }])
     ),
   }));
   return { wb, filename, skuCount: rows.length, hasListings, dataThrough, staleDays, periods, productPeriods };
