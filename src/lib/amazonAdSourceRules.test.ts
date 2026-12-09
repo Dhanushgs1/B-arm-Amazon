@@ -227,3 +227,43 @@ test("summary card spend: daily upload fills days after the SP card, per period,
   // nothing anywhere: no coverage
   assert.deepEqual(amazonSpendWithDailyFillIn(sp, [], [], [], "2026-11-21", "2026-11-21"), { spend: 0, first: null, last: null });
 });
+
+test("dedupeDailyAmAdsRows: an exact re-upload counts once; a same-key line with other figures is kept", async () => {
+  const { dedupeDailyAmAdsRows } = await import("./amazonAdSourceRules.ts");
+  const base = { report_date: "2026-11-07", campaign_name: "C", ad_group_name: "G", sku: "S", asin: "A", spend: 27.37, sales_7d: 0, clicks: 4, impressions: 280, raw: { "Ad Type": "SP" } };
+  const r = dedupeDailyAmAdsRows([{ ...base, id: 1 }, { ...base, id: 2 }, { ...base, id: 3, spend: 5 }]);
+  assert.equal(r.rows.length, 2);
+  assert.equal(r.duplicates, 1);
+  assert.equal(Math.round(r.duplicateSpend * 100), 2737);
+  assert.equal(r.conflicts, 1);
+  assert.ok(r.rows.some((x) => x.id === 2), "keeps the newest copy");
+});
+
+test("amazonAdRowsForReports: daily upload per day, SP/SB/SD cards only for days the daily upload lacks", async () => {
+  const { amazonAdRowsForReports } = await import("./amazonAdSourceRules.ts");
+  const spCard = [
+    { report_date: "2026-12-03", campaign_name: "SP1", advertised_sku: "X", spend: 100, sales_7d: 400, raw: { Date: "x" } },
+    { report_date: "2026-12-04", campaign_name: "SP1", advertised_sku: "X", spend: 999, sales_7d: 1, raw: { Date: "x" } },
+  ];
+  const sbCard = [
+    { report_date: "2026-12-03", campaign_name: "SB1", spend: 50, sales: 200, raw: {} },
+    { report_date: "2026-12-04", campaign_name: "SB1", spend: 60, sales: 240, raw: {} },
+  ];
+  const daily = [
+    { id: 1, report_date: "2026-12-04", campaign_name: "SP1", ad_group_name: "g", sku: "X", spend: 90, sales_7d: 300, raw: { "Ad Type": "SP" } },
+    { id: 2, report_date: "2026-12-04", campaign_name: "SP1", ad_group_name: "g", sku: "X", spend: 90, sales_7d: 300, raw: { "Ad Type": "SP" } },
+  ];
+  const r = amazonAdRowsForReports(spCard, sbCard, [], daily);
+  assert.deepEqual(r.dailyDays, ["2026-12-04"]);
+  assert.deepEqual(r.cardDays, ["2026-12-03"]);
+  assert.equal(r.duplicates, 1);
+  const sp = (d: string) => r.spRows.filter((x) => x.report_date === d).reduce((t, x) => t + x.spend, 0);
+  assert.equal(sp("2026-12-03"), 100, "card SP on a day with no daily upload");
+  assert.equal(sp("2026-12-04"), 90, "daily SP wins over the card that day, counted once");
+  assert.equal(r.sbRows.length, 2, "SB card rows on both days (daily days keep them, as the Ad Spend report did)");
+});
+
+test("missingDays lists the window days with no ad data", async () => {
+  const { missingDays } = await import("./amazonAdSourceRules.ts");
+  assert.deepEqual(missingDays("2026-12-01", "2026-12-04", ["2026-12-01", "2026-12-03"]), ["2026-12-02", "2026-12-04"]);
+});

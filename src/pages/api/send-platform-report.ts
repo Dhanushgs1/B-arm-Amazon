@@ -74,16 +74,24 @@ const fmtLabel = (a: string, b: string) => {
   return `${f(a)} – ${f(b)}`;
 };
 type WeekAd = { spend: number; adRevenue: number; estAdRevenue: number };
+type WeekAdInput = { last: WeekAd; now: WeekAd; salesEstimated: boolean; tacosSales?: { last: number; now: number }; nowSalesIncomplete?: boolean };
 /** ACOS = Σ spend ÷ Σ ad revenue (Est. when only Meesho's ad orders × price exist), TACOS = Σ spend ÷
  *  the week's total sales — the same acosTacosRules.ts the Excel uses; N/A when nothing to divide by. */
-function weekRatioRows(ad: { last: WeekAd; now: WeekAd; salesEstimated: boolean }, lastSales: number, nowSales: number) {
+function weekRatioRows(ad: WeekAdInput, lastSales: number, nowSales: number) {
   const a = (w: WeekAd) => overallAcos(w.spend, w.adRevenue, w.estAdRevenue);
-  const t = (w: WeekAd, sales: number): Ratio => {
+  // TACOS denominator = gross total sales where the channel reports them separately from the mail's
+  // sales line (Meesho: Σ Quantity × Supplier Listed Price, the same total the Historical and Daily Ad
+  // Spend reports divide by), else that sales line.
+  if (ad.tacosSales) { lastSales = ad.tacosSales.last; nowSales = ad.tacosSales.now; }
+  const t = (w: WeekAd, sales: number, incomplete = false): Ratio => {
+    // Freshness rule (historicalReportRatios.ts): orders ending before the week ends → N/A, never a
+    // TACOS of a full week's spend over a part week's sales.
+    if (incomplete) return { value: null, basis: "N/A" };
     const r = tacosRule(w.spend, sales);
     return ad.salesEstimated && r.basis === "Actual" ? { ...r, basis: "Estimated" } : r;
   };
   const d = (x: Ratio, y: Ratio) => (x.value == null || y.value == null ? NaN : pctChange(x.value, y.value));
-  const al = a(ad.last), an = a(ad.now), tl = t(ad.last, lastSales), tn = t(ad.now, nowSales);
+  const al = a(ad.last), an = a(ad.now), tl = t(ad.last, lastSales), tn = t(ad.now, nowSales, !!ad.nowSalesIncomplete);
   return [
     { label: "Ad Spend (ex-GST)", lastStr: inr(ad.last.spend), thisStr: inr(ad.now.spend), deltaPct: pctChange(ad.last.spend, ad.now.spend), goodUp: false },
     { label: "ACOS", lastStr: ratioText(al), thisStr: ratioText(an), deltaPct: d(al, an), goodUp: false },
@@ -100,7 +108,7 @@ function weeklyEmailData(o: {
   adSpend?: { label: string; last: number; now: number };
   /** Week ad totals for the shared ACOS/TACOS rules: spend is ex-GST; adRevenue is the ads report's
    *  own revenue (actual); estAdRevenue is Meesho's ad orders × price (no ₹ revenue in its ads data). */
-  ad?: { last: WeekAd; now: WeekAd; salesEstimated: boolean };
+  ad?: WeekAdInput;
   notes: string[];
 }) {
   const sum = (label: string, f: (s: { orders: number; allReturns: number; totalSales: number }) => number) =>
@@ -182,7 +190,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       let salesLabel = "Total Sales";
       let returnsTracked = true;
       let adSpend: { label: string; last: number; now: number } | undefined;
-      let ad: { last: WeekAd; now: WeekAd; salesEstimated: boolean } | undefined;
+      let ad: WeekAdInput | undefined;
       const notes: string[] = [];
       let staleDays = 0, dataThrough: string | null = null;
       if (channel === "flipkart") {
@@ -214,13 +222,18 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         wb = built.wb; filename = built.filename; staleDays = built.staleDays; dataThrough = built.dataThrough;
         products = built.productPeriods;
         salesLabel = "Net Sales (after returns)";
-        // Meesho ads carry no ₹ revenue: ACOS is Estimated on ad orders × that week's price.
-        const wk = (label: string): WeekAd => built.data.visibleRows.reduce((a, p) => {
-          const ads = built.data.adsOf(p.sku, label);
-          const price = p.periods[label]?.price || 0;
+        // Meesho ads carry no ₹ revenue: ACOS is Estimated on ad orders × the week's price — the shared
+        // Meesho price rule (meeshoPriceRules.ts), the same price the Daily Ad Spend and Historical
+        // reports use. Every SKU with ad rows counts, also one with spend and no sale (no visible row).
+        const wk = (pd: { label: string; start: string; end: string }): WeekAd => built.data.adSkus.reduce((a, sku) => {
+          const ads = built.data.adsOf(sku, pd.label);
+          const price = built.data.priceOf(sku, pd.start, pd.end).price;
           return { spend: a.spend + (ads?.spend || 0), adRevenue: 0, estAdRevenue: a.estAdRevenue + (Number((ads as { adUnits?: number } | undefined)?.adUnits) || 0) * price };
         }, { spend: 0, adRevenue: 0, estAdRevenue: 0 });
-        ad = { last: wk(lastP.label), now: wk(nowP.label), salesEstimated: false };
+        // TACOS over GROSS sales (Σ Quantity × Supplier Listed Price, before returns) — the mail's sales
+        // line is net of returns, which the other reports never divide by.
+        const gross = (label: string) => built.productPeriods.reduce((t, p) => t + (Number((p.periods[label] as { grossSales?: number } | undefined)?.grossSales) || 0), 0);
+        ad = { last: wk(lastP), now: wk(nowP), salesEstimated: false, tacosSales: { last: gross(lastP.label), now: gross(nowP.label) } };
       } else {
         const { buildShopifyWeeklySalesWorkbook } = await import("@/lib/shopifyWeeklySalesExport");
         const built = await buildShopifyWeeklySalesWorkbook({ thisWeek, lastWeek });
@@ -230,7 +243,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         returnsTracked = false;
         notes.push("Shopify's feed has no returns data, so returns are not tracked here.");
       }
-      if (staleDays > 0 && dataThrough) notes.push(`⚠ Orders only reach ${dot(dataThrough)}, so this week is missing ${staleDays} day(s) of data.`);
+      if (staleDays > 0 && dataThrough) notes.push(`⚠ Orders only reach ${dot(dataThrough)}, so this week is missing ${staleDays} day(s) of data.${ad ? " This week's TACOS reads N/A until they are loaded." : ""}`);
+      if (ad && staleDays > 0) ad.nowSalesIncomplete = true;
       const email = weeklyEmailData({ channel: name, products, last: lastP, now: nowP, salesLabel, returnsTracked, adSpend, ad, notes });
       mailType = "weeklyReport";
       mailData = email.data;

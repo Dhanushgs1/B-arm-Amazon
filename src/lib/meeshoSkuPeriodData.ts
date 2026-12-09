@@ -2,6 +2,7 @@ import { fetchAllRows } from "@/lib/amazonReportShared";
 import { EXCLUDED_CATEGORIES, type PeriodWindow, type ProductRow } from "@/lib/amazonSkuPeriodData";
 import { fetchMeeshoOrderRows, fetchMeeshoReturnRows } from "@/lib/meeshoBarmOrd";
 import { isMeeshoCancelled } from "@/lib/meeshoOrderRules";
+import { buildMeeshoPriceIndex } from "@/lib/meeshoPriceRules";
 import { erpFeedLagWarning, expectedErpThrough } from "@/lib/erpFeedRules";
 import { istToday } from "@/lib/amazonOrderTimeRules";
 import { categorizeTitle, resolveProductName } from "@/lib/categoryMap";
@@ -31,7 +32,7 @@ function fmtDot(iso: string): string {
   return `${d}.${m}.${y}`;
 }
 
-export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[] }> {
+export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[]; priceOf: (sku: string, start: string, end: string) => { price: number; source: string }; adSkus: string[] }> {
   const { periods } = opts;
   if (periods.length === 0) throw new Error("loadMeeshoSkuPeriodData: no periods");
   const rangeStart = periods[0].start;
@@ -91,7 +92,9 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] })
   // Orders with a cancelled line, per period (the Overall page counts the ones with no live line).
   const cancelledOrdersByPeriod = new Map<string, Set<string>>();
 
-  // Latest listed price per SKU, for displaying a price in a period the SKU didn't sell in.
+  // Shared Meesho price rule (meeshoPriceRules.ts) over every order on file.
+  const priceOf = buildMeeshoPriceIndex(orderRows.map((r) => ({ sku: r.sku, order_date: r.order_date, quantity: r.quantity, supplier_listed_price: r.supplier_listed_price, cancelled: isMeeshoCancelled(r.order_status) })));
+  // Latest listed price per SKU, for an order line that carries no listed price of its own.
   const latestPriceBySku = new Map<string, { date: string; price: number }>();
   orderRows.forEach((r) => {
     if (!r.sku) return;
@@ -173,11 +176,11 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] })
       p.periods[pd.label] = { orders: raw.orders, allReturns: raw.allReturns, returns: raw.returns, totalOrders, price, totalSales, grossSales: raw.totalSales };
       p.grandTotalSales += totalSales;
     });
-    // Display-only price backfill for a period with no orders, same as Amazon.
-    const knownPrice = periods.map((pd) => p.periods[pd.label]?.price || 0).find((v) => v > 0) || latestPriceBySku.get(sku)?.price || 0;
+    // A period with no sale takes the shared Meesho price rule's fallback (meeshoPriceRules.ts: the
+    // latest earlier order's listed price) — the same price the Daily Ad Spend and Historical reports use.
     periods.forEach((pd) => {
       const stat = p.periods[pd.label];
-      if (stat && stat.price === 0) stat.price = knownPrice;
+      if (stat && stat.price === 0) stat.price = priceOf(sku, pd.start, pd.end).price;
     });
     products.set(sku, p);
   });
@@ -229,7 +232,9 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[] })
   return {
     dataPulledAt, dataThrough, staleDays, returnCoverageWarnings,
     visibleRows, rowsByCategory, catBySku, categoryAgg, periodTotals,
-    stockOf, adsOf, hasAdData, orderCountOf, orderIdsBySkuPeriod, cancelledOrdersByPeriod,
+    stockOf, adsOf, hasAdData, orderCountOf, priceOf, orderIdsBySkuPeriod, cancelledOrdersByPeriod,
+    /** Every SKU with an ad row in any period — including SKUs with spend and no sale, which have no visible row. */
+    adSkus: [...new Set([...adsBySkuPeriod.keys()].map((k) => k.slice(0, k.lastIndexOf("|"))))],
     /** Days that have at least one order (for the report's data-completeness check). */
     orderDays: [...new Set(orderDates)],
   };

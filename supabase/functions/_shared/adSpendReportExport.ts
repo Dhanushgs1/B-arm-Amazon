@@ -139,6 +139,10 @@ function firstRaw(r) {
   const raw = Array.isArray(r?.raw) ? r.raw[0] : r?.raw;
   return raw && typeof raw === "object" ? raw : null;
 }
+function isSpCardRow(r) {
+  const raw = firstRaw(r);
+  return !!raw && Object.prototype.hasOwnProperty.call(raw, "Date");
+}
 function isCampaignCardRow(r) {
   return firstRaw(r)?.source !== SKU_LESS_SOURCE;
 }
@@ -193,6 +197,561 @@ function dailyAmAdsReportRows(dailyRows, cardSbRows, cardSdRows) {
   }
   return { spRows, sbRows, sdRows };
 }
+function dedupeDailyAmAdsRows(rows) {
+  const key2 = (r) => [
+    String(r.report_date ?? "").slice(0, 10),
+    String(r.campaign_name ?? "").trim(),
+    String(r.ad_group_name ?? "").trim(),
+    String(r.sku ?? "").trim(),
+    String(r.asin ?? "").trim(),
+    String(firstRaw(r)?.["Ad Type"] ?? "")
+  ].join("|");
+  const figures = (r) => [num(r.spend), num(r.sales_7d), num(r.clicks), num(r.impressions), num(r.orders_7d), num(r.units_7d)].join("|");
+  const byKey = /* @__PURE__ */ new Map();
+  for (const r of rows) {
+    const k = key2(r);
+    const list = byKey.get(k);
+    if (list) list.push(r);
+    else byKey.set(k, [r]);
+  }
+  const kept = [];
+  let duplicates = 0, duplicateSpend = 0, conflicts = 0;
+  for (const list of byKey.values()) {
+    const seen = /* @__PURE__ */ new Map();
+    for (const r of list) {
+      const f = figures(r);
+      const prev = seen.get(f);
+      if (!prev) {
+        seen.set(f, r);
+        continue;
+      }
+      duplicates++;
+      duplicateSpend += num(r.spend);
+      if (num(r.id) > num(prev.id)) seen.set(f, r);
+    }
+    if (seen.size > 1) conflicts += seen.size - 1;
+    kept.push(...seen.values());
+  }
+  return { rows: kept, duplicates, duplicateSpend, conflicts };
+}
+function amazonAdRowsForReports(spCard, sbCard, sdCard, daily) {
+  const day = (r) => String(r.report_date ?? "").slice(0, 10);
+  const d = dedupeDailyAmAdsRows(daily);
+  const dailyDaySet = new Set(d.rows.map(day).filter(Boolean));
+  const onDaily = (r) => dailyDaySet.has(day(r));
+  const built = dailyAmAdsReportRows(d.rows, sbCard.filter(onDaily), sdCard.filter(onDaily));
+  const cardSp = spCard.filter(isSpCardRow).filter((r) => !onDaily(r));
+  const cardSb = sbCard.filter(isCampaignCardRow).filter((r) => !onDaily(r));
+  const cardSd = sdCard.filter(isCampaignCardRow).filter((r) => !onDaily(r));
+  const cardDays = new Set([...cardSp, ...cardSb, ...cardSd].map(day).filter(Boolean));
+  return {
+    spRows: [...built.spRows, ...cardSp],
+    sbRows: [...built.sbRows, ...cardSb],
+    sdRows: [...built.sdRows, ...cardSd],
+    dailyDays: [...dailyDaySet].sort(),
+    cardDays: [...cardDays].sort(),
+    duplicates: d.duplicates,
+    duplicateSpend: d.duplicateSpend,
+    conflicts: d.conflicts
+  };
+}
+
+// src/lib/historicalReportRules.ts
+function isOrdersCardRow(r) {
+  const raw = r.raw || {};
+  return !("IST with Time" in raw) && !("Date " in raw);
+}
+var lastUpdatedMs = (r) => {
+  const v = r.raw?.["last-updated-date"];
+  const t = typeof v === "string" ? Date.parse(v) : NaN;
+  return Number.isFinite(t) ? t : NaN;
+};
+function refreshOrderStatuses(misRows, cardRows) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const c of cardRows) {
+    if (!c.amazon_order_id || !c.sku || !isOrdersCardRow(c)) continue;
+    const t = lastUpdatedMs(c);
+    if (!Number.isFinite(t)) continue;
+    const k = `${c.amazon_order_id}|${c.sku}`;
+    const cur = latest.get(k);
+    if (!cur || t > lastUpdatedMs(cur)) latest.set(k, c);
+  }
+  const refreshed = [];
+  const rows = misRows.map((m) => {
+    const c = latest.get(`${m.amazon_order_id}|${m.sku}`);
+    if (!c) return m;
+    const misT = lastUpdatedMs(m);
+    const cardT = lastUpdatedMs(c);
+    if (!Number.isFinite(misT) || !(cardT > misT)) return m;
+    if (c.order_status === m.order_status && (c.item_status ?? m.item_status) === m.item_status) return m;
+    refreshed.push({
+      amazon_order_id: m.amazon_order_id,
+      sku: m.sku,
+      from: m.order_status,
+      to: c.order_status,
+      misUpdated: String(m.raw?.["last-updated-date"] ?? ""),
+      cardUpdated: String(c.raw?.["last-updated-date"] ?? "")
+    });
+    return { ...m, order_status: c.order_status, item_status: c.item_status ?? m.item_status };
+  });
+  return { rows, refreshed };
+}
+function historyRowAsOrderLine(h) {
+  return { amazon_order_id: h.amazon_order_id, sku: h.sku, order_status: h.order_status, item_status: h.item_status ?? void 0, raw: { "last-updated-date": h.last_updated_at } };
+}
+
+// src/lib/amazonOrderTimeRules.ts
+var IST_OFFSET_MS = 330 * 6e4;
+var WITH_OFFSET = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)\s*(Z|[+-]\d{2}:?\d{2})$/i;
+var NAIVE = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)/;
+function misPurchaseDateToUtcIso(v) {
+  const s = String(v ?? "").trim();
+  if (!s) return null;
+  let m = WITH_OFFSET.exec(s);
+  if (m) {
+    const offset = m[3].toUpperCase() === "Z" ? "Z" : m[3].length === 5 ? `${m[3].slice(0, 3)}:${m[3].slice(3)}` : m[3];
+    const ms = Date.parse(`${m[1]}T${m[2].length === 5 ? `${m[2]}:00` : m[2]}${offset}`);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  m = NAIVE.exec(s);
+  if (m) {
+    const ms = Date.parse(`${m[1]}T${m[2].length === 5 ? `${m[2]}:00` : m[2]}+05:30`);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const ms = Date.parse(`${s}T00:00:00+05:30`);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  return null;
+}
+function istDateOf(utcIso) {
+  const s = String(utcIso ?? "").trim();
+  if (!s) return null;
+  const hasZone = /(Z|[+-]\d{2}:?\d{2})$/i.test(s);
+  const ms = Date.parse(hasZone ? s.replace(" ", "T") : `${s.replace(" ", "T")}${/T|\s/.test(s) ? "" : "T00:00:00"}Z`);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+function addDaysIso(day, n2) {
+  const d = /* @__PURE__ */ new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n2);
+  return d.toISOString().slice(0, 10);
+}
+
+// src/lib/amazonWeeklyFillRules.ts
+var STANDARD_ORDER_ID = /^\d{3}-\d{7}-\d{7}$/;
+var HAS_OFFSET = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})$/i;
+var str = (v) => v === null || v === void 0 ? "" : String(v).trim();
+var num2 = (v) => {
+  const n2 = Number(String(v ?? "").replace(/[^0-9.-]/g, ""));
+  return Number.isFinite(n2) ? n2 : 0;
+};
+function verifiedDailyAmOrder(r) {
+  const raw = r?.raw && typeof r.raw === "object" ? r.raw : {};
+  const orderId = str(r?.order_id ?? raw["amazon-order-id"]);
+  if (!STANDARD_ORDER_ID.test(orderId)) return null;
+  const ts = str(r?.purchase_datetime ?? raw["purchase-date"]);
+  if (!HAS_OFFSET.test(ts)) return null;
+  const ms = Date.parse(ts.replace(" ", "T"));
+  if (!Number.isFinite(ms)) return null;
+  const utcIso = new Date(ms).toISOString();
+  const istDay = istDateOf(utcIso);
+  const reportDate = str(r?.report_date).slice(0, 10);
+  if (!istDay || reportDate && reportDate !== istDay) return null;
+  return {
+    amazon_order_id: orderId,
+    order_item_id: str(raw["order-item-id"]),
+    purchase_date: istDay,
+    purchase_datetime: utcIso,
+    order_status: str(r?.order_status ?? raw["order-status"]),
+    sku: str(r?.sku ?? raw["sku"]),
+    product_name: str(r?.product_name ?? raw["product-name"]),
+    quantity: Math.round(num2(r?.quantity ?? raw["quantity"])),
+    item_price: num2(r?.item_price ?? raw["item-price"]),
+    source: "daily_upload"
+  };
+}
+function eachDay(start, end) {
+  const out = [];
+  for (let d = /* @__PURE__ */ new Date(`${start}T00:00:00Z`); d.toISOString().slice(0, 10) <= end; d.setUTCDate(d.getUTCDate() + 1)) {
+    out.push(d.toISOString().slice(0, 10));
+  }
+  return out;
+}
+function fillMissingMisDays(misRows, dailyRows, start, end) {
+  const misOrderIds = new Set(misRows.map((r) => r.amazon_order_id).filter(Boolean));
+  const misOrdersByDay = /* @__PURE__ */ new Map();
+  for (const r of misRows) {
+    const day = r.purchase_date || istDateOf(r.purchase_datetime);
+    if (!day) continue;
+    let s = misOrdersByDay.get(day);
+    if (!s) {
+      s = /* @__PURE__ */ new Set();
+      misOrdersByDay.set(day, s);
+    }
+    s.add(r.amazon_order_id);
+  }
+  let unverified = 0;
+  let duplicatesDropped = 0;
+  const seenLines = /* @__PURE__ */ new Set();
+  const dailyByDay = /* @__PURE__ */ new Map();
+  for (const raw of dailyRows) {
+    const r = verifiedDailyAmOrder(raw);
+    if (!r) {
+      unverified++;
+      continue;
+    }
+    if (!r.purchase_date || r.purchase_date < start || r.purchase_date > end) continue;
+    if (misOrderIds.has(r.amazon_order_id)) {
+      duplicatesDropped++;
+      continue;
+    }
+    const lineKey = r.order_item_id ? `${r.amazon_order_id}|${r.order_item_id}` : `${r.amazon_order_id}|${r.sku}|${r.quantity}|${r.item_price}`;
+    if (seenLines.has(lineKey)) {
+      duplicatesDropped++;
+      continue;
+    }
+    seenLines.add(lineKey);
+    const list = dailyByDay.get(r.purchase_date) || [];
+    list.push(r);
+    dailyByDay.set(r.purchase_date, list);
+  }
+  const rows = misRows.map((r) => ({ ...r, source: r.source || "mis" }));
+  const filledDays = [];
+  const emptyDays = [];
+  const filledByDay = [];
+  for (const day of eachDay(start, end)) {
+    const misCount = misOrdersByDay.get(day)?.size || 0;
+    const daily = dailyByDay.get(day) || [];
+    if (daily.length) {
+      rows.push(...daily);
+      filledDays.push(day);
+      filledByDay.push({ date: day, orders: new Set(daily.map((r) => r.amazon_order_id)).size, misOrders: misCount });
+    } else if (misCount === 0) emptyDays.push(day);
+  }
+  return { rows, filledDays, emptyDays, filledByDay, duplicatesDropped, unverified };
+}
+
+// src/lib/misAdapters.ts
+function str2(v) {
+  if (v === null || v === void 0) return "";
+  return String(v).trim();
+}
+function toNum(v) {
+  const s = str2(v);
+  if (!s) return 0;
+  const cleaned = s.replace(/[^0-9.-]/g, "");
+  const n2 = parseFloat(cleaned);
+  return Number.isFinite(n2) ? n2 : 0;
+}
+function toInt(v) {
+  return Math.round(toNum(v));
+}
+function istWallClockToUtcIso(v) {
+  return misPurchaseDateToUtcIso(v);
+}
+var MemoryFilterBuilder = class {
+  filters = [];
+  add(field, op, value) {
+    this.filters.push({ field, op, value });
+    return this;
+  }
+  gte(field, value) {
+    return this.add(field, "gte", value);
+  }
+  lte(field, value) {
+    return this.add(field, "lte", value);
+  }
+  lt(field, value) {
+    return this.add(field, "lt", value);
+  }
+  gt(field, value) {
+    return this.add(field, "gt", value);
+  }
+  eq(field, value) {
+    return this.add(field, "eq", value);
+  }
+  // fetchAllRows-style callers sometimes chain .order(...) too (it's a no-op
+  // here — ordering doesn't affect which rows are kept).
+  order() {
+    return this;
+  }
+};
+function applyMemoryFilter(rows, apply) {
+  const builder = apply(new MemoryFilterBuilder());
+  const filters = builder.filters;
+  if (!filters.length) return rows;
+  return rows.filter(
+    (row) => filters.every(({ field, op, value }) => {
+      const v = row[field];
+      if (v === void 0 || v === null || v === "") return false;
+      const cmp = value;
+      switch (op) {
+        case "gte":
+          return v >= cmp;
+        case "lte":
+          return v <= cmp;
+        case "lt":
+          return v < cmp;
+        case "gt":
+          return v > cmp;
+        case "eq":
+          return v === cmp;
+        default:
+          return true;
+      }
+    })
+  );
+}
+function mapMisAmazonOrderRow(row) {
+  const purchaseUtcIso = istWallClockToUtcIso(row["purchase-date"]);
+  const raw = { ...row, "purchase-date": purchaseUtcIso ?? row["purchase-date"] };
+  return {
+    amazon_order_id: str2(row["amazon-order-id"]),
+    // amazon_orders has no per-line-item id column — a multi-SKU order shares
+    // one "amazon-order-id" across its rows (verified: 25 of 1000 sampled
+    // order ids repeat). The row's own unique uuid `id` stands in: it's
+    // always unique, so it's safe for the dedup keys some report files build
+    // as `${order_item_id}|${item_status}|${quantity}` (e.g.
+    // adSpendReportExport.ts) — never accidentally collapsing two genuinely
+    // distinct line items that happen to share status+quantity.
+    order_item_id: str2(row.id),
+    // The IST business day (was the UTC date, a day early for every order after 18:30 UTC).
+    purchase_date: purchaseUtcIso ? istDateOf(purchaseUtcIso) : null,
+    purchase_datetime: purchaseUtcIso,
+    order_status: str2(row["order-status"]),
+    fulfillment_channel: str2(row["fulfillment-channel"]),
+    sales_channel: str2(row["sales-channel"]),
+    product_name: str2(row["product-name"]),
+    sku: str2(row.sku),
+    asin: str2(row.asin),
+    item_status: str2(row["item-status"]),
+    quantity: toInt(row.quantity),
+    currency: str2(row.currency),
+    item_price: toNum(row["item-price"]),
+    item_tax: toNum(row["item-tax"]),
+    shipping_price: toNum(row["shipping-price"]),
+    item_promotion_discount: toNum(row["item-promotion-discount"]),
+    ship_city: str2(row["ship-city"]),
+    ship_state: str2(row["ship-state"]),
+    ship_postal_code: str2(row["ship-postal-code"]),
+    raw
+  };
+}
+function peekDateBound(apply, field) {
+  const builder = new MemoryFilterBuilder();
+  apply(builder);
+  let start, end;
+  builder.filters.forEach((f) => {
+    if (f.field !== field || typeof f.value !== "string") return;
+    if (f.op === "gte" || f.op === "gt") start = f.value;
+    if (f.op === "lte" || f.op === "lt") end = f.value;
+  });
+  return { start, end };
+}
+function addDays(dateOnly, days) {
+  const d = /* @__PURE__ */ new Date(`${dateOnly.slice(0, 10)}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+async function fetchMisDateFiltered(table, rawCol, mappedField, marginDays, apply, mapRow) {
+  const { start, end } = peekDateBound(apply, mappedField);
+  const orderBy = start || end ? [rawCol, "id"] : "id";
+  const rows = await fetchAllRows(table, (q) => {
+    let qq = q;
+    if (start) qq = qq.gte(rawCol, addDays(start, -marginDays));
+    if (end) qq = qq.lt(rawCol, addDays(end, marginDays + 1));
+    return qq;
+  }, orderBy);
+  return applyMemoryFilter(rows.map(mapRow), apply);
+}
+async function fetchMisAmazonOrders(apply) {
+  const rows = await fetchMisDateFiltered("amazon_orders", "purchase-date", "purchase_datetime", 1, apply, mapMisAmazonOrderRow);
+  const { start, end } = peekDateBound(apply, "purchase_datetime");
+  if (!start || !end) return rows;
+  const s = istDateOf(start), e = istDateOf(new Date(Date.parse(end) - 1).toISOString());
+  if (!s || !e) return rows;
+  const daily = await fetchAllRows("barm_daily_am_orders", (q) => q.gte("report_date", s).lte("report_date", e), ["report_date", "id"]).catch(() => []);
+  const fill = fillMissingMisDays(rows, daily, s, e);
+  const added = fill.rows.filter((r) => r.source === "daily_upload").map((r) => ({
+    ...mapMisAmazonOrderRow({}),
+    amazon_order_id: r.amazon_order_id,
+    order_item_id: r.order_item_id || `daily:${r.amazon_order_id}|${r.sku}`,
+    purchase_date: r.purchase_date,
+    purchase_datetime: r.purchase_datetime,
+    order_status: r.order_status,
+    sku: r.sku,
+    product_name: r.product_name,
+    quantity: r.quantity,
+    item_price: r.item_price,
+    raw: {
+      source: "daily_upload",
+      "amazon-order-id": r.amazon_order_id,
+      "purchase-date": r.purchase_datetime,
+      "order-status": r.order_status,
+      sku: r.sku,
+      "product-name": r.product_name,
+      quantity: r.quantity,
+      "item-price": r.item_price
+    }
+  }));
+  return added.length ? applyMemoryFilter([...rows, ...added], apply) : rows;
+}
+
+// src/lib/sharedFetch.ts
+var entries = /* @__PURE__ */ new Map();
+function sharedFetch(key2, load, ttlMs = 6e4) {
+  const hit = entries.get(key2);
+  if (hit && Date.now() - hit.at < ttlMs) return hit.promise;
+  const promise = load().catch((e) => {
+    entries.delete(key2);
+    throw e;
+  });
+  entries.set(key2, { at: Date.now(), promise });
+  return promise;
+}
+
+// src/lib/meeshoOrderRules.ts
+function isMeeshoCancelled(status) {
+  return /CANCEL/i.test(String(status ?? ""));
+}
+var loadTime = (v) => {
+  const s = String(v ?? "").trim();
+  if (!s) return -Infinity;
+  const ms = Date.parse(s.replace(" ", "T").replace(/(T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?[+-]\d{2})$/, "$1:00"));
+  return Number.isFinite(ms) ? ms : -Infinity;
+};
+function mergeMeeshoSubOrders(rows) {
+  const latest = /* @__PURE__ */ new Map();
+  const cancelledCopy = /* @__PURE__ */ new Map();
+  for (const r of rows) {
+    const key2 = String(r.sub_order_no ?? "").trim();
+    if (!key2) continue;
+    const prev = latest.get(key2);
+    if (!prev || loadTime(r.created_at) > loadTime(prev.created_at)) latest.set(key2, r);
+    if (isMeeshoCancelled(r.order_status) && !cancelledCopy.has(key2)) cancelledCopy.set(key2, r);
+  }
+  let cancelledByOlderCopy = 0;
+  const out = [];
+  for (const [key2, row] of latest) {
+    const cancelled = cancelledCopy.get(key2);
+    if (cancelled && !isMeeshoCancelled(row.order_status)) {
+      cancelledByOlderCopy++;
+      out.push({ ...row, order_status: cancelled.order_status });
+    } else out.push(row);
+  }
+  return { rows: out, cancelledByOlderCopy };
+}
+
+// src/lib/meeshoBarmOrd.ts
+var MEESHO_ORDERS_TABLE = "meesho_barm_ord";
+var MEESHO_DAILY_ORDERS_TABLE = "barm_daily_ms_barm_orders";
+var MONTHS = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12
+};
+function parseMeeshoOrderDate(value, createdAt) {
+  const s = String(value ?? "").trim();
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const dm = s.match(/^(\d{1,2})-([A-Za-z]{3})/);
+  if (!dm || !MONTHS[dm[2].toLowerCase()]) return null;
+  const loaded = String(createdAt ?? "").slice(0, 10);
+  let year = Number(loaded.slice(0, 4)) || (/* @__PURE__ */ new Date()).getUTCFullYear();
+  const mmdd = `${String(MONTHS[dm[2].toLowerCase()]).padStart(2, "0")}-${dm[1].padStart(2, "0")}`;
+  if (loaded && `${year}-${mmdd}` > loaded) year -= 1;
+  return `${year}-${mmdd}`;
+}
+var numOrNull = (v) => {
+  const n2 = Number(String(v ?? "").replace(/,/g, ""));
+  return String(v ?? "").trim() !== "" && Number.isFinite(n2) ? n2 : null;
+};
+function fetchMeeshoOrderRows() {
+  return sharedFetch(MEESHO_ORDERS_TABLE, loadMeeshoOrderRows);
+}
+async function loadMeeshoOrderRows() {
+  const [raw, daily] = await Promise.all([
+    fetchAllRows(MEESHO_ORDERS_TABLE, (q) => q),
+    fetchAllRows(MEESHO_DAILY_ORDERS_TABLE, (q) => q)
+  ]);
+  return mergeMeeshoSubOrders([...raw.map(fromMeeshoBarmOrd), ...daily.map(fromDailyUpload)]).rows;
+}
+function fromDailyUpload(r) {
+  return {
+    order_status: String(r.order_status ?? "").trim(),
+    sub_order_no: String(r.sub_order_no ?? "").trim(),
+    order_date: r.report_date ? String(r.report_date).slice(0, 10) : null,
+    customer_state: String(r.customer_state ?? ""),
+    product_name: String(r.product_name ?? ""),
+    sku: String(r.sku ?? "").trim(),
+    size: String(r.size ?? ""),
+    quantity: numOrNull(r.quantity),
+    supplier_listed_price: numOrNull(r.listed_price),
+    supplier_discounted_price: numOrNull(r.discounted_price),
+    packet_id: String(r.packet_id ?? ""),
+    created_at: String(r.created_at ?? ""),
+    source: "daily_upload",
+    raw: r.raw && typeof r.raw === "object" ? r.raw : {}
+  };
+}
+function fromMeeshoBarmOrd(r) {
+  return {
+    order_status: String(r["Reason for Credit Entry"] ?? "").trim(),
+    sub_order_no: String(r["Sub Order No"]).trim(),
+    order_date: parseMeeshoOrderDate(r["Order Date"], r.created_at),
+    customer_state: String(r["Customer State"] ?? ""),
+    product_name: String(r["Product Name"] ?? ""),
+    sku: String(r["SKU"] ?? "").trim(),
+    size: String(r["Size"] ?? ""),
+    quantity: numOrNull(r["Quantity"]),
+    supplier_listed_price: numOrNull(r["Supplier Listed Price (Incl. GST + Commission)"]),
+    supplier_discounted_price: numOrNull(r["Supplier Discounted Price (Incl GST and Commision)"]),
+    packet_id: String(r["Packet Id"] ?? ""),
+    created_at: String(r.created_at ?? ""),
+    source: "erp",
+    raw: Object.fromEntries(Object.entries(r).filter(([k]) => k !== "id" && k !== "created_at"))
+  };
+}
+
+// src/lib/meeshoPriceRules.ts
+function buildMeeshoPriceIndex(lines) {
+  const bySku = /* @__PURE__ */ new Map();
+  for (const l of lines) {
+    const sku = String(l.sku || "").trim();
+    if (!sku || !l.order_date || !(Number(l.supplier_listed_price) > 0)) continue;
+    const list = bySku.get(sku);
+    if (list) list.push(l);
+    else bySku.set(sku, [l]);
+  }
+  for (const list of bySku.values()) list.sort((a, b) => String(a.order_date).localeCompare(String(b.order_date)));
+  return (sku, start, end) => {
+    const list = bySku.get(String(sku || "").trim());
+    if (!list) return { price: 0, source: "none" };
+    let qty = 0, value = 0;
+    for (const l of list) {
+      const d = String(l.order_date);
+      if (d < start || d > end || l.cancelled) continue;
+      const q = Number(l.quantity) || 0;
+      qty += q;
+      value += q * Number(l.supplier_listed_price);
+    }
+    if (qty > 0) return { price: Math.round(value / qty * 100) / 100, source: "orders in window" };
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (String(list[i].order_date) <= end) return { price: Number(list[i].supplier_listed_price), source: "latest earlier order" };
+    }
+    return { price: 0, source: "none" };
+  };
+}
 
 // src/lib/socialMediaRules.ts
 var META_AD_SEPARATOR = " :: ";
@@ -202,7 +761,7 @@ function metaCampaignPart(name) {
 }
 
 // src/lib/googleWebsiteOrders.ts
-var num2 = (v) => {
+var num3 = (v) => {
   const n2 = Number(String(v ?? "").replace(/,/g, ""));
   return Number.isFinite(n2) ? n2 : 0;
 };
@@ -212,9 +771,9 @@ function mergeGoogleWebsiteOrders(cardRows, shopifyOrders) {
   const shopifyFrom = shopifyOrders.reduce((m, o) => o.order_date && (!m || o.order_date < m) ? o.order_date : m, null);
   const shopifyLines = [...shopifyOrders].sort((a, b) => a.order_name.localeCompare(b.order_name, void 0, { numeric: true })).flatMap(
     (o) => o.items.map((i) => {
-      const quantity = num2(i.quantity);
-      const value = i.line_total == null || i.line_total === "" ? quantity * num2(i.price) : num2(i.line_total);
-      return { o, i, quantity, value, unitPrice: num2(i.price), used: false };
+      const quantity = num3(i.quantity);
+      const value = i.line_total == null || i.line_total === "" ? quantity * num3(i.price) : num3(i.line_total);
+      return { o, i, quantity, value, unitPrice: num3(i.price), used: false };
     })
   );
   const matchKey = (date, unitPrice, quantity) => `${date}|${cents(unitPrice)}|${quantity}`;
@@ -225,10 +784,10 @@ function mergeGoogleWebsiteOrders(cardRows, shopifyOrders) {
   });
   const lines = [];
   const dropped = [];
-  [...cardRows].sort((a, b) => num2(a.id) - num2(b.id)).forEach((r) => {
+  [...cardRows].sort((a, b) => num3(a.id) - num3(b.id)).forEach((r) => {
     const date = r.order_date ?? "";
-    const quantity = num2(r.quantity);
-    const price = num2(r.price);
+    const quantity = num3(r.quantity);
+    const price = num3(r.price);
     const value = quantity * price;
     const covered = !!shopifyFrom && !!date && date >= shopifyFrom;
     if (covered) {
@@ -277,14 +836,14 @@ function metaAdsAttributedSales(shopifyOrders, start, end) {
   let orders = 0;
   shopifyOrders.filter((o) => !o.is_cancelled && o.ad_channel === "meta_ads" && o.order_date >= start && o.order_date <= end).forEach((o) => {
     orders += 1;
-    value += o.items.reduce((s, i) => s + (i.line_total == null || i.line_total === "" ? num2(i.quantity) * num2(i.price) : num2(i.line_total)), 0);
+    value += o.items.reduce((s, i) => s + (i.line_total == null || i.line_total === "" ? num3(i.quantity) * num3(i.price) : num3(i.line_total)), 0);
   });
   return { value: Math.round(value * 100) / 100, orders };
 }
 
 // src/lib/meeshoReportUpload.ts
 import * as XLSX from "npm:xlsx@0.18.5";
-function str(v) {
+function str3(v) {
   if (v === null || v === void 0) return "";
   return String(v).trim();
 }
@@ -308,7 +867,7 @@ function toDate(v) {
     if (!d) return null;
     return `${d.y}-${String(d.m).padStart(2, "0")}-${String(d.d).padStart(2, "0")}`;
   }
-  const s = str(v);
+  const s = str3(v);
   if (!s) return null;
   const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
   if (iso) return iso[0];
@@ -1987,7 +2546,7 @@ function dotDate(iso) {
   const [y, m, d] = iso.split("-");
   return `${d}-${m}-${y}`;
 }
-function num3(v) {
+function num4(v) {
   const n2 = Number(v);
   return Number.isFinite(n2) ? n2 : 0;
 }
@@ -2197,7 +2756,8 @@ async function fetchDailyFlipkartOrders(range, endDate) {
   });
 }
 async function fetchAmazonProducts(range, endDate) {
-  const [dailyAdRows, sbCardRows, sdCardRows, mapRows, orderRowsRaw, priceRows] = await Promise.all([
+  const rangeIst = istDayWindowUtc(range.start, endDate);
+  const [dailyAdRows, sbCardRows, sdCardRows, mapRows, orderRowsRaw, priceRows, spCardRows, cardOrderRows, statusHistoryRows, misOrderRows] = await Promise.all([
     fetchAllRows("barm_daily_am_ads", (q) => q.gte("report_date", range.start).lte("report_date", endDate), ["report_date", "id"]),
     fetchAllRows("barm_amazon_sb_campaign", (q) => q.gte("report_date", range.start).lte("report_date", endDate)),
     fetchAllRows("barm_amazon_sd_campaign", (q) => q.gte("report_date", range.start).lte("report_date", endDate)),
@@ -2205,19 +2765,50 @@ async function fetchAmazonProducts(range, endDate) {
     // natural key instead (fetchAllRows would otherwise error on "id").
     fetchAllRows("barm_amazon_campaign_sku_map", (q) => q, ["campaign_name", "sku"]),
     fetchDailyAmazonOrders(range, endDate),
-    fetchAllRows("barm_amazon_price_listing", (q) => q)
+    fetchAllRows("barm_amazon_price_listing", (q) => q),
+    // SP card: read only for a day the daily upload has no rows at all (amazonAdRowsForReports).
+    fetchAllRows("barm_amazon_sp_advertised_product", (q) => q.gte("report_date", range.start).lte("report_date", endDate)),
+    // Status refresh (9 Dec 2026, the same rule and sources as the Historical 7/30 report —
+    // refreshOrderStatuses): a daily-upload order line keeps the status it had on its upload day; a
+    // later Orders-card export (or the card's status history) with a newer last-updated-date wins, so
+    // an order cancelled after it was uploaded stops counting in both reports. Optional: if either
+    // can't be read the report uses the uploaded statuses, as before.
+    fetchAllRows("barm_amazon_am_orders", (q) => q.gte("purchase_date", addDaysIso(range.start, -2)).lte("purchase_date", addDaysIso(endDate, 1)), ["purchase_date", "id"]).catch((e) => {
+      console.warn("[ad spend report] Orders card unavailable, using uploaded order statuses:", e);
+      return [];
+    }),
+    fetchAllRows("barm_amazon_order_status_history", (q) => q.gte("purchase_date", addDaysIso(range.start, -2)).lte("purchase_date", addDaysIso(endDate, 1)), ["purchase_date", "id"]).catch((e) => {
+      console.warn("[ad spend report] Order status history unavailable:", e);
+      return [];
+    }),
+    // The ERP order feed (amazon_orders) the Weekly / Historical reports count from — read here only for
+    // its status, which it keeps current (e.g. an order the daily upload caught as Pending and the ERP
+    // later shows Cancelled).
+    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", rangeIst.gte).lt("purchase_datetime", rangeIst.lt)).catch((e) => {
+      console.warn("[ad spend report] ERP orders unavailable for status refresh:", e);
+      return [];
+    })
   ]);
-  const { spRows: spRowsRaw, sbRows, sdRows } = dailyAmAdsReportRows(dailyAdRows, sbCardRows, sdCardRows);
+  const adSource = amazonAdRowsForReports(spCardRows, sbCardRows, sdCardRows, dailyAdRows);
+  const { spRows: spRowsRaw, sbRows, sdRows } = adSource;
   const spRows = spRowsRaw;
   const splitDays = spCampaignDays(spRows);
   const sbSdRows = [...sbRows, ...sdRows].filter((r) => !isSplitCoveredCampaignRow(r, splitDays));
   const seenOrderRow = /* @__PURE__ */ new Set();
-  const orderRows = orderRowsRaw.filter((r) => {
+  const dedupedOrderRows = orderRowsRaw.filter((r) => {
     const key2 = `${r.order_item_id}|${r.item_status}|${r.quantity}`;
     if (seenOrderRow.has(key2)) return false;
     seenOrderRow.add(key2);
     return true;
   });
+  const { rows: orderRows } = refreshOrderStatuses(dedupedOrderRows, [
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ...cardOrderRows ?? [],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ...(statusHistoryRows ?? []).map(historyRowAsOrderLine),
+    // ERP lines as status-only sources (a copy filled in from the daily upload itself is skipped).
+    ...misOrderRows.filter((m) => m.raw?.source !== "daily_upload" && m.amazon_order_id && m.sku).map((m) => ({ amazon_order_id: m.amazon_order_id, sku: m.sku, order_status: m.order_status, item_status: m.item_status || void 0, raw: { "last-updated-date": m.raw?.["last-updated-date"] } }))
+  ]);
   const campaignSkuMap = /* @__PURE__ */ new Map();
   mapRows.forEach((r) => {
     const weight = Number(r.weight);
@@ -2234,11 +2825,11 @@ async function fetchAmazonProducts(range, endDate) {
   };
   const priceBySku = /* @__PURE__ */ new Map();
   priceRows.forEach((r) => {
-    if (r.seller_sku && num3(r.price) > 0) priceBySku.set(r.seller_sku, num3(r.price));
+    if (r.seller_sku && num4(r.price) > 0) priceBySku.set(r.seller_sku, num4(r.price));
   });
   const listedSkus = /* @__PURE__ */ new Set();
   priceRows.forEach((r) => {
-    if (r.seller_sku && (num3(r.price) > 0 || num3(r.mrp) > 0)) listedSkus.add(r.seller_sku);
+    if (r.seller_sku && (num4(r.price) > 0 || num4(r.mrp) > 0)) listedSkus.add(r.seller_sku);
   });
   const nameBySku = /* @__PURE__ */ new Map();
   orderRows.forEach((r) => {
@@ -2270,13 +2861,13 @@ async function fetchAmazonProducts(range, endDate) {
   const adOrdersDayBySku = /* @__PURE__ */ new Map();
   spRows.forEach((r) => {
     if (!r.advertised_sku) return;
-    const spend = num3(r.spend);
+    const spend = num4(r.spend);
     const a = ensureSpend(r.advertised_sku);
     a.spend += spend;
     if (r.report_date === endDate) addCampaignSpend(r.campaign_name || "", spend);
     const sku = r.advertised_sku;
-    const sales7d = num3(r.sales_7d);
-    const orders7d = num3(r.orders_7d);
+    const sales7d = num4(r.sales_7d);
+    const orders7d = num4(r.orders_7d);
     adSpendRangeBySku.set(sku, (adSpendRangeBySku.get(sku) || 0) + spend);
     adSalesRangeBySku.set(sku, (adSalesRangeBySku.get(sku) || 0) + sales7d);
     adOrdersRangeBySku.set(sku, (adOrdersRangeBySku.get(sku) || 0) + orders7d);
@@ -2286,12 +2877,12 @@ async function fetchAmazonProducts(range, endDate) {
       adOrdersDayBySku.set(sku, (adOrdersDayBySku.get(sku) || 0) + orders7d);
     }
   });
-  const sbSdSales = (r) => num3(r.sales ?? r.sales_14d);
+  const sbSdSales = (r) => num4(r.sales ?? r.sales_14d);
   const mappedAdSpendRange = /* @__PURE__ */ new Map(), mappedAdSalesRange = /* @__PURE__ */ new Map();
   const mappedAdSpendDay = /* @__PURE__ */ new Map(), mappedAdSalesDay = /* @__PURE__ */ new Map();
   const addTo = (m, k, v) => m.set(k, (m.get(k) || 0) + v);
   sbSdRows.forEach((r) => {
-    const spend = num3(r.spend);
+    const spend = num4(r.spend);
     if (r.report_date === endDate) addCampaignSpend(r.campaign_name || "", spend);
     if (spend <= 0 && sbSdSales(r) <= 0) return;
     const shares = campaignShares(r.campaign_name || "");
@@ -2316,10 +2907,10 @@ async function fetchAmazonProducts(range, endDate) {
   const spendBySkuDay = /* @__PURE__ */ new Map();
   const addDay = (sku, spend) => spendBySkuDay.set(sku, (spendBySkuDay.get(sku) || 0) + spend);
   spRows.filter((r) => r.report_date === endDate).forEach((r) => {
-    if (r.advertised_sku) addDay(r.advertised_sku, num3(r.spend));
+    if (r.advertised_sku) addDay(r.advertised_sku, num4(r.spend));
   });
   sbSdRows.filter((r) => r.report_date === endDate).forEach((r) => {
-    const spend = num3(r.spend);
+    const spend = num4(r.spend);
     if (spend <= 0) return;
     const shares = campaignShares(r.campaign_name || "");
     if (!shares) return;
@@ -2341,17 +2932,17 @@ async function fetchAmazonProducts(range, endDate) {
   const overallDay = emptySales();
   const overallRange = emptySales();
   orderRows.forEach((r) => {
-    const qty = num3(r.quantity);
+    const qty = num4(r.quantity);
     overallRange.units += qty;
-    overallRange.value += num3(r.item_price);
+    overallRange.value += num4(r.item_price);
     const ts = Date.parse(String(r.purchase_datetime || ""));
     if (Number.isFinite(ts) && ts >= dayGte && ts < dayLt) {
       overallDay.units += qty;
-      overallDay.value += num3(r.item_price);
+      overallDay.value += num4(r.item_price);
     }
     if (!r.sku || isCancelledOrder(r) || !isStandardOrderId(r.amazon_order_id)) return;
     ensureUnits(r.sku).units += qty;
-    revenueBySku.set(r.sku, (revenueBySku.get(r.sku) || 0) + num3(r.item_price));
+    revenueBySku.set(r.sku, (revenueBySku.get(r.sku) || 0) + num4(r.item_price));
   });
   const skus = new Set([...spendBySku.keys(), ...unitsBySku.keys(), ...priceBySku.keys(), ...listedSkus].filter(Boolean));
   const products = /* @__PURE__ */ new Map();
@@ -2391,9 +2982,9 @@ async function fetchAmazonProducts(range, endDate) {
     if (!(Number.isFinite(ts) && ts >= dayGte && ts < dayLt)) return;
     const p = products.get(r.sku);
     if (!p) return;
-    const qty = num3(r.quantity);
+    const qty = num4(r.quantity);
     p.day.units += qty;
-    p.day.revenue = (p.day.revenue || 0) + num3(r.item_price);
+    p.day.revenue = (p.day.revenue || 0) + num4(r.item_price);
   });
   const campaigns = [...campaignSpendByDay.entries()].filter(([, spend]) => spend > 0).map(([campaign, spend]) => ({ platform: "Amazon", campaign, spend }));
   const reportDates = /* @__PURE__ */ new Set();
@@ -2406,7 +2997,7 @@ async function fetchAmazonListingPriceMap() {
   const rows = await fetchAllRows("barm_amazon_price_listing", (q) => q);
   const map = /* @__PURE__ */ new Map();
   rows.forEach((r) => {
-    if (r.seller_sku && num3(r.price) > 0) map.set(r.seller_sku, num3(r.price));
+    if (r.seller_sku && num4(r.price) > 0) map.set(r.seller_sku, num4(r.price));
   });
   return map;
 }
@@ -2439,18 +3030,18 @@ async function fetchFlipkartProducts(range, endDate, flipkartListingPriceMap = /
   });
   const priceBySku = /* @__PURE__ */ new Map();
   listingRows.forEach((r) => {
-    if (r.seller_sku_id && num3(r.selling_price) > 0) priceBySku.set(r.seller_sku_id, num3(r.selling_price));
+    if (r.seller_sku_id && num4(r.selling_price) > 0) priceBySku.set(r.seller_sku_id, num4(r.selling_price));
   });
   const priceListBySku = /* @__PURE__ */ new Map();
   priceListRows.forEach((r) => {
-    if (r.sku_id && num3(r.price) > 0) priceListBySku.set(r.sku_id, num3(r.price));
+    if (r.sku_id && num4(r.price) > 0) priceListBySku.set(r.sku_id, num4(r.price));
   });
   const aspAcc = /* @__PURE__ */ new Map();
   earnRows.forEach((r) => {
     if (!r.sku_id) return;
     const a = aspAcc.get(r.sku_id) || { amount: 0, units: 0 };
-    a.amount += num3(r.final_sale_amount);
-    a.units += num3(r.final_sale_units) || num3(r.gross_units);
+    a.amount += num4(r.final_sale_amount);
+    a.units += num4(r.final_sale_units) || num4(r.gross_units);
     aspAcc.set(r.sku_id, a);
   });
   const nameBySku = /* @__PURE__ */ new Map();
@@ -2477,10 +3068,10 @@ async function fetchFlipkartProducts(range, endDate, flipkartListingPriceMap = /
   const adOrdersDayBySku = /* @__PURE__ */ new Map();
   fsnRows.forEach((r) => {
     if (!r.sku_id) return;
-    const spend = num3(r.ad_spend);
+    const spend = num4(r.ad_spend);
     ensureSpend(r.sku_id).spend += spend;
-    const adSales = num3(r.total_revenue);
-    const adOrders = num3(r.direct_units_sold) + num3(r.indirect_units_sold);
+    const adSales = num4(r.total_revenue);
+    const adOrders = num4(r.direct_units_sold) + num4(r.indirect_units_sold);
     adSalesRangeBySku.set(r.sku_id, (adSalesRangeBySku.get(r.sku_id) || 0) + adSales);
     adOrdersRangeBySku.set(r.sku_id, (adOrdersRangeBySku.get(r.sku_id) || 0) + adOrders);
     if (r.report_date === endDate) {
@@ -2505,8 +3096,8 @@ async function fetchFlipkartProducts(range, endDate, flipkartListingPriceMap = /
   const rangeRevenueBySku = /* @__PURE__ */ new Map();
   const rangeRevenueEstBySku = /* @__PURE__ */ new Map();
   orderRows.forEach((r) => {
-    const qty = num3(r.quantity);
-    const invoiceAmount = num3(r.raw?.["Invoice Amount"]);
+    const qty = num4(r.quantity);
+    const invoiceAmount = num4(r.raw?.["Invoice Amount"]);
     const revenueAmount = flipkartRowRevenue(invoiceAmount, qty, flipkartListingPriceMap.get(r.sku || ""));
     overallRange.units += qty;
     overallRange.value += revenueAmount;
@@ -2555,9 +3146,9 @@ async function fetchFlipkartProducts(range, endDate, flipkartListingPriceMap = /
     if (status.startsWith("CANCEL")) return;
     const p = products.get(r.sku);
     if (!p) return;
-    const qty = num3(r.quantity);
+    const qty = num4(r.quantity);
     p.day.units += qty;
-    const invoiceAmount = num3(r.raw?.["Invoice Amount"]);
+    const invoiceAmount = num4(r.raw?.["Invoice Amount"]);
     const dayRevenue = flipkartRowRevenue(invoiceAmount, qty, flipkartListingPriceMap.get(r.sku));
     p.day.revenue = (p.day.revenue || 0) + dayRevenue;
     if (invoiceAmount <= 0 && dayRevenue > 0) p.day.revenueEstimated = (p.day.revenueEstimated || 0) + dayRevenue;
@@ -2574,18 +3165,9 @@ async function fetchFlipkartListingPriceMap() {
   const rows = await fetchAllRows("barm_flipkart_listings", (q) => q);
   const map = /* @__PURE__ */ new Map();
   rows.forEach((r) => {
-    if (r.seller_sku_id && num3(r.selling_price) > 0) map.set(r.seller_sku_id, num3(r.selling_price));
+    if (r.seller_sku_id && num4(r.selling_price) > 0) map.set(r.seller_sku_id, num4(r.selling_price));
   });
   return map;
-}
-async function fetchMeeshoDailyOrderRows(start, end) {
-  const rows = await fetchAllRows("barm_daily_ms_barm_orders", (q) => q.gte("report_date", start).lte("report_date", end));
-  return rows.map((r) => ({
-    ...r,
-    order_date: r.report_date,
-    supplier_listed_price: r.listed_price,
-    supplier_discounted_price: r.discounted_price
-  }));
 }
 async function fetchMeeshoProducts(range, endDate) {
   const loadErrors = [];
@@ -2593,21 +3175,18 @@ async function fetchMeeshoProducts(range, endDate) {
     loadErrors.push(`${table}: ${e instanceof Error ? e.message : String(e)}`);
     return [];
   };
-  const [adsRows, orderRows, marketingRows] = await Promise.all([
+  const [adsRows, allOrderRows] = await Promise.all([
     // barm_meesho_ads was dropped (29 Sep 2026); barm_daily_ms_barm_ads is the
     // combined upload's "MS BARM ads" copy with the same columns and rows.
     fetchAllRows("barm_daily_ms_barm_ads", (q) => q.gte("report_date", range.start).lte("report_date", endDate)).catch(loadFailed("barm_daily_ms_barm_ads")),
-    fetchMeeshoDailyOrderRows(range.start, endDate).catch(loadFailed("barm_daily_ms_barm_orders")),
-    // meesho_price_marketing (scripts/meesho_price_marketing_table.sql) holds
-    // the live scraped Meesho listing price per SKU — the same role
-    // barm_amazon_price_listing/barm_flipkart_listings play for the other two
-    // platforms. A failure is recorded like the tables above, and Meesho
-    // falls back to its order-derived price below rather than breaking the
-    // report.
-    fetchAllRows("meesho_price_marketing", (q) => q).catch(loadFailed("meesho_price_marketing"))
+    // Meesho orders (9 Dec 2026): the same merged order history the Weekly and Historical reports read
+    // (meesho_barm_ord + the daily upload's barm_daily_ms_barm_orders, one row per Sub Order No, latest
+    // load wins, a cancellation in any copy sticks — meeshoBarmOrd.ts). The daily upload still fills
+    // the recent days, as the seller chose on 30 Sep 2026; the merge only stops the two from disagreeing.
+    fetchMeeshoOrderRows().catch(loadFailed("meesho_barm_ord + barm_daily_ms_barm_orders"))
   ]);
-  const isCancelled = (status) => String(status || "").toUpperCase().startsWith("CANCEL");
-  const orderPriceOf = (r) => num3(r.supplier_discounted_price) || num3(r.supplier_listed_price);
+  const isCancelled = (status) => isMeeshoCancelled(status);
+  const orderRows = allOrderRows.filter((r) => r.order_date && r.order_date >= range.start && r.order_date <= endDate).map(({ raw: _raw, ...r }) => r);
   const nameBySku = /* @__PURE__ */ new Map();
   orderRows.forEach((r) => {
     if (r.sku && r.product_name && !nameBySku.has(r.sku)) nameBySku.set(r.sku, r.product_name);
@@ -2615,16 +3194,18 @@ async function fetchMeeshoProducts(range, endDate) {
   adsRows.forEach((r) => {
     if (r.sku && r.product_name && !nameBySku.has(r.sku)) nameBySku.set(r.sku, r.product_name);
   });
+  const priceOf = buildMeeshoPriceIndex(allOrderRows.map((r) => ({
+    sku: r.sku,
+    order_date: r.order_date,
+    quantity: r.quantity,
+    supplier_listed_price: r.supplier_listed_price,
+    cancelled: isMeeshoCancelled(r.order_status)
+  })));
   const priceBySku = /* @__PURE__ */ new Map();
-  marketingRows.forEach((r) => {
-    const price = num3(r.price);
-    if (r.sku_id && price > 0) priceBySku.set(r.sku_id, price);
-  });
-  orderRows.forEach((r) => {
-    if (!r.sku || priceBySku.has(r.sku)) return;
-    const price = orderPriceOf(r);
-    if (price > 0) priceBySku.set(r.sku, price);
-  });
+  const priceFor = (sku) => {
+    if (!priceBySku.has(sku)) priceBySku.set(sku, priceOf(sku, range.start, endDate).price);
+    return priceBySku.get(sku) || 0;
+  };
   const spendBySku = /* @__PURE__ */ new Map();
   const spendBySkuDay = /* @__PURE__ */ new Map();
   const campaignSpendDay = /* @__PURE__ */ new Map();
@@ -2640,9 +3221,9 @@ async function fetchMeeshoProducts(range, endDate) {
   const adOrdersDayBySku = /* @__PURE__ */ new Map();
   adsRows.forEach((r) => {
     if (!r.sku) return;
-    const spend = num3(r.spend);
+    const spend = num4(r.spend);
     ensureSpend(r.sku).spend += spend;
-    const adOrders = num3(r.orders_by_ad);
+    const adOrders = num4(r.orders_by_ad);
     adOrdersRangeBySku.set(r.sku, (adOrdersRangeBySku.get(r.sku) || 0) + adOrders);
     if (r.report_date === endDate) {
       spendBySkuDay.set(r.sku, (spendBySkuDay.get(r.sku) || 0) + spend);
@@ -2663,8 +3244,8 @@ async function fetchMeeshoProducts(range, endDate) {
   const overallDay = emptySales();
   const overallRange = emptySales();
   orderRows.forEach((r) => {
-    const qty = num3(r.quantity);
-    const price = num3(r.supplier_listed_price);
+    const qty = num4(r.quantity);
+    const price = num4(r.supplier_listed_price);
     const value = price * qty;
     overallRange.units += qty;
     overallRange.value += value;
@@ -2676,14 +3257,14 @@ async function fetchMeeshoProducts(range, endDate) {
     ensureUnits(r.sku).units += qty;
     revenueBySku.set(r.sku, (revenueBySku.get(r.sku) || 0) + value);
   });
-  const skus = new Set([...spendBySku.keys(), ...unitsBySku.keys(), ...priceBySku.keys()].filter(Boolean));
+  const skus = new Set([...spendBySku.keys(), ...unitsBySku.keys()].filter(Boolean));
   const products = /* @__PURE__ */ new Map();
   skus.forEach((sku) => {
     products.set(sku, {
       platform: "Meesho",
       sku,
       name: resolveProductName(nameBySku.get(sku), sku) || nameBySku.get(sku) || sku,
-      price: priceBySku.get(sku) || 0,
+      price: priceFor(sku),
       day: { spend: spendBySkuDay.get(sku) || 0, units: 0, revenue: 0, adOrders: adOrdersDayBySku.get(sku) || 0 },
       // revenue: real per-order Quantity x Supplier Listed Price (revenueBySku, same raw source as
       // the Order Value fix above) — per the seller's later, confirmed instruction that Meesho's
@@ -2698,8 +3279,8 @@ async function fetchMeeshoProducts(range, endDate) {
     if (!r.sku || r.order_date !== endDate || isCancelled(r.order_status)) return;
     const p = products.get(r.sku);
     if (!p) return;
-    p.day.units += num3(r.quantity);
-    p.day.revenue = (p.day.revenue || 0) + num3(r.quantity) * num3(r.supplier_listed_price);
+    p.day.units += num4(r.quantity);
+    p.day.revenue = (p.day.revenue || 0) + num4(r.quantity) * num4(r.supplier_listed_price);
   });
   const campaigns = [...campaignSpendDay.entries()].filter(([, spend]) => spend > 0).map(([campaign, spend]) => ({ platform: "Meesho", campaign, spend }));
   const reportDates = /* @__PURE__ */ new Set();
@@ -2758,14 +3339,14 @@ async function fetchWindowedAdSpend(table, range, endDate, opts = {}) {
     return hit;
   };
   const adNamesOf = (r) => String(r.raw?.["Ad name"] ?? "").split(";").map((a) => a.replace(/\s+/g, " ").trim()).filter(Boolean);
-  const rawNum = (r, col) => r.raw && col in r.raw ? num3(r.raw[col]) : null;
+  const rawNum = (r, col) => r.raw && col in r.raw ? num4(r.raw[col]) : null;
   const addNum = (a, b) => a == null && b == null ? null : (a ?? 0) + (b ?? 0);
   rows.filter((r) => r.report_start === endDate && r.report_end === endDate).forEach((r) => {
     const c = campaignFor(r);
-    c.daySpend += num3(r.spend);
+    c.daySpend += num4(r.spend);
     c.dayMetaValue = addNum(c.dayMetaValue, rawNum(r, "Meta purchase value"));
     c.dayMetaPurchases = addNum(c.dayMetaPurchases, rawNum(r, "Meta purchases"));
-    if (num3(r.spend) > 0) adNamesOf(r).forEach((a) => {
+    if (num4(r.spend) > 0) adNamesOf(r).forEach((a) => {
       if (!c.adNames.includes(a)) c.adNames.push(a);
     });
   });
@@ -2782,7 +3363,7 @@ async function fetchWindowedAdSpend(table, range, endDate, opts = {}) {
     if (hasFullWindowExport && !wideRows.length) return;
     const used = wideRows.length ? wideRows : campaignRows;
     const c = campaignFor(campaignRows[0]);
-    c.rangeSpend += used.reduce((s, r) => s + num3(r.spend), 0);
+    c.rangeSpend += used.reduce((s, r) => s + num4(r.spend), 0);
     used.forEach((r) => {
       c.rangeMetaValue = addNum(c.rangeMetaValue, rawNum(r, "Meta purchase value"));
       c.rangeMetaPurchases = addNum(c.rangeMetaPurchases, rawNum(r, "Meta purchases"));
@@ -2965,7 +3546,7 @@ function buildSkuCampaignMap(rows, f) {
     const sku = r[f.sku];
     if (!campaignName || !sku) return;
     const perCampaign = bySku.get(sku) || /* @__PURE__ */ new Map();
-    perCampaign.set(campaignName, (perCampaign.get(campaignName) || 0) + num3(r[f.spend]));
+    perCampaign.set(campaignName, (perCampaign.get(campaignName) || 0) + num4(r[f.spend]));
     bySku.set(sku, perCampaign);
   });
   const result = /* @__PURE__ */ new Map();
@@ -2987,9 +3568,9 @@ function aggregateForOptimization(rows, f) {
   rows.forEach((r) => {
     const campaignName = r[f.campaign];
     if (!campaignName) return;
-    const spend = num3(r[f.spend]);
-    const revenue = num3(r[f.revenue]);
-    const units = f.units.reduce((s, field) => s + num3(r[field]), 0);
+    const spend = num4(r[f.spend]);
+    const revenue = num4(r[f.revenue]);
+    const units = f.units.reduce((s, field) => s + num4(r[field]), 0);
     let c = campaigns.get(campaignName);
     if (!c) {
       c = { name: campaignName, spend: 0, revenue: 0, units: 0, adGroups: /* @__PURE__ */ new Map() };
@@ -3050,8 +3631,8 @@ Include every one of the ${flagged.length} campaigns listed above, using their e
       const geminiText = await callGeminiText(prompt);
       if (geminiText) {
         const parsed = JSON.parse(extractJsonBlock(geminiText));
-        const entries = parsed?.campaigns || [];
-        entries.forEach((e) => {
+        const entries2 = parsed?.campaigns || [];
+        entries2.forEach((e) => {
           if (e.name && e.suggestion && suggestionByCampaign.has(e.name)) suggestionByCampaign.set(e.name, e.suggestion);
         });
       }
@@ -3407,7 +3988,7 @@ async function buildAdSpendReportWorkbook(opts) {
     { platform: "Meesho", reportDates: ms.reportDates }
   ].filter(({ reportDates }) => reportDates.size > 0).map(({ platform, reportDates }) => ({ platform, missingDates: missingDates(reportDates, range.start, endDate) })).filter(({ missingDates: missingDates2 }) => missingDates2.length > 0);
   const amazonSpendWarnings = [
-    ...amz.unmappedCampaigns.map((c) => `Amazon "${c.campaign_name}": \u20B9${round2(c.spend).toFixed(2)} (\u20B9${round2(c.spend * DEFAULT_GST_MULTIPLIER).toFixed(2)} with tax) of Brand/Display spend on ${c.dates.map(dotDate).join(", ")} has no SKU split and no SKU mapping \u2014 NOT in any product's figures or the Amazon totals. Map the campaign on the Upload page (or split it per SKU in AM ads), then regenerate.`),
+    ...amz.unmappedCampaigns.map((c) => `Amazon "${c.campaign_name}": \u20B9${round2(c.spend).toFixed(2)} (\u20B9${round2(c.spend * DEFAULT_GST_MULTIPLIER).toFixed(2)} with tax) of Brand/Display spend on ${c.dates.map(dotDate).join(", ")} has no SKU split and no SKU mapping \u2014 in no product's figures, but counted in the Amazon \u03A3 spend / ACOS / TACOS totals. Map the campaign on the Upload page (or split it per SKU in AM ads), then regenerate.`),
     ...amz.campaignsMissingOnEndDate.map((c) => `Amazon "${c.campaign_name}": spent \u20B9${round2(c.lastSpend).toFixed(2)} on ${dotDate(c.lastSpendDate)} but has no row at all for ${dotDate(endDate)} \u2014 if it was still running, that day's spend is missing (not \u20B90). Upload its ${dotDate(endDate)} data (AM ads, or the Sponsored Brands/Display campaign report), then regenerate.`)
   ];
   const [historyRowsSaved] = await Promise.all([
@@ -3484,10 +4065,12 @@ async function buildAdSpendReportWorkbook(opts) {
         });
       }
     });
-    const rangeSpendRaw = rows.reduce((s, p) => s + p.range.spend, 0);
-    const daySpendRaw = rows.reduce((s, p) => s + p.day.spend, 0);
-    const daySpendTaxTotal = rows.reduce((s, p) => s + spendTax(p.day), 0);
-    const rangeSpendTaxTotal = rows.reduce((s, p) => s + spendTax(p.range), 0);
+    const unmappedRange = platform === "Amazon" ? amz.unmappedSpend : 0;
+    const unmappedDay = platform === "Amazon" ? amz.unmappedSpendDay : 0;
+    const rangeSpendRaw = rows.reduce((s, p) => s + p.range.spend, 0) + unmappedRange;
+    const daySpendRaw = rows.reduce((s, p) => s + p.day.spend, 0) + unmappedDay;
+    const daySpendTaxTotal = rows.reduce((s, p) => s + spendTax(p.day), 0) + unmappedDay * DEFAULT_GST_MULTIPLIER;
+    const rangeSpendTaxTotal = rows.reduce((s, p) => s + spendTax(p.range), 0) + unmappedRange * DEFAULT_GST_MULTIPLIER;
     platformTotals.push({ platform, daySpendTax: daySpendTaxTotal, rangeSpendTax: rangeSpendTaxTotal });
     const shortlist = rows.filter((p) => spendTax(p.range) > ACOS_SHORTLIST_MIN_SPEND).sort((a, b) => acosSortRank(b.day, b.price, listingPriceFor(platform, b.sku)) - acosSortRank(a.day, a.price, listingPriceFor(platform, a.sku))).slice(0, TOP_N);
     const emailProduct = (p) => {
@@ -3503,7 +4086,8 @@ async function buildAdSpendReportWorkbook(opts) {
     };
     const allPlatformProducts = [...products.values()];
     const overallWindow = (w) => {
-      const spend = rows.reduce((s, p) => s + p[w].spend, 0);
+      const unmapped = w === "day" ? unmappedDay : unmappedRange;
+      const spend = rows.reduce((s, p) => s + p[w].spend, 0) + unmapped;
       const adRevenue = rows.reduce((s, p) => s + windowAdRevenue(p[w]), 0);
       const estimatedAdRevenue = platform === "Meesho" ? rows.reduce((s, p) => s + (p[w].adOrders || 0) * p.price, 0) : 0;
       let totalSales = 0, salesEstimated = false;
@@ -3643,7 +4227,7 @@ async function buildAdSpendReportWorkbook(opts) {
         const lines = o.items.filter((i) => (skuToMasterSkuidName.get(String(i.sku ?? "").trim()) ?? "").trim().toLowerCase() === key2);
         if (!lines.length) return;
         orders += 1;
-        value += lines.reduce((s, i) => s + (i.line_total == null || i.line_total === "" ? num3(i.quantity) * num3(i.price) : num3(i.line_total)), 0);
+        value += lines.reduce((s, i) => s + (i.line_total == null || i.line_total === "" ? num4(i.quantity) * num4(i.price) : num4(i.line_total)), 0);
       });
       return { value: round2(value), orders };
     };
@@ -4400,7 +4984,7 @@ async function buildAdSpendReportWorkbook(opts) {
     [""],
     ...amazonSpendWarnings.length ? [
       [
-        `\u26A0 AMAZON BRAND/DISPLAY SPEND NOT IN THE FIGURES BELOW \u2014 unmapped: \u20B9${round2(amz.unmappedSpend).toFixed(2)} over the range (\u20B9${round2(amz.unmappedSpendDay).toFixed(2)} on ${dotDate(endDate)}), before tax. Every product row and the Amazon totals are understated by this much until it's fixed and the report is regenerated:`
+        `\u26A0 AMAZON BRAND/DISPLAY SPEND NOT IN THE FIGURES BELOW \u2014 unmapped: \u20B9${round2(amz.unmappedSpend).toFixed(2)} over the range (\u20B9${round2(amz.unmappedSpendDay).toFixed(2)} on ${dotDate(endDate)}), before tax. No product row carries it (the Amazon \u03A3 spend, ACOS and TACOS on the ACOS & TACOS totals sheet do). Fix it and regenerate:`
       ],
       ...amazonSpendWarnings.map((w) => [`  ${w}`]),
       [""]
@@ -4425,9 +5009,10 @@ async function buildAdSpendReportWorkbook(opts) {
     [`Meesho ad metrics count ad orders only \u2014 Summary, Ad spend report, SKU Wise Report, Action Sheet and the daily email: Orders = "Orders by ad" from Meesho's own Ads report (matches the Meesho (B Arm) Spend sheet 1:1 for the same SKU and date), Summary / Ad spend report Total Sales = Ad Sales (Ad Orders x Price), CPC = Spend (with tax) / Ad Orders, ACOS = Spend \xF7 (Ad Orders \xD7 Price) \u2014 always an estimate, marked (Est.); Spend \xF7 Price when there are no ad orders. Ad Sales on the SKU Wise sheet is that same estimate. Total Sales and TACOS on the SKU Wise sheet use every Meesho order. Overall sales QTS/Value and the Meesho (B Arm) orders leaderboard still count every Meesho order. The orders sheet's "Order source = Ad order" tag is NOT used \u2014 Meesho's two exports don't always agree on it. Amazon/Flipkart are unaffected.`],
     ['"Day" = the single reporting day above. "Range" = that day and the', rangeDays - 1, "days before it, inclusive."],
     [""],
-    [`Amazon: spend is a plain sum of your daily "Last 7 days" upload's AM-ads sheet (its copy in barm_daily_am_ads \u2014 this is the only report that uses that upload; every other report reads the Upload-page cards), which also carries your per-SKU split of Sponsored Brands/Display spend (each campaign-day's first split row is named, the rest have a blank campaign) \u2014 that split is how Brand/Display spend reaches each product here. An SB/SD campaign-day with no such split is spread over the SKUs mapped to it on the Upload page; SB/SD spend with neither a split nor a mapping for the range window: \u20B9` + round2(amz.unmappedSpend) + (amz.unmappedSpend > 0 ? " \u2014 not attributed to any product below (see the \u26A0 warning at the top)." : " \u2014 every SB/SD campaign row on file is split or mapped.") + " Unsplit SB/SD rows in AM ads (no Advertised SKU) are counted here per campaign, never dropped; where the SB/SD campaign report card also has that campaign-day, the card's figure is used." + (amz.campaignsMissingOnEndDate.length ? " Some Brand/Display campaigns have no row on the reporting day \u2014 see the \u26A0 warning at the top." : "")],
+    ['Amazon orders (9 Dec 2026, same rule as the Historical 7/30 report): each order line from the daily upload keeps its upload-day status unless a later Amazon Orders-card export, its status history or the ERP order feed (amazon_orders) has a newer last-updated-date for the same order + SKU \u2014 then the newer status is used, so an order cancelled after it was uploaded no longer counts in Orders or Total Sales. The raw "Amazon orders" sheet still shows the rows as uploaded.'],
+    [`Amazon: spend is a plain sum of your daily "Last 7 days" upload's AM-ads sheet (its copy in barm_daily_am_ads \u2014 since 9 Dec 2026 the Amazon Historical report reads the same rows by the same rule, amazonAdSourceRules.ts; a day the daily upload lacks falls back to the Upload-page cards), which also carries your per-SKU split of Sponsored Brands/Display spend (each campaign-day's first split row is named, the rest have a blank campaign) \u2014 that split is how Brand/Display spend reaches each product here. An SB/SD campaign-day with no such split is spread over the SKUs mapped to it on the Upload page; SB/SD spend with neither a split nor a mapping for the range window: \u20B9` + round2(amz.unmappedSpend) + (amz.unmappedSpend > 0 ? " \u2014 not attributed to any product below (see the \u26A0 warning at the top), but counted in the Amazon \u03A3 spend, ACOS and TACOS on the ACOS & TACOS totals sheet and in the mail, the same as the Historical report's GRAND TOTAL." : " \u2014 every SB/SD campaign row on file is split or mapped.") + " Unsplit SB/SD rows in AM ads (no Advertised SKU) are counted here per campaign, never dropped; where the SB/SD campaign report card also has that campaign-day, the card's figure is used." + (amz.campaignsMissingOnEndDate.length ? " Some Brand/Display campaigns have no row on the reporting day \u2014 see the \u26A0 warning at the top." : "")],
     ["Flipkart: FSN report spend is per-SKU for every campaign type, so no apportioning is needed. Price comes from the SKU's own FK Orders Invoice Amount for the window (summed Invoice Amount / summed quantity, non-cancelled rows); only a SKU with no real order in the window falls back to the Listings snapshot (then the Earn more report's realised price)."],
-    ["Meesho: Ads report spend is per-SKU. Overall sales Value / Total Sales = Quantity x each order row's own Supplier Listed Price (Incl. GST + Commission), from the Orders report only. meesho_price_marketing (the live scraped listing price) is used for the displayed Price and as the Price in Meesho's Ad Sales (ad orders x price). Column names come from the seller's own workbook, not a native Meesho export seen directly \u2014 see src/lib/meeshoReportUpload.ts if a real export's headers turn out to differ."],
+    ["Meesho: Ads report spend is per-SKU. Orders = the merged Meesho order history (meesho_barm_ord + the daily upload, one row per Sub Order No \u2014 the same orders the Weekly and Historical reports read). Overall sales Value / Total Sales = Quantity x each order row's own Supplier Listed Price (Incl. GST + Commission). Price (display, and in Ad Sales = ad orders x price) = the range's quantity-weighted Supplier Listed Price of non-cancelled orders, else the latest earlier order's \u2014 the same rule as the Weekly and Historical reports (the scraped meesho_price_marketing price, last updated 3 Sep 2026, is no longer used). Column names come from the seller's own workbook, not a native Meesho export seen directly \u2014 see src/lib/meeshoReportUpload.ts if a real export's headers turn out to differ."],
     [`Social-media (Meta) spend appears as its own Summary-sheet block when uploaded, separate from the three marketplace platforms: one row per promoted product (Meta campaigns are matched to products by campaign name), with each campaign listed in the Ad spend report sheet's Social Media section. Google Ads spend (the Google Ads "Campaign report" uploaded on the Upload page's Google card) fills the Google row's Ad spend columns: the day block from that day's own export, the range block from an export covering exactly the range, else the daily exports inside it. \u20B90 there means no Google Ads report is on file for that window, not \u20B90 spent. Social Media Orders / Total Sales / Ad Sales / ACOS are the Meta channel's own (first row, merged): Orders, Total Sales and Ad Sales = only the Shopify orders whose visit came from a Meta ad click (fbclid on the landing URL), cancelled orders excluded; ACOS = Meta Spend (without tax) / Ad Sales. N/A when it can't be verified \u2014 Shopify orders not on file for the whole window, no Meta spend, or no attributed sales. CPC stays blank.` + (googleAttributed ? ` The Google row's Orders/Sales are the website orders: the Google card's B-Arm orders plus the Shopify orders received by webhook, cancelled and test orders excluded. From the first day Shopify orders are on file, Google card rows from a Shopify "Total sales by product" export, and B-Arm lines that are the same sale as a Shopify order (same date, unit price and quantity), are left out so nothing is counted twice; no row is deleted. Google Ads Ad Sales = only the Shopify orders whose visit came from a Google Ads click (gclid / gbraid / wbraid / gad_* on the landing URL) \u2014 Google Ads' own export reports 0 conversions. ACOS = Spend (without tax) / Ad Sales, blank when there are no Ad Sales or no Google Ads report; ROAS = Ad Sales / Spend (without tax). CPC stays blank.` : " The Google row's Orders/Sales are the B-Arm orders; its CPC/ACOS stay blank since those orders are not attributed to the ads.")],
     ...googleAttributed ? [[
       `Google, this report: ROAS ${googleDayRatios.roas === null ? "\u2014" : googleDayRatios.roas.toFixed(2)} on ${dotDate(endDate)} (Ad Sales \u20B9${round2(googleOrders.adDayValue).toFixed(2)}, ${googleOrders.adDayOrders} order(s)), ${googleRangeRatios.roas === null ? "\u2014" : googleRangeRatios.roas.toFixed(2)} over the range (Ad Sales \u20B9${round2(googleOrders.adRangeValue).toFixed(2)}, ${googleOrders.adRangeOrders} order(s)).` + (googleOrders.dropped.length ? ` Left out as Shopify duplicates: ${googleOrders.dropped.map((d) => `${d.invoice} (\u20B9${round2(d.value).toFixed(2)}${d.matchedOrder ? ` = ${d.matchedOrder}` : ""})`).join("; ")}.` : "")

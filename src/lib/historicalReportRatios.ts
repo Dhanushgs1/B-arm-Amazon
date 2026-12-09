@@ -34,6 +34,8 @@ export interface FlipkartWindowInput {
   price: number;
   /** Net units for TACOS (Orders − Returns). */
   netUnits: number;
+  /** Order data stops before the window end (freshness rule above): TACOS is N/A. */
+  salesIncomplete?: boolean;
 }
 export interface FlipkartWindowRatios {
   acos: Ratio;
@@ -41,12 +43,17 @@ export interface FlipkartWindowRatios {
   /** Estimated total sales = price × max(0, net units); 0 when the price is unknown. */
   totalSalesEst: number;
 }
+// Freshness rule (9 Dec 2026): when the order data stops before the window ends, Total Sales covers fewer
+// days than Spend, so TACOS would read too high. It is shown as N/A instead (the report notes say which
+// days are missing) — never a silently inflated percentage. ACOS is unaffected: its ad revenue comes
+// from the same ad export as the spend.
+const NA_R: Ratio = { value: null, basis: "N/A" };
 export function flipkartWindowRatios(i: FlipkartWindowInput): FlipkartWindowRatios {
   const price = n(i.price);
   const totalSalesEst = price > 0 ? price * Math.max(0, n(i.netUnits)) : 0;
   return {
     acos: acos({ spend: i.spend, adRevenue: i.adRevenue, sellingPrice: price }),
-    tacos: estimatedTacos(i.spend, totalSalesEst),
+    tacos: i.salesIncomplete ? NA_R : estimatedTacos(i.spend, totalSalesEst),
     totalSalesEst,
   };
 }
@@ -63,6 +70,8 @@ export interface MeeshoWindowInput {
   price: number;
   /** Actual order value of the window (₹). */
   totalRevenue: number;
+  /** Order data stops before the window end (freshness rule above): TACOS is N/A. */
+  salesIncomplete?: boolean;
 }
 export interface MeeshoWindowRatios {
   acos: Ratio;
@@ -75,7 +84,7 @@ export function meeshoWindowRatios(i: MeeshoWindowInput): MeeshoWindowRatios {
   const orders = n(i.adOrders);
   return {
     acos: acos({ spend: i.spend, adRevenue: 0, sellingPrice: price, adOrders: orders }),
-    tacos: tacos(i.spend, i.totalRevenue),
+    tacos: i.salesIncomplete ? NA_R : tacos(i.spend, i.totalRevenue),
     adSalesEst: price > 0 && orders > 0 ? orders * price : 0,
   };
 }
@@ -95,6 +104,8 @@ export interface HistoricalTotalsInput {
   totalRevenueEstimated?: boolean;
   /** No ad spend data for this platform at all (Shopify): both ratios N/A. */
   noAds?: boolean;
+  /** Order data stops before the window end (freshness rule above): TACOS is N/A. */
+  salesIncomplete?: boolean;
 }
 export interface HistoricalTotals {
   spend: number;
@@ -105,6 +116,8 @@ export interface HistoricalTotals {
   totalRevenueBasis: "Actual" | "Estimated";
   acos: RatioJson;
   tacos: RatioJson;
+  /** Set when TACOS is N/A because the order data stops before the window end. */
+  salesIncomplete?: boolean;
 }
 const NA_JSON: RatioJson = { value: null, basis: "N/A" };
 const r2 = (v: number) => Math.round(v * 100) / 100;
@@ -113,7 +126,7 @@ const r2 = (v: number) => Math.round(v * 100) / 100;
 export function historicalTotals(i: HistoricalTotalsInput): { acos: Ratio; tacos: Ratio; json: HistoricalTotals } {
   const spend = n(i.spend);
   const acosR: Ratio = i.noAds ? { value: null, basis: "N/A" } : overallAcos(spend, n(i.adRevenue), n(i.estAdRevenue));
-  let tacosR: Ratio = i.noAds ? { value: null, basis: "N/A" } : overallTacos(spend, n(i.totalRevenue));
+  let tacosR: Ratio = i.noAds || i.salesIncomplete ? { value: null, basis: "N/A" } : overallTacos(spend, n(i.totalRevenue));
   if (tacosR.value !== null && i.totalRevenueEstimated) tacosR = { value: tacosR.value, basis: "Estimated" };
   return {
     acos: acosR,
@@ -127,6 +140,7 @@ export function historicalTotals(i: HistoricalTotalsInput): { acos: Ratio; tacos
       totalRevenueBasis: i.totalRevenueEstimated ? "Estimated" : "Actual",
       acos: i.noAds ? NA_JSON : ratioJson(acosR),
       tacos: i.noAds ? NA_JSON : ratioJson(tacosR),
+      ...(i.salesIncomplete ? { salesIncomplete: true } : {}),
     },
   };
 }

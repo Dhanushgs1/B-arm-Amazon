@@ -1,7 +1,13 @@
 import * as XLSX from "xlsx-js-style";
 import { fetchAllRows, isCancelledOrder, isStandardOrderId, istDayWindowUtc } from "@/lib/amazonReportShared";
 import { spCampaignDays, isSplitCoveredCampaignRow, unmappedCampaignSpend, campaignsMissingOnDay } from "@/lib/amazonSpendRules";
-import { dailyAmAdsReportRows } from "@/lib/amazonAdSourceRules";
+import { amazonAdRowsForReports } from "@/lib/amazonAdSourceRules";
+import { refreshOrderStatuses, historyRowAsOrderLine } from "@/lib/historicalReportRules";
+import { fetchMisAmazonOrders } from "@/lib/misAdapters";
+import { addDaysIso } from "@/lib/amazonOrderTimeRules";
+import { fetchMeeshoOrderRows, type MeeshoOrderRow } from "@/lib/meeshoBarmOrd";
+import { isMeeshoCancelled } from "@/lib/meeshoOrderRules";
+import { buildMeeshoPriceIndex } from "@/lib/meeshoPriceRules";
 import { upsertInChunks, supabasePublic } from "@/lib/amazonReportUpload";
 import { metaCampaignPart, META_AD_SEPARATOR } from "@/lib/socialMediaRules";
 import { mergeGoogleWebsiteOrders, googleAdsRatios, metaAdsAttributedSales, type DroppedCardRow, type ShopifyReportOrder } from "@/lib/googleWebsiteOrders";
@@ -556,7 +562,8 @@ export async function fetchAmazonProducts(
   // only one allowed to use that upload (27 Oct 2026; every other report reads the Upload-page cards).
   // The SB/SD card rows are still read: a Brand/Display campaign-day the "AM ads" sheet carries
   // neither split per SKU nor as a SKU-less row is only known from them (amazonAdSourceRules.ts).
-  const [dailyAdRows, sbCardRows, sdCardRows, mapRows, orderRowsRaw, priceRows] = await Promise.all([
+  const rangeIst = istDayWindowUtc(range.start, endDate);
+  const [dailyAdRows, sbCardRows, sdCardRows, mapRows, orderRowsRaw, priceRows, spCardRows, cardOrderRows, statusHistoryRows, misOrderRows] = await Promise.all([
     fetchAllRows("barm_daily_am_ads", (q) => q.gte("report_date", range.start).lte("report_date", endDate), ["report_date", "id"]),
     fetchAllRows("barm_amazon_sb_campaign", (q) => q.gte("report_date", range.start).lte("report_date", endDate)),
     fetchAllRows("barm_amazon_sd_campaign", (q) => q.gte("report_date", range.start).lte("report_date", endDate)),
@@ -565,8 +572,32 @@ export async function fetchAmazonProducts(
     fetchAllRows("barm_amazon_campaign_sku_map", (q) => q, ["campaign_name", "sku"]),
     fetchDailyAmazonOrders(range, endDate),
     fetchAllRows("barm_amazon_price_listing", (q) => q),
+    // SP card: read only for a day the daily upload has no rows at all (amazonAdRowsForReports).
+    fetchAllRows("barm_amazon_sp_advertised_product", (q) => q.gte("report_date", range.start).lte("report_date", endDate)),
+    // Status refresh (9 Dec 2026, the same rule and sources as the Historical 7/30 report —
+    // refreshOrderStatuses): a daily-upload order line keeps the status it had on its upload day; a
+    // later Orders-card export (or the card's status history) with a newer last-updated-date wins, so
+    // an order cancelled after it was uploaded stops counting in both reports. Optional: if either
+    // can't be read the report uses the uploaded statuses, as before.
+    fetchAllRows("barm_amazon_am_orders", (q) => q
+      .gte("purchase_date", addDaysIso(range.start, -2))
+      .lte("purchase_date", addDaysIso(endDate, 1)), ["purchase_date", "id"])
+      .catch((e: unknown) => { console.warn("[ad spend report] Orders card unavailable, using uploaded order statuses:", e); return []; }),
+    fetchAllRows("barm_amazon_order_status_history", (q) => q
+      .gte("purchase_date", addDaysIso(range.start, -2))
+      .lte("purchase_date", addDaysIso(endDate, 1)), ["purchase_date", "id"])
+      .catch((e: unknown) => { console.warn("[ad spend report] Order status history unavailable:", e); return []; }),
+    // The ERP order feed (amazon_orders) the Weekly / Historical reports count from — read here only for
+    // its status, which it keeps current (e.g. an order the daily upload caught as Pending and the ERP
+    // later shows Cancelled).
+    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", rangeIst.gte).lt("purchase_datetime", rangeIst.lt))
+      .catch((e: unknown) => { console.warn("[ad spend report] ERP orders unavailable for status refresh:", e); return []; }),
   ]);
-  const { spRows: spRowsRaw, sbRows, sdRows } = dailyAmAdsReportRows(dailyAdRows, sbCardRows, sdCardRows);
+  // ONE Amazon ad-row source shared with the Historical 7/30 report (9 Dec 2026): the daily upload per
+  // day (exact re-uploads counted once) with the SB/SD cards; the SP/SB/SD cards only for a day the daily
+  // upload lacks. Same rows as before on every day the daily upload has.
+  const adSource = amazonAdRowsForReports(spCardRows, sbCardRows, sdCardRows, dailyAdRows);
+  const { spRows: spRowsRaw, sbRows, sdRows } = adSource;
   // Every "AM ads" row with an Advertised SKU counts (plain raw sum), including the seller's per-SKU
   // split of Brand/Display spend — the SKU attribution the seller wants (24 Sep 2026). An SB/SD
   // campaign-day already split that way is dropped from the SB/SD rows below, so it is never counted twice.
@@ -582,12 +613,22 @@ export async function fetchAmazonProducts(
   // the next full re-upload flushes it out of the table.
   const seenOrderRow = new Set<string>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const orderRows = (orderRowsRaw as any[]).filter((r) => {
+  const dedupedOrderRows = (orderRowsRaw as any[]).filter((r) => {
     const key = `${r.order_item_id}|${r.item_status}|${r.quantity}`;
     if (seenOrderRow.has(key)) return false;
     seenOrderRow.add(key);
     return true;
   });
+  const { rows: orderRows } = refreshOrderStatuses(dedupedOrderRows, [
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ...((cardOrderRows ?? []) as any[]),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ...((statusHistoryRows ?? []) as any[]).map(historyRowAsOrderLine),
+    // ERP lines as status-only sources (a copy filled in from the daily upload itself is skipped).
+    ...misOrderRows
+      .filter((m) => m.raw?.source !== "daily_upload" && m.amazon_order_id && m.sku)
+      .map((m) => ({ amazon_order_id: m.amazon_order_id, sku: m.sku, order_status: m.order_status, item_status: m.item_status || undefined, raw: { "last-updated-date": m.raw?.["last-updated-date"] } })),
+  ]);
 
   // Sponsored Brands / Display carry no SKU column — split each campaign's
   // spend across the SKUs mapped to it on the Upload page, same as the
@@ -1127,21 +1168,6 @@ export async function fetchFlipkartListingPriceMap(): Promise<Map<string, number
 // failed fetch doesn't take down the Amazon/Flipkart report, but it is never
 // passed off as "no Meesho data" either: each failure is kept in loadErrors and
 // shown on the Summary, the Meesho sheets, Notes, the dashboard and the email.
-// Meesho orders for this report: the "MS BARM ord" sheet the combined upload writes to
-// barm_daily_ms_barm_orders every day — by the seller's choice of 30 Sep 2026, since
-// meesho_barm_ord is loaded from outside the app and ran days behind (it stopped at 24 Sep
-// while the daily upload had orders through 29 Sep). Renamed to the column names used below.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function fetchMeeshoDailyOrderRows(start: string, end: string): Promise<any[]> {
-  const rows = await fetchAllRows("barm_daily_ms_barm_orders", (q) => q.gte("report_date", start).lte("report_date", end));
-  return rows.map((r) => ({
-    ...r,
-    order_date: r.report_date,
-    supplier_listed_price: r.listed_price,
-    supplier_discounted_price: r.discounted_price,
-  }));
-}
-
 export async function fetchMeeshoProducts(
   range: { start: string; end: string },
   endDate: string
@@ -1163,28 +1189,22 @@ export async function fetchMeeshoProducts(
     loadErrors.push(`${table}: ${e instanceof Error ? e.message : String(e)}`);
     return [];
   };
-  const [adsRows, orderRows, marketingRows] = await Promise.all([
+  const [adsRows, allOrderRows] = await Promise.all([
     // barm_meesho_ads was dropped (29 Sep 2026); barm_daily_ms_barm_ads is the
     // combined upload's "MS BARM ads" copy with the same columns and rows.
     fetchAllRows("barm_daily_ms_barm_ads", (q) => q.gte("report_date", range.start).lte("report_date", endDate)).catch(loadFailed("barm_daily_ms_barm_ads")),
-    fetchMeeshoDailyOrderRows(range.start, endDate).catch(loadFailed("barm_daily_ms_barm_orders")),
-    // meesho_price_marketing (scripts/meesho_price_marketing_table.sql) holds
-    // the live scraped Meesho listing price per SKU — the same role
-    // barm_amazon_price_listing/barm_flipkart_listings play for the other two
-    // platforms. A failure is recorded like the tables above, and Meesho
-    // falls back to its order-derived price below rather than breaking the
-    // report.
-    fetchAllRows("meesho_price_marketing", (q) => q).catch(loadFailed("meesho_price_marketing")),
+    // Meesho orders (9 Dec 2026): the same merged order history the Weekly and Historical reports read
+    // (meesho_barm_ord + the daily upload's barm_daily_ms_barm_orders, one row per Sub Order No, latest
+    // load wins, a cancellation in any copy sticks — meeshoBarmOrd.ts). The daily upload still fills
+    // the recent days, as the seller chose on 30 Sep 2026; the merge only stops the two from disagreeing.
+    fetchMeeshoOrderRows().catch(loadFailed("meesho_barm_ord + barm_daily_ms_barm_orders")),
   ]);
-
-  const isCancelled = (status: unknown) => String(status || "").toUpperCase().startsWith("CANCEL");
-  // Order-derived fallback price, used only for a SKU meesho_price_marketing
-  // doesn't have a price for yet (not scraped, or currently out of stock on
-  // Meesho). Discounted price (post-commission net) is the closer analog to
-  // Amazon's item_price / Flipkart's selling_price; listed price is the
-  // fallback for a SKU whose orders never carry a discounted figure.
-  const orderPriceOf = (r: { supplier_discounted_price?: unknown; supplier_listed_price?: unknown }) =>
-    num(r.supplier_discounted_price) || num(r.supplier_listed_price);
+  const isCancelled = (status: unknown) => isMeeshoCancelled(status);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const orderRows: any[] = (allOrderRows as MeeshoOrderRow[])
+    .filter((r) => r.order_date && r.order_date >= range.start && r.order_date <= endDate)
+    // Flat rows for the raw "Meesho (B Arm) orders" sheet (the source row itself stays in meesho_barm_ord / the upload).
+    .map(({ raw: _raw, ...r }) => r);
 
   const nameBySku = new Map<string, string>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1192,22 +1212,18 @@ export async function fetchMeeshoProducts(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   adsRows.forEach((r: any) => { if (r.sku && r.product_name && !nameBySku.has(r.sku)) nameBySku.set(r.sku, r.product_name); });
 
-  // Price precedence: meesho_price_marketing's live listing price first
-  // (independent of whether the SKU had any orders in this window, same as
-  // Amazon/Flipkart's listing tables), then each SKU's own order rows as a
-  // fallback for SKUs not in that table yet.
+  // Price (9 Dec 2026): the ONE Meesho price rule shared with the Weekly and Historical reports
+  // (meeshoPriceRules.ts) — the range window's quantity-weighted Supplier Listed Price of non-cancelled
+  // orders, else the latest earlier order's listed price. The scraped meesho_price_marketing price is no
+  // longer used: last updated 3 Sep 2026 and 10–36% above the actual December order prices.
+  const priceOf = buildMeeshoPriceIndex((allOrderRows as MeeshoOrderRow[]).map((r) => ({
+    sku: r.sku, order_date: r.order_date, quantity: r.quantity, supplier_listed_price: r.supplier_listed_price, cancelled: isMeeshoCancelled(r.order_status),
+  })));
   const priceBySku = new Map<string, number>();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  marketingRows.forEach((r: any) => {
-    const price = num(r.price);
-    if (r.sku_id && price > 0) priceBySku.set(r.sku_id, price);
-  });
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  orderRows.forEach((r: any) => {
-    if (!r.sku || priceBySku.has(r.sku)) return;
-    const price = orderPriceOf(r);
-    if (price > 0) priceBySku.set(r.sku, price);
-  });
+  const priceFor = (sku: string) => {
+    if (!priceBySku.has(sku)) priceBySku.set(sku, priceOf(sku, range.start, endDate).price);
+    return priceBySku.get(sku) || 0;
+  };
 
   const spendBySku = new Map<string, WindowAgg>();
   const spendBySkuDay = new Map<string, number>();
@@ -1280,14 +1296,14 @@ export async function fetchMeeshoProducts(
     revenueBySku.set(r.sku, (revenueBySku.get(r.sku) || 0) + value);
   });
 
-  const skus = new Set<string>([...spendBySku.keys(), ...unitsBySku.keys(), ...priceBySku.keys()].filter(Boolean));
+  const skus = new Set<string>([...spendBySku.keys(), ...unitsBySku.keys()].filter(Boolean));
   const products = new Map<string, ProductRow>();
   skus.forEach((sku) => {
     products.set(sku, {
       platform: "Meesho",
       sku,
       name: resolveProductName(nameBySku.get(sku), sku) || nameBySku.get(sku) || sku,
-      price: priceBySku.get(sku) || 0,
+      price: priceFor(sku),
       day: { spend: spendBySkuDay.get(sku) || 0, units: 0, revenue: 0, adOrders: adOrdersDayBySku.get(sku) || 0 },
       // revenue: real per-order Quantity x Supplier Listed Price (revenueBySku, same raw source as
       // the Order Value fix above) — per the seller's later, confirmed instruction that Meesho's
@@ -2546,7 +2562,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
 
   const amazonSpendWarnings: string[] = [
     ...amz.unmappedCampaigns.map((c) =>
-      `Amazon "${c.campaign_name}": ₹${round2(c.spend).toFixed(2)} (₹${round2(c.spend * DEFAULT_GST_MULTIPLIER).toFixed(2)} with tax) of Brand/Display spend on ${c.dates.map(dotDate).join(", ")} has no SKU split and no SKU mapping — NOT in any product's figures or the Amazon totals. Map the campaign on the Upload page (or split it per SKU in AM ads), then regenerate.`),
+      `Amazon "${c.campaign_name}": ₹${round2(c.spend).toFixed(2)} (₹${round2(c.spend * DEFAULT_GST_MULTIPLIER).toFixed(2)} with tax) of Brand/Display spend on ${c.dates.map(dotDate).join(", ")} has no SKU split and no SKU mapping — in no product's figures, but counted in the Amazon Σ spend / ACOS / TACOS totals. Map the campaign on the Upload page (or split it per SKU in AM ads), then regenerate.`),
     ...amz.campaignsMissingOnEndDate.map((c) =>
       `Amazon "${c.campaign_name}": spent ₹${round2(c.lastSpend).toFixed(2)} on ${dotDate(c.lastSpendDate)} but has no row at all for ${dotDate(endDate)} — if it was still running, that day's spend is missing (not ₹0). Upload its ${dotDate(endDate)} data (AM ads, or the Sponsored Brands/Display campaign report), then regenerate.`),
   ];
@@ -2680,14 +2696,18 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
         });
       }
     });
-    const rangeSpendRaw = rows.reduce((s, p) => s + p.range.spend, 0);
-    const daySpendRaw = rows.reduce((s, p) => s + p.day.spend, 0);
+    // Unmapped Amazon SB/SD spend (no SKU split, no mapping) is on no product row but is real spend —
+    // counted in the platform's spend totals, the same as the Historical report's GRAND TOTAL.
+    const unmappedRange = platform === "Amazon" ? amz.unmappedSpend : 0;
+    const unmappedDay = platform === "Amazon" ? amz.unmappedSpendDay : 0;
+    const rangeSpendRaw = rows.reduce((s, p) => s + p.range.spend, 0) + unmappedRange;
+    const daySpendRaw = rows.reduce((s, p) => s + p.day.spend, 0) + unmappedDay;
     // Summed from each product's own already-tax-adjusted spendTax() rather than
     // (blended raw total x one flat rate) — products on the same platform can carry
     // different real GST rates, so there's no single multiplier that applies to a
     // combined sum across all of them.
-    const daySpendTaxTotal = rows.reduce((s, p) => s + spendTax(p.day), 0);
-    const rangeSpendTaxTotal = rows.reduce((s, p) => s + spendTax(p.range), 0);
+    const daySpendTaxTotal = rows.reduce((s, p) => s + spendTax(p.day), 0) + unmappedDay * DEFAULT_GST_MULTIPLIER;
+    const rangeSpendTaxTotal = rows.reduce((s, p) => s + spendTax(p.range), 0) + unmappedRange * DEFAULT_GST_MULTIPLIER;
     platformTotals.push({ platform, daySpendTax: daySpendTaxTotal, rangeSpendTax: rangeSpendTaxTotal });
 
     // A product that's barely spent anything can show a misleadingly great
@@ -2717,7 +2737,11 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     // Total sales = every product of the platform (also those without ad spend), i.e. all its sales.
     const allPlatformProducts = [...products.values()];
     const overallWindow = (w: "day" | "range"): PlatformOverallWindow => {
-      const spend = rows.reduce((s, p) => s + p[w].spend, 0);
+      // Amazon SB/SD spend with neither a per-SKU split nor a campaign mapping belongs to no product
+      // row, but it is real spend: it counts in the platform's Σ spend (so ACOS/TACOS here match the
+      // Historical report's GRAND TOTAL, which carries it on its "⚠ Unmapped SB/SD campaigns" row).
+      const unmapped = w === "day" ? unmappedDay : unmappedRange;
+      const spend = rows.reduce((s, p) => s + p[w].spend, 0) + unmapped;
       const adRevenue = rows.reduce((s, p) => s + windowAdRevenue(p[w]), 0);
       const estimatedAdRevenue = platform === "Meesho" ? rows.reduce((s, p) => s + (p[w].adOrders || 0) * p.price, 0) : 0;
       let totalSales = 0, salesEstimated = false;
@@ -3752,7 +3776,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
           [
             "⚠ AMAZON BRAND/DISPLAY SPEND NOT IN THE FIGURES BELOW — " +
               `unmapped: ₹${round2(amz.unmappedSpend).toFixed(2)} over the range (₹${round2(amz.unmappedSpendDay).toFixed(2)} on ${dotDate(endDate)}), before tax. ` +
-              "Every product row and the Amazon totals are understated by this much until it's fixed and the report is regenerated:",
+              "No product row carries it (the Amazon Σ spend, ACOS and TACOS on the ACOS & TACOS totals sheet do). Fix it and regenerate:",
           ],
           ...amazonSpendWarnings.map((w) => [`  ${w}`]),
           [""],
@@ -3783,9 +3807,10 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     ["Meesho ad metrics count ad orders only — Summary, Ad spend report, SKU Wise Report, Action Sheet and the daily email: Orders = \"Orders by ad\" from Meesho's own Ads report (matches the Meesho (B Arm) Spend sheet 1:1 for the same SKU and date), Summary / Ad spend report Total Sales = Ad Sales (Ad Orders x Price), CPC = Spend (with tax) / Ad Orders, ACOS = Spend ÷ (Ad Orders × Price) — always an estimate, marked (Est.); Spend ÷ Price when there are no ad orders. Ad Sales on the SKU Wise sheet is that same estimate. Total Sales and TACOS on the SKU Wise sheet use every Meesho order. Overall sales QTS/Value and the Meesho (B Arm) orders leaderboard still count every Meesho order. The orders sheet's \"Order source = Ad order\" tag is NOT used — Meesho's two exports don't always agree on it. Amazon/Flipkart are unaffected."],
     ["\"Day\" = the single reporting day above. \"Range\" = that day and the", rangeDays - 1, "days before it, inclusive."],
     [""],
-    ["Amazon: spend is a plain sum of your daily \"Last 7 days\" upload's AM-ads sheet (its copy in barm_daily_am_ads — this is the only report that uses that upload; every other report reads the Upload-page cards), which also carries your per-SKU split of Sponsored Brands/Display spend (each campaign-day's first split row is named, the rest have a blank campaign) — that split is how Brand/Display spend reaches each product here. An SB/SD campaign-day with no such split is spread over the SKUs mapped to it on the Upload page; SB/SD spend with neither a split nor a mapping for the range window: ₹" + round2(amz.unmappedSpend) + (amz.unmappedSpend > 0 ? " — not attributed to any product below (see the ⚠ warning at the top)." : " — every SB/SD campaign row on file is split or mapped.") + " Unsplit SB/SD rows in AM ads (no Advertised SKU) are counted here per campaign, never dropped; where the SB/SD campaign report card also has that campaign-day, the card's figure is used." + (amz.campaignsMissingOnEndDate.length ? " Some Brand/Display campaigns have no row on the reporting day — see the ⚠ warning at the top." : "")],
+    ["Amazon orders (9 Dec 2026, same rule as the Historical 7/30 report): each order line from the daily upload keeps its upload-day status unless a later Amazon Orders-card export, its status history or the ERP order feed (amazon_orders) has a newer last-updated-date for the same order + SKU — then the newer status is used, so an order cancelled after it was uploaded no longer counts in Orders or Total Sales. The raw \"Amazon orders\" sheet still shows the rows as uploaded."],
+    ["Amazon: spend is a plain sum of your daily \"Last 7 days\" upload's AM-ads sheet (its copy in barm_daily_am_ads — since 9 Dec 2026 the Amazon Historical report reads the same rows by the same rule, amazonAdSourceRules.ts; a day the daily upload lacks falls back to the Upload-page cards), which also carries your per-SKU split of Sponsored Brands/Display spend (each campaign-day's first split row is named, the rest have a blank campaign) — that split is how Brand/Display spend reaches each product here. An SB/SD campaign-day with no such split is spread over the SKUs mapped to it on the Upload page; SB/SD spend with neither a split nor a mapping for the range window: ₹" + round2(amz.unmappedSpend) + (amz.unmappedSpend > 0 ? " — not attributed to any product below (see the ⚠ warning at the top), but counted in the Amazon Σ spend, ACOS and TACOS on the ACOS & TACOS totals sheet and in the mail, the same as the Historical report's GRAND TOTAL." : " — every SB/SD campaign row on file is split or mapped.") + " Unsplit SB/SD rows in AM ads (no Advertised SKU) are counted here per campaign, never dropped; where the SB/SD campaign report card also has that campaign-day, the card's figure is used." + (amz.campaignsMissingOnEndDate.length ? " Some Brand/Display campaigns have no row on the reporting day — see the ⚠ warning at the top." : "")],
     ["Flipkart: FSN report spend is per-SKU for every campaign type, so no apportioning is needed. Price comes from the SKU's own FK Orders Invoice Amount for the window (summed Invoice Amount / summed quantity, non-cancelled rows); only a SKU with no real order in the window falls back to the Listings snapshot (then the Earn more report's realised price)."],
-    ["Meesho: Ads report spend is per-SKU. Overall sales Value / Total Sales = Quantity x each order row's own Supplier Listed Price (Incl. GST + Commission), from the Orders report only. meesho_price_marketing (the live scraped listing price) is used for the displayed Price and as the Price in Meesho's Ad Sales (ad orders x price). Column names come from the seller's own workbook, not a native Meesho export seen directly — see src/lib/meeshoReportUpload.ts if a real export's headers turn out to differ."],
+    ["Meesho: Ads report spend is per-SKU. Orders = the merged Meesho order history (meesho_barm_ord + the daily upload, one row per Sub Order No — the same orders the Weekly and Historical reports read). Overall sales Value / Total Sales = Quantity x each order row's own Supplier Listed Price (Incl. GST + Commission). Price (display, and in Ad Sales = ad orders x price) = the range's quantity-weighted Supplier Listed Price of non-cancelled orders, else the latest earlier order's — the same rule as the Weekly and Historical reports (the scraped meesho_price_marketing price, last updated 3 Sep 2026, is no longer used). Column names come from the seller's own workbook, not a native Meesho export seen directly — see src/lib/meeshoReportUpload.ts if a real export's headers turn out to differ."],
     ["Social-media (Meta) spend appears as its own Summary-sheet block when uploaded, separate from the three marketplace platforms: one row per promoted product (Meta campaigns are matched to products by campaign name), with each campaign listed in the Ad spend report sheet's Social Media section. Google Ads spend (the Google Ads \"Campaign report\" uploaded on the Upload page's Google card) fills the Google row's Ad spend columns: the day block from that day's own export, the range block from an export covering exactly the range, else the daily exports inside it. ₹0 there means no Google Ads report is on file for that window, not ₹0 spent." +
       " Social Media Orders / Total Sales / Ad Sales / ACOS are the Meta channel's own (first row, merged): Orders, Total Sales and Ad Sales = only the Shopify orders whose visit came from a Meta ad click (fbclid on the landing URL), cancelled orders excluded; ACOS = Meta Spend (without tax) / Ad Sales. N/A when it can't be verified — Shopify orders not on file for the whole window, no Meta spend, or no attributed sales. CPC stays blank." +
       (googleAttributed

@@ -571,7 +571,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   // (repeated on every campaign row of that SKU), so totalSalesEst is the SKU's whole estimated
   // sales and a campaign row's TACOS is that campaign's spend over it.
   const ratiosOf = (w: WindowAgg, price: number) =>
-    flipkartWindowRatios({ spend: w.spend, adRevenue: w.adRevenue, price, netUnits: w.orderUnits - w.returns });
+    flipkartWindowRatios({ spend: w.spend, adRevenue: w.adRevenue, price, netUnits: w.orderUnits - w.returns, salesIncomplete: staleDays > 0 });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const fkWinCells = (w: WindowAgg, price: number): any[] => {
     const spendTax = w.spendTax;
@@ -633,7 +633,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       returns += w.returns;
       totalSalesEst += ratiosOf(w, price).totalSalesEst;
     });
-    const t = historicalTotals({ spend, spendTax, adRevenue, totalRevenue: totalSalesEst, totalRevenueEstimated: true });
+    const t = historicalTotals({ spend, spendTax, adRevenue, totalRevenue: totalSalesEst, totalRevenueEstimated: true, salesIncomplete: staleDays > 0 });
     return { spend, spendTax, adUnits, adRevenue, orders, returns, totalSalesEst, acos: t.acos, tacos: t.tacos, json: t.json };
   };
 
@@ -1248,7 +1248,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       ? [[`⚠️ DATA NOT AVAILABLE — fk_orders has no Flipkart orders for ${missingOrderDays.map(dotDate).join(", ")} (not loaded yet, or missing from the load). These days are NOT zero sales: their orders and sales are simply not in this report yet. They fill in when the next fk_orders load covers them. The daily upload is deliberately not used to fill them.`]]
       : []),
     ...(staleDays > 0
-      ? [[`⚠️ Both windows end on the selected date ${dotDate(endDate)}, but the newest uploaded row is from ${dotDate(dataThrough!)} — the last ${staleDays} day(s) of both windows have no data yet. Upload the newer files, or pick ${dotDate(dataThrough!)} as the end date, to remove that empty tail.`]]
+      ? [[`⚠️ Both windows end on the selected date ${dotDate(endDate)}, but the newest uploaded row is from ${dotDate(dataThrough!)} — the last ${staleDays} day(s) of both windows have no data yet, so every TACOS reads N/A (spend covers the whole window, sales would not). Upload the newer files, or pick ${dotDate(dataThrough!)} as the end date, to remove that empty tail.`]]
       : []),
     [""],
     [`Built entirely from the four exports uploaded on the Flipkart "Upload Reports" page — ${Object.values(FK_REPORT_LABEL).join(", ")}. Flipkart exposes no ads API, so uploaded files are the only source; nothing here is live-fetched. The only estimates are the ones marked "(Est.)" — see the ACOS / TACOS lines below.`],

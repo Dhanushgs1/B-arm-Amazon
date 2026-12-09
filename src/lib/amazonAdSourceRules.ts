@@ -145,6 +145,84 @@ export function dailyAmAdsReportRows(dailyRows: Row[], cardSbRows: Row[], cardSd
 }
 
 /**
+ * Exact re-uploads in barm_daily_am_ads: the same "AM ads" line (date, campaign, ad group, SKU, ASIN,
+ * ad type) saved twice with identical figures — e.g. the 7 Nov 2026 day written twice by one upload
+ * two seconds apart (100 pairs, ₹157.53 counted twice). One copy is kept (the highest id). Lines that
+ * share the key but differ in any figure are NOT treated as duplicates; they are counted in `conflicts`.
+ */
+export function dedupeDailyAmAdsRows(rows: Row[]): { rows: Row[]; duplicates: number; duplicateSpend: number; conflicts: number } {
+  const key = (r: Row) => [String(r.report_date ?? "").slice(0, 10), String(r.campaign_name ?? "").trim(), String(r.ad_group_name ?? "").trim(),
+    String(r.sku ?? "").trim(), String(r.asin ?? "").trim(), String(firstRaw(r)?.["Ad Type"] ?? "")].join("|");
+  const figures = (r: Row) => [num(r.spend), num(r.sales_7d), num(r.clicks), num(r.impressions), num(r.orders_7d), num(r.units_7d)].join("|");
+  const byKey = new Map<string, Row[]>();
+  for (const r of rows) {
+    const k = key(r);
+    const list = byKey.get(k);
+    if (list) list.push(r); else byKey.set(k, [r]);
+  }
+  const kept: Row[] = [];
+  let duplicates = 0, duplicateSpend = 0, conflicts = 0;
+  for (const list of byKey.values()) {
+    const seen = new Map<string, Row>();
+    for (const r of list) {
+      const f = figures(r);
+      const prev = seen.get(f);
+      if (!prev) { seen.set(f, r); continue; }
+      duplicates++;
+      duplicateSpend += num(r.spend);
+      if (num(r.id) > num(prev.id)) seen.set(f, r);
+    }
+    if (seen.size > 1) conflicts += seen.size - 1;
+    kept.push(...seen.values());
+  }
+  return { rows: kept, duplicates, duplicateSpend, conflicts };
+}
+
+/**
+ * The ONE Amazon ad-row source for the Daily Ad Spend and Historical 7/30 reports (9 Dec 2026, so the two
+ * agree on every day they share): per day, the daily combined upload (barm_daily_am_ads, exact duplicates
+ * removed) built as the Ad Spend Report always built it (dailyAmAdsReportRows — the seller's per-SKU split
+ * and the SB/SD card rows); a day with no daily-upload rows at all falls back to the Upload-page cards
+ * (SP card rows + SB/SD card rows). SB/SD rows are returned unfiltered: each caller drops campaign-days
+ * already split per SKU (isSplitCoveredCampaignRow), as before. `dailyDays` / `cardDays` say which source
+ * each day came from, for the reports' data-coverage notes.
+ */
+export function amazonAdRowsForReports(spCard: Row[], sbCard: Row[], sdCard: Row[], daily: Row[]): {
+  spRows: Row[]; sbRows: Row[]; sdRows: Row[];
+  dailyDays: string[]; cardDays: string[];
+  duplicates: number; duplicateSpend: number; conflicts: number;
+} {
+  const day = (r: Row) => String(r.report_date ?? "").slice(0, 10);
+  const d = dedupeDailyAmAdsRows(daily);
+  const dailyDaySet = new Set(d.rows.map(day).filter(Boolean));
+  const onDaily = (r: Row) => dailyDaySet.has(day(r));
+  const built = dailyAmAdsReportRows(d.rows, sbCard.filter(onDaily), sdCard.filter(onDaily));
+  const cardSp = spCard.filter(isSpCardRow).filter((r) => !onDaily(r));
+  const cardSb = sbCard.filter(isCampaignCardRow).filter((r) => !onDaily(r));
+  const cardSd = sdCard.filter(isCampaignCardRow).filter((r) => !onDaily(r));
+  const cardDays = new Set([...cardSp, ...cardSb, ...cardSd].map(day).filter(Boolean));
+  return {
+    spRows: [...built.spRows, ...cardSp],
+    sbRows: [...built.sbRows, ...cardSb],
+    sdRows: [...built.sdRows, ...cardSd],
+    dailyDays: [...dailyDaySet].sort(),
+    cardDays: [...cardDays].sort(),
+    duplicates: d.duplicates, duplicateSpend: d.duplicateSpend, conflicts: d.conflicts,
+  };
+}
+
+/** Days in [start, end] (inclusive, YYYY-MM-DD) that are not in `have` — the ad-data coverage check. */
+export function missingDays(start: string, end: string, have: Iterable<string>): string[] {
+  const set = new Set(have);
+  const out: string[] = [];
+  for (let t = Date.parse(start + "T00:00:00Z"), e = Date.parse(end + "T00:00:00Z"); t <= e; t += 86_400_000) {
+    const d = new Date(t).toISOString().slice(0, 10);
+    if (!set.has(d)) out.push(d);
+  }
+  return out;
+}
+
+/**
  * Amazon ad-spend rows for every consumer except the 7-Day Ad Spend Report (27 Oct 2026 rule): the SP
  * card rows, plus each SB/SD card row whose campaign-day the SP card doesn't already split per SKU
  * (24 Sep 2026 duplicate-skip). Legacy combined-upload rows in the SP table are never counted, and they

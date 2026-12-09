@@ -9,7 +9,7 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import { buildWeeklySalesWorkbookFromHistorical } from "@/lib/weeklySalesExport";
 import { fetchAllRows } from "@/lib/historicalAnalysisReportExport";
 import { spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
-import { isSpCardRow, isCampaignCardRow } from "@/lib/amazonAdSourceRules";
+import { amazonAdRowsForReports } from "@/lib/amazonAdSourceRules";
 import { weekAdKpis, roasOf, productMapForPeriod } from "@/lib/weeklyEmailKpis";
 import { overallAcos, tacos as tacosRule, ratioText, type Ratio } from "@/lib/acosTacosRules";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
@@ -36,14 +36,18 @@ export const config = {
 // ~1.7-2.2x at the source for this account, and per the seller's own standing instruction that no
 // downloadable/emailed report may source figures from a live SellerMate pull.
 async function fetchWeeklyAdRows(start: string, end: string) {
-  const [spRows, sbRows, sdRows] = await Promise.all([
+  const [spRows, sbRows, sdRows, dailyRows] = await Promise.all([
     fetchAllRows("barm_amazon_sp_advertised_product", (q: any) => q.gte("report_date", start).lte("report_date", end)),
     fetchAllRows("barm_amazon_sb_campaign", (q: any) => q.gte("report_date", start).lte("report_date", end)),
     fetchAllRows("barm_amazon_sd_campaign", (q: any) => q.gte("report_date", start).lte("report_date", end)),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    fetchAllRows("barm_daily_am_ads", (q: any) => q.gte("report_date", start).lte("report_date", end)),
   ]);
-  // Upload-card rows only — the daily combined upload feeds the 7-Day Ad Spend Report alone
-  // (amazonAdSourceRules.ts).
-  return { spRows: spRows.filter(isSpCardRow), sbRows: sbRows.filter(isCampaignCardRow), sdRows: sdRows.filter(isCampaignCardRow) };
+  // ONE Amazon ad-row source with the Daily Ad Spend and Historical 7/30 reports (9 Dec 2026,
+  // amazonAdRowsForReports): the daily combined upload per day (exact re-uploads counted once) with the
+  // SB/SD cards, and the SP/SB/SD Upload-page cards only for a day the daily upload lacks.
+  const src = amazonAdRowsForReports(spRows, sbRows, sdRows, dailyRows);
+  return { spRows: src.spRows, sbRows: src.sbRows, sdRows: src.sdRows };
 }
 
 // Week ad KPIs (weekAdKpis in weeklyEmailKpis.ts) sum spend AND sales over every day of the week.
@@ -54,8 +58,11 @@ async function fetchWeeklyAdRows(start: string, end: string) {
 function adKpisForWeek(spRows: any[], sbRows: any[], sdRows: any[], start: string, end: string) {
   const splitDays = spCampaignDays(spRows);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const spendOnly = (r: any) => (isSplitCoveredCampaignRow(r, splitDays) ? { ...r, spend: 0 } : r);
-  return weekAdKpis(spRows, sbRows.map(spendOnly), sdRows.map(spendOnly), start, end);
+  // Since 9 Dec 2026 the SP rows are the daily upload's, whose per-SKU split rows carry the campaign-day's
+  // sales as well as its spend — so a split-covered SB/SD card row is dropped whole (spend AND sales),
+  // exactly as the Daily Ad Spend and Historical 7/30 reports do; keeping its sales counted them twice.
+  const notSplit = (r: Parameters<typeof isSplitCoveredCampaignRow>[0]) => !isSplitCoveredCampaignRow(r, splitDays);
+  return weekAdKpis(spRows, sbRows.filter(notSplit), sdRows.filter(notSplit), start, end);
 }
 
 // Local Y-M-D (avoid toISOString's UTC shift on an IST server, which would
@@ -148,10 +155,14 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const lAd = adKpisForWeek(spRows, sbRows, sdRows, L.start, L.end);
     const roas = roasOf;
     // Shared rules (acosTacosRules.ts): ad-report spend is already ex-GST; ACOS = Σ spend ÷ Σ ad sales,
-    // TACOS = Σ spend ÷ the workbook's Total Sales; N/A when there is nothing to divide by.
+    // TACOS = Σ spend ÷ gross sales (below); N/A when there is nothing to divide by.
     const acosR = (a: { spend: number; adSales: number }) => overallAcos(a.spend, a.adSales);
     const ratioDelta = (x: Ratio, y: Ratio) => (x.value == null || y.value == null ? NaN : pctChange(x.value, y.value));
-    const lAcos = acosR(lAd), tAcos = acosR(tAd), lTacos = tacosRule(lAd.spend, lSalesTotal), tTacos = tacosRule(tAd.spend, tSalesTotal);
+    // TACOS divides by GROSS sales (order value before returns) — the same total the Daily Ad Spend and
+    // Historical 7/30 reports divide by; the "Total Sales" line above it stays the workbook's net figure.
+    const grossOf = (label: string) => built.productPeriods.reduce((t: number, p: { periods: Record<string, { grossSales?: number } | undefined> }) => t + (Number(p.periods[label]?.grossSales) || 0), 0);
+    const tGross = grossOf(tTot.label), lGross = grossOf(lTot.label);
+    const lAcos = acosR(lAd), tAcos = acosR(tAd), lTacos = tacosRule(lAd.spend, lGross), tTacos = tacosRule(tAd.spend, tGross);
 
     const money = (v: number) => (currency === "INR" ? "₹" : "$") + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Math.round(v || 0));
     const compare = [

@@ -14,7 +14,7 @@
 // Kept to one sibling import so it can be unit tested directly and copied for the Edge job
 // (supabase/functions/_shared/deps/amazonAdSourceRules.ts — keep the two identical).
 
-import { collectSkuLessSpend, type AmAdsSpendRow } from "./amazonSpendRules.ts";
+import { collectSkuLessSpend, spCampaignDays, isSplitCoveredCampaignRow, type AmAdsSpendRow } from "./amazonSpendRules.ts";
 
 /** raw.source on a Brand/Display campaign row the combined upload saved without an Advertised SKU. */
 export const SKU_LESS_SOURCE = "AM ads (no Advertised SKU)";
@@ -123,6 +123,15 @@ export function dailyAmAdsReportRows(dailyRows: Row[], cardSbRows: Row[], cardSd
       });
     }
   }
+  // Ad sales of the SKU-less rows, per campaign-day, carried on the row built below (additive field
+  // `sales`) so a report that spreads this spend over SKUs can spread the same campaign-day's sales
+  // with the same share (9 Dec 2026, consistent ACOS scope).
+  const skuLessSales = new Map<string, number>();
+  for (const r of dailyRows) {
+    if (String(r.sku ?? "").trim()) continue;
+    const k = dayCampaign(r.report_date ? String(r.report_date).slice(0, 10) : null, String(r.campaign_name ?? ""));
+    skuLessSales.set(k, (skuLessSales.get(k) || 0) + num(r.sales_7d));
+  }
   const sbCard = cardSbRows.filter(isCampaignCardRow);
   const sdCard = cardSdRows.filter(isCampaignCardRow);
   const onCard = new Set([...sbCard, ...sdCard].map((r) => dayCampaign(r.report_date, r.campaign_name)));
@@ -130,8 +139,190 @@ export function dailyAmAdsReportRows(dailyRows: Row[], cardSbRows: Row[], cardSd
   const sdRows = [...sdCard];
   for (const d of collectSkuLessSpend(skuLessInput).campaignDays) {
     if (onCard.has(dayCampaign(d.report_date, d.campaign_name))) continue;
-    const row = { report_date: d.report_date, campaign_name: d.campaign_name, spend: d.spend, raw: { source: SKU_LESS_SOURCE, ad_type: d.ad_type, rows: d.rows } };
+    const row = { report_date: d.report_date, campaign_name: d.campaign_name, spend: d.spend, sales: skuLessSales.get(dayCampaign(d.report_date, d.campaign_name)) || 0, raw: { source: SKU_LESS_SOURCE, ad_type: d.ad_type, rows: d.rows } };
     (d.ad_type === "SD" ? sdRows : sbRows).push(row);
   }
   return { spRows, sbRows, sdRows };
+}
+
+/**
+ * Exact re-uploads in barm_daily_am_ads: the same "AM ads" line (date, campaign, ad group, SKU, ASIN,
+ * ad type) saved twice with identical figures — e.g. the 7 Nov 2026 day written twice by one upload
+ * two seconds apart (100 pairs, ₹157.53 counted twice). One copy is kept (the highest id). Lines that
+ * share the key but differ in any figure are NOT treated as duplicates; they are counted in `conflicts`.
+ */
+export function dedupeDailyAmAdsRows(rows: Row[]): { rows: Row[]; duplicates: number; duplicateSpend: number; conflicts: number } {
+  const key = (r: Row) => [String(r.report_date ?? "").slice(0, 10), String(r.campaign_name ?? "").trim(), String(r.ad_group_name ?? "").trim(),
+    String(r.sku ?? "").trim(), String(r.asin ?? "").trim(), String(firstRaw(r)?.["Ad Type"] ?? "")].join("|");
+  const figures = (r: Row) => [num(r.spend), num(r.sales_7d), num(r.clicks), num(r.impressions), num(r.orders_7d), num(r.units_7d)].join("|");
+  const byKey = new Map<string, Row[]>();
+  for (const r of rows) {
+    const k = key(r);
+    const list = byKey.get(k);
+    if (list) list.push(r); else byKey.set(k, [r]);
+  }
+  const kept: Row[] = [];
+  let duplicates = 0, duplicateSpend = 0, conflicts = 0;
+  for (const list of byKey.values()) {
+    const seen = new Map<string, Row>();
+    for (const r of list) {
+      const f = figures(r);
+      const prev = seen.get(f);
+      if (!prev) { seen.set(f, r); continue; }
+      duplicates++;
+      duplicateSpend += num(r.spend);
+      if (num(r.id) > num(prev.id)) seen.set(f, r);
+    }
+    if (seen.size > 1) conflicts += seen.size - 1;
+    kept.push(...seen.values());
+  }
+  return { rows: kept, duplicates, duplicateSpend, conflicts };
+}
+
+/**
+ * The ONE Amazon ad-row source for the Daily Ad Spend and Historical 7/30 reports (9 Dec 2026, so the two
+ * agree on every day they share): per day, the daily combined upload (barm_daily_am_ads, exact duplicates
+ * removed) built as the Ad Spend Report always built it (dailyAmAdsReportRows — the seller's per-SKU split
+ * and the SB/SD card rows); a day with no daily-upload rows at all falls back to the Upload-page cards
+ * (SP card rows + SB/SD card rows). SB/SD rows are returned unfiltered: each caller drops campaign-days
+ * already split per SKU (isSplitCoveredCampaignRow), as before. `dailyDays` / `cardDays` say which source
+ * each day came from, for the reports' data-coverage notes.
+ */
+export function amazonAdRowsForReports(spCard: Row[], sbCard: Row[], sdCard: Row[], daily: Row[]): {
+  spRows: Row[]; sbRows: Row[]; sdRows: Row[];
+  dailyDays: string[]; cardDays: string[];
+  duplicates: number; duplicateSpend: number; conflicts: number;
+} {
+  const day = (r: Row) => String(r.report_date ?? "").slice(0, 10);
+  const d = dedupeDailyAmAdsRows(daily);
+  const dailyDaySet = new Set(d.rows.map(day).filter(Boolean));
+  const onDaily = (r: Row) => dailyDaySet.has(day(r));
+  const built = dailyAmAdsReportRows(d.rows, sbCard.filter(onDaily), sdCard.filter(onDaily));
+  const cardSp = spCard.filter(isSpCardRow).filter((r) => !onDaily(r));
+  const cardSb = sbCard.filter(isCampaignCardRow).filter((r) => !onDaily(r));
+  const cardSd = sdCard.filter(isCampaignCardRow).filter((r) => !onDaily(r));
+  const cardDays = new Set([...cardSp, ...cardSb, ...cardSd].map(day).filter(Boolean));
+  return {
+    spRows: [...built.spRows, ...cardSp],
+    sbRows: [...built.sbRows, ...cardSb],
+    sdRows: [...built.sdRows, ...cardSd],
+    dailyDays: [...dailyDaySet].sort(),
+    cardDays: [...cardDays].sort(),
+    duplicates: d.duplicates, duplicateSpend: d.duplicateSpend, conflicts: d.conflicts,
+  };
+}
+
+/** Days in [start, end] (inclusive, YYYY-MM-DD) that are not in `have` — the ad-data coverage check. */
+export function missingDays(start: string, end: string, have: Iterable<string>): string[] {
+  const set = new Set(have);
+  const out: string[] = [];
+  for (let t = Date.parse(start + "T00:00:00Z"), e = Date.parse(end + "T00:00:00Z"); t <= e; t += 86_400_000) {
+    const d = new Date(t).toISOString().slice(0, 10);
+    if (!set.has(d)) out.push(d);
+  }
+  return out;
+}
+
+/**
+ * Amazon ad-spend rows for every consumer except the 7-Day Ad Spend Report (27 Oct 2026 rule): the SP
+ * card rows, plus each SB/SD card row whose campaign-day the SP card doesn't already split per SKU
+ * (24 Sep 2026 duplicate-skip). Legacy combined-upload rows in the SP table are never counted, and they
+ * never mark a campaign-day as split.
+ */
+export function amazonCardSpendRows(sp: Row[], sb: Row[], sd: Row[]): { spRows: Row[]; campaignRows: Row[] } {
+  const spRows = sp.filter(isSpCardRow);
+  const splitDays = spCampaignDays(spRows);
+  const campaignRows = [...sb, ...sd].filter(isCampaignCardRow).filter((r) => !isSplitCoveredCampaignRow(r, splitDays));
+  return { spRows, campaignRows };
+}
+
+/**
+ * amazonCardSpendRows for the days the SP card has rows; every other day from the daily combined
+ * upload (barm_daily_am_ads, built as the Ad Spend Report builds it — dailyAmAdsReportRows). The SP
+ * card stopped at 29 Oct 2026 while the daily upload goes on, so without this the Overall page showed
+ * Amazon ad spend ₹0 for every later day (user, 19 Nov 2026). Card data still wins where it exists.
+ */
+export function amazonSpendRowsWithDailyFill(sp: Row[], sb: Row[], sd: Row[], daily: Row[]): { spRows: Row[]; campaignRows: Row[] } {
+  const day = (r: Row) => String(r.report_date ?? "").slice(0, 10);
+  const card = amazonCardSpendRows(sp, sb, sd);
+  const cardDays = new Set(card.spRows.map(day));
+  const fillDaily = daily.filter((r) => !cardDays.has(day(r)));
+  if (!fillDaily.length) return card;
+  const fillDays = new Set(fillDaily.map(day));
+  const onFill = (r: Row) => fillDays.has(day(r));
+  const d = dailyAmAdsReportRows(fillDaily, sb.filter(onFill), sd.filter(onFill));
+  const splitDays = spCampaignDays(d.spRows);
+  const fillCampaigns = [...d.sbRows, ...d.sdRows].filter((r) => !isSplitCoveredCampaignRow(r, splitDays));
+  return {
+    spRows: [...card.spRows, ...d.spRows],
+    // card SB/SD rows on fill days are re-judged against the daily split above, so drop them from the card set
+    campaignRows: [...card.campaignRows.filter((r) => !onFill(r)), ...fillCampaigns],
+  };
+}
+
+/**
+ * Amazon ad spend (before GST) for [start, end] from amazonSpendRowsWithDailyFill (card rows, plus the daily
+ * upload for days the SP card lacks), with the first and last day that has spend rows, for the "covers both
+ * periods" check. The Overview summary card uses it so it counts the same spend as the Advertising section;
+ * before this it read the card tables only and showed ₹0 for every day after 29 Oct 2026 (user, 23 Nov 2026).
+ */
+export function amazonSpendWithDailyFillIn(sp: Row[], sb: Row[], sd: Row[], daily: Row[], start: string, end: string): { spend: number; first: string | null; last: string | null } {
+  const day = (r: Row) => String(r.report_date ?? "").slice(0, 10);
+  const within = (rows: Row[]) => rows.filter((r) => { const d = day(r); return d >= start && d <= end; });
+  const { spRows, campaignRows } = amazonSpendRowsWithDailyFill(within(sp), within(sb), within(sd), within(daily));
+  const rows = [...spRows, ...campaignRows];
+  const days = rows.map(day).filter(Boolean).sort();
+  return { spend: rows.reduce((t, r) => t + (Number(r.spend) || 0), 0), first: days[0] ?? null, last: days[days.length - 1] ?? null };
+}
+
+/**
+ * Brand/Display campaign-day spend from amazonCardSpendRows, spread over the mapped SKUs (allocateCampaignSpend)
+ * and returned as spend-only SP-shaped rows, so a consumer can aggregate them like SP rows. The SB/SD cards carry
+ * no per-SKU sales or units, so those stay 0. Unmapped campaign spend is not returned. A SKU with no ASIN keeps an
+ * empty advertised_asin; the Live aggregation drops it, as it does for SP rows.
+ */
+export function brandDisplayAdRows(campaignRows: Row[], map: Row[], asinForSku: (sku: string) => string | undefined): Row[] {
+  const { allocations } = allocateCampaignSpend(campaignRows, map);
+  return allocations.map((a) => ({
+    report_date: a.report_date,
+    campaign_name: a.campaign_name,
+    advertised_sku: a.sku,
+    advertised_asin: asinForSku(a.sku) ?? "",
+    spend: a.spend,
+    sales_7d: 0,
+    advertised_sku_sales_7d: 0,
+    units_7d: 0,
+    orders_7d: 0,
+  }));
+}
+
+// Ad spend/units per ASIN, from the uploaded SP advertised-product report —
+// same table historicalAnalysisReportExport.ts reads (there, keyed by SKU;
+// here, by the row's own advertised_asin since this report is ASIN-grain).
+// SB/SD (campaign-level, no ASIN column) aren't included here, same as the
+// live get_advertised_product_performance call this replaces — that endpoint
+// only ever covered Sponsored Products too.
+//
+// A blank-ASIN row is the seller's per-SKU split of Brand/Display spend (each campaign-day's first
+// split row is named, the rest have a blank campaign; all have 0 units). That split is how the seller
+// wants Brand/Display spend counted (24 Sep 2026), so it is kept — plain sum, like every SP row — by
+// resolving the ASIN from the row's SKU.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function spRowsToAdRows(spRows: any[], asinForSku: (sku: string) => string | undefined): any[] {
+  return spRows
+    .map((r) => ({ r, asin: r.advertised_asin || asinForSku(r.advertised_sku || "") }))
+    .filter(({ asin }) => !!asin)
+    .map(({ r, asin }) => ({
+      adAsin: asin,
+      // This SP row's own SKU — GST is a per-SKU rate (see aggregateWindow),
+      // so it must travel with the row even though ProductRow itself is keyed
+      // by ASIN, not SKU.
+      adSku: r.advertised_sku || "",
+      spend: r.spend || 0,
+      sales: r.advertised_sku_sales_7d || r.sales_7d || 0,
+      // "7 Day Total Units" (units_7d), NOT advertised_sku_units_7d — the column the seller's own
+      // workbook uses for Advertised SKU Units, verified in historicalAnalysisReportExport.ts. Reading
+      // the other one first understated units (1,696 vs 2,062 over 30 days) and inflated CPC/ACOS.
+      orders: r.units_7d || 0,
+    }));
 }

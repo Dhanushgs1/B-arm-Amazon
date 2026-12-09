@@ -67,3 +67,16 @@ test("worstAcos: highest first, N/A and small spend dropped, basis kept", () => 
   ]);
   assert.deepEqual(list.map((x) => [x.sku, x.acos, x.acosBasis]), [["B", 1.5, "Estimated"], ["A", 0.2, "Actual"]]);
 });
+
+test("freshness rule: order data ending before the window end makes TACOS N/A, ACOS unchanged", () => {
+  const fk = flipkartWindowRatios({ spend: 1000, adRevenue: 5000, price: 200, netUnits: 10, salesIncomplete: true });
+  assert.equal(fk.tacos.basis, "N/A");
+  assert.equal(fk.acos.value, 0.2);
+  const ms = meeshoWindowRatios({ spend: 100, adOrders: 2, price: 250, totalRevenue: 1000, salesIncomplete: true });
+  assert.equal(ms.tacos.basis, "N/A");
+  assert.equal(ms.acos.basis, "Estimated");
+  const t = historicalTotals({ spend: 1000, spendTax: 1180, adRevenue: 5000, totalRevenue: 20000, salesIncomplete: true });
+  assert.equal(t.json.tacos.basis, "N/A");
+  assert.equal(t.json.salesIncomplete, true);
+  assert.equal(historicalTotals({ spend: 1000, spendTax: 1180, adRevenue: 5000, totalRevenue: 20000 }).json.tacos.value, 0.05);
+});

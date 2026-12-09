@@ -14,7 +14,7 @@ import { staleSourceWarnings } from "@/lib/reportCoverage";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, fetchMasterSkuidAmazonCatalog, gstMultiplierFromTax } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
-import { isSpCardRow, isCampaignCardRow } from "@/lib/amazonAdSourceRules";
+import { amazonAdRowsForReports, missingDays } from "@/lib/amazonAdSourceRules";
 
 // Re-exported for existing importers (weeklySalesExport.ts) — the actual
 // definitions live in amazonReportShared.ts so analysisReportExport.ts can use
@@ -242,6 +242,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     spTableRows, sbTableRows, sdTableRows, misOrderRows, amReturnRows, fbaReturnRows, mapRows,
     priceListingRows, fbaInventoryRows, ledgerRows, ledgerRawRows, sfReturnRows,
     productMaster, masterSkuid, masterSkuidCatalog, productMarketing, cardOrderRows, statusHistoryRows,
+    dailyAmAdsRows,
   ] = await Promise.all([
     // Chunked by week: one unchunked read over 30 days exceeds the anon role's 3-second statement timeout.
     fetchAllRowsByDateChunks("barm_amazon_sp_advertised_product", "report_date", win30.start, endDate),
@@ -292,6 +293,9 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
       .gte("purchase_date", addDaysIso(win30.start, -2))
       .lte("purchase_date", addDaysIso(endDate, 1)), ["purchase_date", "id"])
       .catch((e: unknown) => { console.warn("[historical report] Order status history unavailable:", e); return null; }),
+    // The daily combined "Last 7 days" upload — the same Amazon ad rows the Daily Ad Spend report reads
+    // (amazonAdRowsForReports), so both reports agree on every day they share (9 Dec 2026).
+    fetchAllRowsByDateChunks("barm_daily_am_ads", "report_date", win30.start, endDate),
   ]);
   // MIS order lines keep the status they had when their batch was loaded; a later Amazon export on the
   // Orders card, or a status stored from an earlier card upload, overrides it only when Amazon's own
@@ -315,9 +319,17 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   // Upload-card rows only (amazonAdSourceRules.ts): rows the daily combined upload left in these tables
   // — the seller's per-SKU Brand/Display split, SD lines, SKU-less Brand/Display days — are left out,
   // so SB/SD spend comes from the SB/SD cards, spread by the campaign-to-SKU mapping below.
-  const spRows = spTableRows.filter(isSpCardRow);
-  const sbRows = sbTableRows.filter(isCampaignCardRow);
-  const sdRows = sdTableRows.filter(isCampaignCardRow);
+  // Amazon ad rows (9 Dec 2026): ONE source shared with the Daily Ad Spend report — per day, the daily
+  // combined upload (exact re-uploads removed) with the SB/SD cards, as that report always read it; a day
+  // the daily upload lacks falls back to the SP/SB/SD Upload-page cards. Before this the report read the
+  // cards alone, which stop days before the window end (cards to 3 Dec vs daily to 7 Dec: ₹65,330 of
+  // 7-day spend missing) — see amazonAdSourceRules.ts.
+  const adSource = amazonAdRowsForReports(spTableRows, sbTableRows, sdTableRows, dailyAmAdsRows);
+  const spRows = adSource.spRows;
+  const sbRows = adSource.sbRows;
+  const sdRows = adSource.sdRows;
+  const adMissing30 = missingDays(win30.start, endDate, [...adSource.dailyDays, ...adSource.cardDays]);
+  const adMissing7 = adMissing30.filter((d) => d >= win7.start);
 
   // Campaign -> weighted SKU allocation. Sponsored Brands / Display exports have
   // no SKU column, so each such campaign's spend is split across the SKUs the
@@ -512,8 +524,6 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     if (!(Number(r.item_price) > 0)) { unpricedOrderLines30.lines++; unpricedOrderLines30.units += r.quantity || 0; }
   });
   // Last day any ad upload (SP/SB/SD card rows) covers within the window.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const adDataThrough: string | null = [...spRows, ...sbRows, ...sdRows].reduce((m: string | null, r: any) => (r.report_date && (!m || r.report_date > m) ? String(r.report_date).slice(0, 10) : m), null);
   const priceBasisBySku = new Map<string, PriceBasis>();
   new Set([...priceBySku.keys(), ...salePriceBySku.keys()]).forEach((sku) => {
     const m = ensureMeta(sku);
@@ -638,7 +648,8 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     function applyCampaignAdRow(r: any, salesCol: "sales" | "sales_14d") {
       const spend = Number(r.spend) || 0;
-      const sales = Number(r[salesCol]) || 0;
+      // SKU-less Brand/Display days from the daily upload carry their sales as `sales` (SB and SD alike).
+      const sales = Number(r[salesCol] ?? r.sales) || 0;
       const shares = campaignShares(r.campaign_name);
       if (!shares) {
         addAd(r.campaign_name || "", UNMAPPED, spend, 0, 0);
@@ -1017,7 +1028,8 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   const gFbaTotal = skuRows.reduce((sum, r) => sum + r.meta.fbaTotal, 0);
   const grandRowIdx = aoa.length;
   aoa.push([
-    "GRAND TOTAL", "", "", "", "",
+    // A window with days that have no ad rows says so on the row itself (data-freshness rule, 9 Dec 2026).
+    adMissing30.length ? `GRAND TOTAL (⚠ no ad data for ${adMissing30.length} day(s)${adMissing7.length ? `, ${adMissing7.length} in the 7-day window` : ""} — see Notes)` : "GRAND TOTAL", "", "", "", "",
     ...totalRowCells(grand30),
     ...totalRowCells(grand7),
     "", gFbaTotal, "", "", "",
@@ -2002,7 +2014,10 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     ["GRAND TOTAL / Key Insights ratios: Overall ACOS = Σ Spend ÷ Σ Ad Sales; Overall TACOS = Σ Spend ÷ Σ Total Sales — from summed figures, never an average of row percentages and never a price estimate. Unmapped SB/SD spend is included in Σ Spend (it is real spend) while its sales are not attributed (see below), so it is visible on the GRAND TOTAL rather than hidden."],
     ["Ad Sales source: Sponsored Products = Amazon's '7 Day Total Sales' (sales_7d) per campaign x advertised SKU x day, from the SP Advertised Product upload. Sponsored Brands = the campaign's 'Sales'; Sponsored Display = the campaign's '14 Day Total Sales' (the only sales column Amazon's SD export has). SB/SD carry no SKU, so each campaign-day's Sales is split to SKUs with EXACTLY the same Campaign → SKU share used for that campaign-day's spend (the seller's own mapping on the Upload page — not a new allocation); the per-SKU slices add back up to the campaign's reported sales. An UNMAPPED campaign's spend stays in the Unmapped row and NO sales are attributed to any SKU for it" + (winAMap.unmappedAdSales > 0 ? ` (₹${winAMap.unmappedAdSales.toFixed(2)} of SB/SD sales in the 30-day window belong to unmapped campaigns and are therefore not in any SKU's Ad Sales).` : " (no unmapped SB/SD sales in the 30-day window).")],
     [`Total Sales source: Σ item-price of the SKU's counted order lines in the window — the SAME lines as Orders (cancelled lines and non-standard order IDs excluded, statuses refreshed as described below). Amazon's item-price is the line total for the quantity, tax-inclusive. GROSS: returns are NOT deducted. ${unpricedOrderLines30.lines ? `⚠ ${unpricedOrderLines30.lines} counted 30-day order line(s) (${unpricedOrderLines30.units} unit(s)) carry no item-price (Amazon leaves it blank while an order is Pending); they count in Orders but add ₹0 to Total Sales — no revenue is invented for them, so Total Sales (and so TACOS) is understated by those lines.` : "Every counted 30-day order line has an item-price."}`],
-    ...(adDataThrough && adDataThrough < endDate ? [[`⚠ Ad data (SP/SB/SD uploads) only reaches ${dotDate(adDataThrough)}, while the windows end ${dotDate(endDate)}: Spend and Ad Sales after ${dotDate(adDataThrough)} are not in this file, while Orders and Total Sales are counted to the window end. TACOS is therefore understated for the missing days, most visibly in the 7-day block.`]] : []),
+    ["AD DATA SOURCE (9 Dec 2026, same as the Daily Ad Spend report): per day, the daily combined \"Last 7 days\" upload (barm_daily_am_ads) with the SB/SD campaign cards; a day the daily upload lacks uses the SP/SB/SD Upload-page cards. " +
+      `Days from the daily upload: ${adSource.dailyDays.filter((d) => d >= win30.start).length}; days from the cards: ${adSource.cardDays.length}${adSource.cardDays.length ? ` (${adSource.cardDays.map(dotDate).join(", ")})` : ""}. ` +
+      (adSource.duplicates ? `${adSource.duplicates} exact duplicate daily-upload line(s) (₹${(Math.round(adSource.duplicateSpend * 100) / 100)} spend) were counted once.` : "No duplicate daily-upload lines in the window.")],
+    ...(adMissing30.length ? [[`⚠ AD DATA INCOMPLETE: no Amazon ad rows for ${adMissing30.length} day(s) of the 30-day window (${adMissing30.map(dotDate).join(", ")})${adMissing7.length ? `, ${adMissing7.length} of them in the 7-day window` : ""}. Spend and Ad Sales for those days are missing while Orders and Total Sales are counted, so ACOS/TACOS for the affected window are not complete — the GRAND TOTAL rows and the email say so.`]] : []),
     ["Final = Orders - Returns. CPC (Analysis report, display only) = Spend+Tax / Advertised SKU Units."],
     ["TACOS sheet is keyed PER SKU (not per campaign x SKU): it measures a SKU's whole ad cost against its whole sales, so splitting it by campaign would divide one campaign's spend by the SKU's total sales. Its CPC (display only) is a DIFFERENT metric from the Analysis report's: here CPC = Spend+Tax / Final orders (cost per net order), matching the seller's original workbook. ACOS and TACOS cells hold values, not Excel formulas, so the stored value and a formula can never disagree; Final and CPC keep their live formulas."],
 ["Returns follow the Seller Returns Rule (historicalReturnsRules.ts): per SKU, if it has any AM (merchant-fulfilled) return in the window, only its AM returns count; otherwise its FBA + SellerFlex returns count. Every return type is included (courier RTO / undeliverable too). This differs from the Weekly Sales Report, which adds AM + FBA + SellerFlex for every SKU. Each SellerFlex return is counted once, at its latest upload, and not at all when its latest status says the item never came back (cancelled pick-up, abandoned, stopped by Amazon). An order line never counts more returned units than were ordered (ordered quantity from the AM return row or the 30-day orders; a line whose ordered quantity is not in this data is not capped). Raw rows are on the 'AM returns', 'FBA returns' and 'SF returns' sheets."],
@@ -2091,8 +2106,9 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     totalSpend30,
     totalSpend7,
     topWorstAcos,
-    totals30: totalsJson(grand30),
-    totals7: totalsJson(grand7),
+    totals30: { ...totalsJson(grand30), adMissingDays: adMissing30 },
+    totals7: { ...totalsJson(grand7), adMissingDays: adMissing7 },
+    adSource: { dailyDays: adSource.dailyDays.length, cardDays: adSource.cardDays, duplicates: adSource.duplicates, duplicateSpend: (Math.round(adSource.duplicateSpend * 100) / 100), conflicts: adSource.conflicts },
   };
 }
 
