@@ -26,6 +26,7 @@ import { buildAcosTrend, lastIstDates, acosTrendCsv, HIGH_ACOS_DEFAULT_THRESHOLD
 import { ACOS_CHANNELS, toPerDay, amazonRows, flipkartRows, meeshoRows, meeshoAvgPrice, type ChannelAdRow } from "@/lib/highAcosChannels";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
+import { fetchAmazonProducts, fetchFlipkartProducts, fetchMeeshoProducts, fetchFlipkartListingPriceMap } from "@/lib/adSpendReportExport";
 
 const STATE_TABLE = "barm_alert_state";
 const ALERT_TYPE = "highAcosDaily";
@@ -69,6 +70,25 @@ async function loadChannelRows(start: string, end: string): Promise<Record<strin
   return { amazon: amazonRows(am), flipkart: flipkartRows(fk), meesho: meeshoRows(ms, meeshoAvgPrice(msOrders)) };
 }
 
+/**
+ * Each channel's total sales over the window (every order, ad and organic) — the same "Overall sales"
+ * the Daily Ad Spend Report shows, from the same uploaded order tables. Feeds the channel TACOS
+ * (7 Dec 2026). A channel whose orders can't be read gets null (TACOS "–"), never a failed mail.
+ */
+async function loadChannelTotalSales(start: string, end: string): Promise<Record<string, number | null>> {
+  const range = { start, end };
+  const value = (p: Promise<{ overallRange: { value: number } }>) => p.then((r) => r.overallRange.value).catch((e) => {
+    console.error("[Marketplace360] high-acos total sales read failed:", e instanceof Error ? e.message : e);
+    return null;
+  });
+  const [amazon, flipkart, meesho] = await Promise.all([
+    value(fetchAmazonProducts(range, end)),
+    value(fetchFlipkartListingPriceMap().then((m) => fetchFlipkartProducts(range, end, m))),
+    value(fetchMeeshoProducts(range, end)),
+  ]);
+  return { amazon, flipkart, meesho };
+}
+
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   // Signed server calls (cron, monitor) or the signed-in Upload page.
@@ -110,7 +130,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       }
     }
 
-    const byChannel = await loadChannelRows(dates[0], lastDate);
+    const [byChannel, channelSales] = await Promise.all([loadChannelRows(dates[0], lastDate), loadChannelTotalSales(dates[0], lastDate)]);
     const channels = ACOS_CHANNELS.map((ch) => {
       const rows = byChannel[ch.key] || [];
       const perDay = toPerDay(rows, dates);
@@ -120,12 +140,15 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       const flaggedSpend = campaigns.reduce((a, c) => a + c.spend, 0);
       // Yesterday missing for this channel = its sheet was not in the upload, not "nothing above the limit".
       const uploaded = rows.some((r) => r.date === lastDate);
-      return { ...ch, campaigns, totalSpend, totalSales, flaggedSpend, uploaded };
+      // TACOS = the channel's ad spend (without tax) ÷ its total sales, every order (7 Dec 2026).
+      const orderSales = channelSales[ch.key] ?? null;
+      const tacos = orderSales != null && orderSales > 0 && totalSpend > 0 ? totalSpend / orderSales : null;
+      return { ...ch, campaigns, totalSpend, totalSales, orderSales, tacos, flaggedSpend, uploaded };
     });
     const flagged = channels.reduce((a, c) => a + c.campaigns.length, 0);
     const summary = {
       dates, threshold: limit, campaigns: flagged,
-      channels: channels.map((c) => ({ key: c.key, campaigns: c.campaigns.length, totalSpend: c.totalSpend, flaggedSpend: c.flaggedSpend, uploaded: c.uploaded })),
+      channels: channels.map((c) => ({ key: c.key, campaigns: c.campaigns.length, totalSpend: c.totalSpend, totalSales: c.totalSales, orderSales: c.orderSales, tacos: c.tacos, flaggedSpend: c.flaggedSpend, uploaded: c.uploaded })),
     };
 
     if (dryRun) return res.status(200).json({ ...summary, dryRun: true, rows: channels.map((c) => ({ key: c.key, campaigns: c.campaigns })) });

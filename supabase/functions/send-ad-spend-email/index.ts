@@ -110,6 +110,14 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
   // Same thresholds as the Daily Digest's ACOS badge — colours ACOS so a problem product
   // is scannable without reading every number. No colour for the undefined/null case.
   const acosClass = (v: number | null) => (v == null ? "aspd-lo" : v > 0.5 ? "aspd-hi" : v > 0.25 ? "aspd-mid" : "aspd-lo");
+  // Real ACOS / TACOS cells (7 Dec 2026): the %; with spend and no sales it arrives as Spend ÷ 1 (as a
+  // %, like Meta/Google). "–" when there was no spend; tacos is absent on reports saved before TACOS.
+  const acosTd = (v: number | null | undefined, spend: number, first = false) =>
+    v != null
+      ? `<td class="aspd-td ${acosClass(v)}${first ? " aspd-div" : ""}">${acosPct(v)}</td>`
+      : `<td class="aspd-td${spend > 0 ? " aspd-hi" : ""}${first ? " aspd-div" : ""}">${spend > 0 ? "No sale" : "–"}</td>`;
+  const tacosTd = (v: number | null | undefined, spend: number) =>
+    `<td ${td}>${v != null && spend > 0 ? acosPct(v) : "–"}</td>`;
   const clip = (s: string, len = 46) => ((s || "").length > len ? (s || "").slice(0, len) + "…" : s || "");
   // deno-lint-ignore no-explicit-any
   const platforms: any[] = data.platformSummaries || [];
@@ -117,9 +125,8 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
   const META_COLOR = "#0E7490";
   const GOOGLE_COLOR = "#34A853";
   const tdDiv = 'class="aspd-td aspd-div"';
-  // Price "N/A" when no Selling Price is on file; Sell price = that day's order value ÷ units ("-" with no sale).
+  // Price "N/A" when no Selling Price is on file. (No Sell price column since 7 Dec 2026, user's request.)
   const priceText = (v: number | null | undefined) => (v ? money(v) : "N/A");
-  const sellText = (v: number | null | undefined) => (v ? money(v) : "-");
   const adOrdersText = (v: number | null | undefined) => (v == null ? "-" : String(v));
 
   // Every cell below carries a class instead of a repeated inline style attribute — with
@@ -185,25 +192,23 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
   // No-sales ACOS (Spend ÷ 1) arrives as spend ÷ 100 since 27 Nov 2026, so it shows like any ACOS: ₹315.59 -> "316%".
   const adAcosText = (b: any) => (b.acos == null ? "N/A" : acosPct(b.acos));
   // deno-lint-ignore no-explicit-any
-  const adCells = (b: any, first: boolean) => `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>${b.orders == null ? "N/A" : b.orders}</td><td ${td}>${b.orders == null ? "N/A" : b.orders}</td><td ${td}>-</td><td class="aspd-td ${b.acos == null ? "" : acosClass(b.acos)}"${b.acos == null ? ' style="color:#6b7280;font-weight:700;"' : ""}>${adAcosText(b)}${subLine(`${metaAdSalesLabel} ${b.sales == null ? "N/A" : money(b.sales)}`)}</td>`;
-  // deno-lint-ignore no-explicit-any
-  const metaSell = (b: any) => (b && b.sales > 0 && b.orders > 0 ? money(b.sales / b.orders) : "-");
+  const adCells = (b: any, first: boolean) => `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>${b.orders == null ? "N/A" : b.orders}</td><td ${td}>${b.orders == null ? "N/A" : b.orders}</td><td ${td}>-</td><td class="aspd-td ${b.acos == null ? "" : acosClass(b.acos)}"${b.acos == null ? ' style="color:#6b7280;font-weight:700;"' : ""}>${adAcosText(b)}${subLine(`${metaAdSalesLabel} ${b.sales == null ? "N/A" : money(b.sales)}`)}</td><td ${td}>-</td>`;
   // deno-lint-ignore no-explicit-any
   const adRow = (label: string, w: { day: any; range: any }, price: string, strong: boolean) =>
-    `<tr${strong ? ' style="font-weight:800;background:#f9fafb;"' : ""}><td ${tdName}>${label}</td><td ${td}>${price}</td><td ${td}>${metaSell(w.day)}</td>${adCells(w.day, false)}${adCells(w.range, true)}</tr>`;
+    `<tr${strong ? ' style="font-weight:800;background:#f9fafb;"' : ""}><td ${tdName}>${label}</td><td ${td}>${price}</td>${adCells(w.day, false)}${adCells(w.range, true)}</tr>`;
   const metaAdRowCount = metaAdLayout ? socialProducts.reduce((n, p) => n + p.ads.length + 2, 0) + 1 : 0;
   const metaAdLeft = (n: number) => `<td ${td} rowspan="${n}" style="font-weight:800;border-left:3px solid ${META_COLOR};">Social Media (Meta)</td><td ${td} rowspan="${n}">${money(socialMedia.daySpend)}</td><td ${td} rowspan="${n}">${money(socialMedia.daySpendTax)}</td>`;
   const metaAdRight = (n: number) => `<td ${td} rowspan="${n}">-</td><td ${td} rowspan="${n}">-</td>`;
   const metaAdHtml = () => {
     const rows: string[] = [];
     socialProducts.forEach((p) => {
-      rows.push(`<tr><td ${tdName} colspan="15" style="font-weight:800;background:#eef2ff;">${p.product}${p.price ? ` &#183; ${money(p.price)}` : ""}</td></tr>`);
+      rows.push(`<tr><td ${tdName} colspan="16" style="font-weight:800;background:#eef2ff;">${p.product}${p.price ? ` &#183; ${money(p.price)}` : ""}</td></tr>`);
       // deno-lint-ignore no-explicit-any
       p.ads.forEach((a: any, j: number) => rows.push(adRow(`Ad ${j + 1}: ${a.name}`, a, "-", false)));
       rows.push(adRow(`Total &#8211; ${clip(p.product)}`, p.total, p.price ? money(p.price) : "-", true));
     });
     if (socialMedia.grandTotal) rows.push(adRow("Grand total &#8211; all Meta products", socialMedia.grandTotal, "-", true));
-    else rows.push(`<tr><td ${tdName} colspan="15">-</td></tr>`);
+    else rows.push(`<tr><td ${tdName} colspan="16">-</td></tr>`);
     // The channel cells (left) and Overall sales (right) span every row, as in the other blocks.
     rows[0] = rows[0].replace("<tr>", `<tr>${metaAdLeft(metaAdRowCount)}`).replace(/<\/tr>$/, `${metaAdRight(metaAdRowCount)}</tr>`);
     return rows.join("\n");
@@ -216,19 +221,20 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
           <td ${td}${socialSpan}>${money(socialMedia.daySpendTax)}</td>` : ""}
           <td ${tdName}>${clip(p.product)}${metaPerProduct && p.adNames?.length ? subLine(`Ads: ${p.adNames.join("; ")}`) : ""}</td>
           <td ${td}>${p.price ? money(p.price) : "-"}</td>
-          <td ${td}>-</td>
           <td ${td}>${money(p.day.spend)}</td>
           <td ${td}>${money(p.day.spendTax)}</td>
           ${metaOrdersCell(p.day.orders, p.daySales)}
           <td ${td}>-</td>
           <td ${td}>-</td>
           ${metaPerProduct ? metaProductAcosCell(p.day.acos, p.daySales) : metaAcosCell(socialMedia.dayAcos, i)}
+          <td ${td}>-</td>
           <td ${tdDiv}>${money(p.range.spend)}</td>
           <td ${td}>${money(p.range.spendTax)}</td>
           ${metaOrdersCell(p.range.orders, p.rangeSales)}
           <td ${td}>-</td>
           <td ${td}>-</td>
           ${metaPerProduct ? metaProductAcosCell(p.range.acos, p.rangeSales) : metaAcosCell(socialMedia.rangeAcos, i)}
+          <td ${td}>-</td>
           ${i === 0 ? `<td ${td}${socialSpan}>-</td>
           <td ${td}${socialSpan}>-</td>` : ""}
         </tr>`).join("")
@@ -249,22 +255,22 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
   // deno-lint-ignore no-explicit-any
   const gProducts: any[] = googleAttributed && Array.isArray(google?.products) ? google.products : [];
   // deno-lint-ignore no-explicit-any
-  const gTotalCells = (b: any, first: boolean) => `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>${b.orders}</td><td ${td}>${b.orders}</td><td ${td}>-</td><td class="aspd-td ${b.acos == null ? "" : acosClass(b.acos)}"${b.acos == null ? ' style="color:#6b7280;font-weight:700;"' : ""}>${adAcosText(b)}${subLine(`Sales ${money(b.sales)}`)}</td>`;
+  const gTotalCells = (b: any, first: boolean) => `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>${b.orders}</td><td ${td}>${b.orders}</td><td ${td}>-</td><td class="aspd-td ${b.acos == null ? "" : acosClass(b.acos)}"${b.acos == null ? ' style="color:#6b7280;font-weight:700;"' : ""}>${adAcosText(b)}${subLine(`Sales ${money(b.sales)}`)}</td><td ${td}>-</td>`;
   // deno-lint-ignore no-explicit-any
-  const gSpendCells = (b: any, first: boolean) => `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>-</td><td ${td}>-</td><td ${td}>-</td><td ${td}>-</td>`;
+  const gSpendCells = (b: any, first: boolean) => `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>-</td><td ${td}>-</td><td ${td}>-</td><td ${td}>-</td><td ${td}>-</td>`;
   const googleBlockHtml = () => {
     const rows: string[] = [];
     gProducts.forEach((p) => {
-      rows.push(`<tr><td ${tdName} colspan="15" style="font-weight:800;background:#ecfdf5;">${p.product}</td></tr>`);
+      rows.push(`<tr><td ${tdName} colspan="16" style="font-weight:800;background:#ecfdf5;">${p.product}</td></tr>`);
       // deno-lint-ignore no-explicit-any
-      p.campaigns.forEach((c: any, j: number) => rows.push(`<tr><td ${tdName}>Ad ${j + 1}: ${c.name}</td><td ${td}>-</td><td ${td}>-</td>${gSpendCells(c.day, false)}${gSpendCells(c.range, true)}</tr>`));
-      rows.push(`<tr style="font-weight:800;background:#f9fafb;"><td ${tdName}>Total &#8211; ${clip(p.product)}</td><td ${td}>-</td><td ${td}>${sellText(p.total.day.sellPrice)}</td>${gTotalCells(p.total.day, false)}${gTotalCells(p.total.range, true)}</tr>`);
+      p.campaigns.forEach((c: any, j: number) => rows.push(`<tr><td ${tdName}>Ad ${j + 1}: ${c.name}</td><td ${td}>-</td>${gSpendCells(c.day, false)}${gSpendCells(c.range, true)}</tr>`));
+      rows.push(`<tr style="font-weight:800;background:#f9fafb;"><td ${tdName}>Total &#8211; ${clip(p.product)}</td><td ${td}>-</td>${gTotalCells(p.total.day, false)}${gTotalCells(p.total.range, true)}</tr>`);
     });
     const grandDay = { spend: google.daySpend, spendTax: google.daySpendTax, orders: google.totalUnits, acos: google.dayAcos, sales: google.dayAdSales ?? 0 };
     const grandRange = { spend: google.rangeSpend, spendTax: google.rangeSpendTax, orders: google.rangeUnits ?? "-", acos: google.rangeAcos, sales: google.rangeAdSales ?? 0 };
     const grandCells = (b: { spend: number; spendTax: number; orders: number | string; acos: number | null; sales: number }, ad: number | null | undefined, first: boolean) =>
-      `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>${b.orders}</td><td ${td}>${adOrdersText(ad)}</td><td ${td}>-</td><td class="aspd-td ${acosClass(b.acos)}">${acosPct(b.acos)}${subLine(`Ad sales ${money(b.sales)}`)}</td>`;
-    rows.push(`<tr style="font-weight:800;background:#f9fafb;"><td ${tdName}>Grand total &#8211; all Google</td><td ${td}>-</td><td ${td}>${google.totalUnits > 0 ? money(google.totalValue / google.totalUnits) : "-"}</td>${grandCells(grandDay, google.dayAdOrders, false)}${grandCells(grandRange, google.rangeAdOrders, true)}</tr>`);
+      `<td ${first ? tdDiv : td}>${money(b.spend)}</td><td ${td}>${money(b.spendTax)}</td><td ${td}>${b.orders}</td><td ${td}>${adOrdersText(ad)}</td><td ${td}>-</td><td class="aspd-td ${acosClass(b.acos)}">${acosPct(b.acos)}${subLine(`Ad sales ${money(b.sales)}`)}</td><td ${td}>-</td>`;
+    rows.push(`<tr style="font-weight:800;background:#f9fafb;"><td ${tdName}>Grand total &#8211; all Google</td><td ${td}>-</td>${grandCells(grandDay, google.dayAdOrders, false)}${grandCells(grandRange, google.rangeAdOrders, true)}</tr>`);
     const n = rows.length;
     rows[0] = rows[0].replace("<tr>", `<tr><td ${td} rowspan="${n}" style="font-weight:800;border-left:3px solid ${GOOGLE_COLOR};">Google</td><td ${td} rowspan="${n}">${money(google.daySpend)}</td><td ${td} rowspan="${n}">${money(google.daySpendTax)}</td>`)
       .replace(/<\/tr>$/, `<td ${td} rowspan="${n}">${google.totalUnits}</td><td ${td} rowspan="${n}">${money(google.totalValue)}</td></tr>`);
@@ -278,19 +284,20 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
           <td ${td}>${money(google.daySpendTax)}</td>
           <td ${tdName}>${google.daySpend > 0 || google.rangeSpend > 0 ? (googleAttributed ? "(Google Ads spend + website orders)" : "(Google Ads spend + B-Arm orders)") : "(Orders/Sales only — no Google Ads report for this window)"}${googleAttributed ? `<br>ROAS ${roasText(google.dayRoas)} day · ${roasText(google.rangeRoas)} range` : ""}</td>
           <td ${td}>-</td>
-          <td ${td}>-</td>
           <td ${td}>${money(google.daySpend)}</td>
           <td ${td}>${money(google.daySpendTax)}</td>
           <td ${td}>-</td>
           <td ${td}>-</td>
           <td ${td}>-</td>
           ${googleAcosCell(google.dayAcos)}
+          <td ${td}>-</td>
           <td ${tdDiv}>${money(google.rangeSpend)}</td>
           <td ${td}>${money(google.rangeSpendTax)}</td>
           <td ${td}>-</td>
           <td ${td}>-</td>
           <td ${td}>-</td>
           ${googleAcosCell(google.rangeAcos)}
+          <td ${td}>-</td>
           <td ${td}>${google.totalUnits}</td>
           <td ${td}>${money(google.totalValue)}</td>
         </tr>`
@@ -299,7 +306,7 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
   const platformRows = platforms.map((p) => {
     const products = p.topProducts.length
       ? p.topProducts
-      : [{ name: "(no ad spend in range)", price: 0, sellPrice: null, day: { spend: 0, spendTax: 0, orders: 0, cpc: 0, acos: 0, adOrders: null }, range: { spend: 0, spendTax: 0, orders: 0, cpc: 0, acos: 0, adOrders: null } }];
+      : [{ name: "(no ad spend in range)", price: 0, sellPrice: null, day: { spend: 0, spendTax: 0, orders: 0, cpc: 0, acos: null, tacos: null, adOrders: null }, range: { spend: 0, spendTax: 0, orders: 0, cpc: 0, acos: null, tacos: null, adOrders: null } }];
     const n = products.length;
     // deno-lint-ignore no-explicit-any
     return products.map((prod: any, i: number) => `
@@ -310,19 +317,20 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
           <td rowspan="${n}" ${td}>${money(p.daySpendTax)}</td>` : ""}
           <td ${tdName}>${clip(prod.name)}</td>
           <td ${td}>${priceText(prod.price)}</td>
-          <td ${td}>${sellText(prod.sellPrice)}</td>
           <td ${td}>${money(prod.day.spend)}</td>
           <td ${td}>${money(prod.day.spendTax)}</td>
           <td ${td}>${prod.day.orders}</td>
           <td ${td}>${adOrdersText(prod.day.adOrders)}</td>
           <td ${td}>${num(prod.day.cpc)}</td>
-          <td class="aspd-td ${acosClass(prod.day.acos)}">${acosPct(prod.day.acos)}</td>
+          ${acosTd(prod.day.acos, prod.day.spend)}
+          ${tacosTd(prod.day.tacos, prod.day.spend)}
           <td ${tdDiv}>${money(prod.range.spend)}</td>
           <td ${td}>${money(prod.range.spendTax)}</td>
           <td ${td}>${prod.range.orders}</td>
           <td ${td}>${adOrdersText(prod.range.adOrders)}</td>
           <td ${td}>${num(prod.range.cpc)}</td>
-          <td class="aspd-td ${acosClass(prod.range.acos)}">${acosPct(prod.range.acos)}</td>
+          ${acosTd(prod.range.acos, prod.range.spend)}
+          ${tacosTd(prod.range.tacos, prod.range.spend)}
           ${i === 0 ? `
           <td rowspan="${n}" ${td}>${p.overallDayUnits}</td>
           <td rowspan="${n}" ${td}>${money(p.overallDayValue)}</td>` : ""}
@@ -384,19 +392,20 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
         <tr>
           <td ${tdName}>${clip(prod.name)}</td>
           <td ${td}>${priceText(prod.price)}</td>
-          <td ${td}>${sellText(prod.sellPrice)}</td>
           <td ${td}>${money(prod.day.spend)}</td>
           <td ${td}>${money(prod.day.spendTax)}</td>
           <td ${td}>${prod.day.orders}</td>
           <td ${td}>${adOrdersText(prod.day.adOrders)}</td>
           <td ${td}>${num(prod.day.cpc)}</td>
-          <td class="aspd-td ${acosClass(prod.day.acos)}">${acosPct(prod.day.acos)}</td>
+          ${acosTd(prod.day.acos, prod.day.spend)}
+          ${tacosTd(prod.day.tacos, prod.day.spend)}
           <td ${tdDiv}>${money(prod.range.spend)}</td>
           <td ${td}>${money(prod.range.spendTax)}</td>
           <td ${td}>${prod.range.orders}</td>
           <td ${td}>${adOrdersText(prod.range.adOrders)}</td>
           <td ${td}>${num(prod.range.cpc)}</td>
-          <td class="aspd-td ${acosClass(prod.range.acos)}">${acosPct(prod.range.acos)}</td>
+          ${acosTd(prod.range.acos, prod.range.spend)}
+          ${tacosTd(prod.range.tacos, prod.range.spend)}
         </tr>`).join("");
     return `
         <tr><td style="padding-top:22px;padding-bottom:6px;">
@@ -404,14 +413,13 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
         </td></tr>
         <tr><td style="padding-top:6px;">
           <div style="overflow-x:auto;">
-          <table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;min-width:1100px;">
+          <table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;min-width:1250px;">
             <thead>
               <tr>
                 <th rowspan="2" ${th}>Product Name</th>
                 <th rowspan="2" ${th}>Price</th>
-                <th rowspan="2" ${th}>Sell price</th>
-                <th colspan="6" ${th}>${data.dayLabel || "Day"}</th>
-                <th colspan="6" class="aspd-th aspd-div">${data.rangeLabel || "Range"}</th>
+                <th colspan="7" ${th}>${data.dayLabel || "Day"}</th>
+                <th colspan="7" class="aspd-th aspd-div">${data.rangeLabel || "Range"}</th>
               </tr>
               <tr>
                 <th ${th}>Spend</th>
@@ -420,12 +428,14 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
                 <th ${th}>Ad orders</th>
                 <th ${th}>CPC</th>
                 <th ${th}>ACOS</th>
+                <th ${th}>TACOS</th>
                 <th class="aspd-th aspd-div">Spend</th>
                 <th ${th}>Spend(with tax)</th>
                 <th ${th}>Orders</th>
                 <th ${th}>Ad orders</th>
                 <th ${th}>CPC</th>
                 <th ${th}>ACOS</th>
+                <th ${th}>TACOS</th>
               </tr>
             </thead>
             <tbody>${rowsHtml}</tbody>
@@ -440,7 +450,7 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
           <h2 style="margin:0;color:#111;font-size:20px;font-weight:800;">&#128200; Daily Ad Spend Report</h2>
           <p style="margin:10px 0 0;color:#374151;font-size:13px;line-height:1.7;">
             Hi Team,<br/><br/>
-            Below is the Ad spend report for all platforms. The table shows platform-wise ad spend including each platform's top spending products with their past 7 days ACOS, so you can see which products were promoted. The Ad Status Report, Action Sheet (products over 14% 7-day ACOS with a recommended action) and Low Spend Campaigns list are in the attached workbook.<br/><br/>
+            Below is the Ad spend report for all platforms. The table shows platform-wise ad spend including each platform's products with their ACOS and TACOS for the day and the past 7 days, so you can see which products were promoted. The Ad Status Report, Action Sheet (products over 14% 7-day ACOS with a recommended action) and Low Spend Campaigns list are in the attached workbook.<br/><br/>
             Here is the summary of the ad spend report.
           </p>
         </td></tr>
@@ -449,33 +459,34 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
         ${spendWarningBanner}
         <tr><td style="padding-top:6px;">
           <div style="overflow-x:auto;">
-          <table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;min-width:1300px;">
+          <table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;min-width:1450px;">
             <thead>
               <tr>
                 <th rowspan="2" ${th}>Platform</th>
                 <th rowspan="2" ${th}>Ad spend<br/>(without tax)</th>
                 <th rowspan="2" ${th}>Ad spend<br/>(with tax)</th>
-                <th colspan="3" ${th}>High spending product</th>
-                <th colspan="6" ${th}>${data.dayLabel || "Day"}</th>
-                <th colspan="6" class="aspd-th aspd-div">${data.rangeLabel || "Range"}</th>
+                <th colspan="2" ${th}>High spending product</th>
+                <th colspan="7" ${th}>${data.dayLabel || "Day"}</th>
+                <th colspan="7" class="aspd-th aspd-div">${data.rangeLabel || "Range"}</th>
                 <th colspan="2" ${th}>Overall sales</th>
               </tr>
               <tr>
                 <th ${th}>Product</th>
                 <th ${th}>Price</th>
-                <th ${th}>Sell price</th>
                 <th ${th}>Spend</th>
                 <th ${th}>Spend(with tax)</th>
                 <th ${th}>Orders</th>
                 <th ${th}>Ad orders</th>
                 <th ${th}>CPC</th>
                 <th ${th}>ACOS</th>
+                <th ${th}>TACOS</th>
                 <th class="aspd-th aspd-div">Spend</th>
                 <th ${th}>Spend(with tax)</th>
                 <th ${th}>Orders</th>
                 <th ${th}>Ad orders</th>
                 <th ${th}>CPC</th>
                 <th ${th}>ACOS</th>
+                <th ${th}>TACOS</th>
                 <th ${th}>QTS</th>
                 <th ${th}>Value</th>
               </tr>
@@ -488,7 +499,8 @@ function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: string): str
         <tr><td>
           <p style="margin:16px 0 0;color:#9ca3af;font-size:11px;line-height:1.6;">
             ${data.productCount || 0} advertised products across platforms${data.lowSpendCampaignCount ? ` &#183; ${data.lowSpendCampaignCount} low-spend campaigns flagged` : ""}.
-            Full per-product breakdown, Ad Status Report, Action Sheet and Low Spend Campaigns are in the attached workbook.
+            Full per-product breakdown, Ad Status Report, Action Sheet and Low Spend Campaigns are in the attached workbook.<br/>
+            ACOS = ad spend (without tax) &#247; ad sales (the sales each ads report credits to its ads). TACOS = ad spend (without tax) &#247; total sales of the product (every order). With spend and no sales, ACOS/TACOS = spend &#247; 1, shown as a % of the spend (&#8377;315.59 = 316%).
           </p>
         </td></tr>
         <tr><td align="center" style="padding-top:24px;">

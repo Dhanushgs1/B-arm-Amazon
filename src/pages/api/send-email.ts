@@ -1057,7 +1057,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
             ${channels.map((c) => `<td style="padding:10px;border:1px solid #e5e7eb;border-radius:10px;vertical-align:top;width:${Math.floor(100 / channels.length)}%;">
               <p style="margin:0;font-size:11px;font-weight:800;color:${c.color};text-transform:uppercase;">${c.label}</p>
               <p style="margin:4px 0 0;font-size:20px;font-weight:800;color:#111;">${(c.campaigns || []).length}</p>
-              <p style="margin:2px 0 0;font-size:11px;color:#6b7280;font-weight:600;">above ${t}%<br>${money(c.flaggedSpend)} of ${money(c.totalSpend)} spend<br>overall ACOS ${acosPct(Number(c.totalSpend) || 0, Number(c.totalSales) || 0)}</p>
+              <p style="margin:2px 0 0;font-size:11px;color:#6b7280;font-weight:600;">above ${t}%<br>${money(c.flaggedSpend)} of ${money(c.totalSpend)} spend<br>overall ACOS ${acosPct(Number(c.totalSpend) || 0, Number(c.totalSales) || 0)}${c.tacos !== undefined ? `<br>TACOS ${c.tacos == null ? "–" : `${Math.round(Number(c.tacos) * 100)}%`}${c.orderSales != null ? ` of ${money(Number(c.orderSales) || 0)} total sales` : ""}` : ""}</p>
             </td>`).join("")}
           </tr></table>
         </td></tr>` : "";
@@ -1072,7 +1072,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
         <tr><td style="padding-top:16px;">
           <p style="margin:0;color:#9ca3af;font-size:11px;line-height:1.6;">
             Campaigns whose ${dates.length}-day ACOS (spend &#247; ad sales) is above ${t}%, or that spent with no sales, and spent at least the channel's minimum in the period${multi ? ` (${channels.map((c) => `${c.label} ${money(c.minSpend || 0)}`).join(", ")})` : ` (${money(data.minSpend || 0)})`}. Highest 7-day ACOS first.
-            Each day's cell is that day's ACOS: green at or under ${t}%, amber above, red above ${t * 2}%, "No sale" when it spent with no sales, "–" when it did not spend.
+            Each day's cell is that day's ACOS: green at or under ${t}%, amber above, red above ${t * 2}%, "No sale" when it spent with no sales, "–" when it did not spend.${multi ? " TACOS (channel cards) = the channel's ad spend (without tax) &#247; its total sales over these days, every order, from the uploaded order reports." : ""}
             Trend compares the last 3 days with the 4 before them. "x/${dates.length} days" counts the days above ${t}%.
             ${multi ? `Source: the uploaded "Last 7 days" ads reports &#8212; Amazon Sponsored Products (7-day attributed sales), Flipkart ads (revenue), Meesho B-ARM ads (orders &#215; average selling price).` : "Source: SellerMate campaign performance (all statuses); the most recent day can still be filling in."}
           </p>
