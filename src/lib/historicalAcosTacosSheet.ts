@@ -1,6 +1,10 @@
 // The "ACOS & TACOS" sheet of the Flipkart / Meesho / Shopify Historical 7/30 Days reports, and the
 // figures behind its platform total rows (which are also what the Historical mail shows).
 //
+// ONE builder for all four platforms: the sheet, its rows and totals are built by
+// historicalTotalsRules.buildAcosTacosSheet (the Amazon report uses it directly); this module only maps
+// the Flipkart / Meesho / Shopify inputs onto it and styles the worksheet.
+//
 // One block per window (Last 30 days, then Last 7 days). Each block: one row per SKU and a platform
 // total row whose ₹ / unit figures are the plain sums of the SKU rows above it and whose ratios come
 // from those sums (Σ ÷ Σ, never an average of row percentages). Spend that carries no SKU goes on its
@@ -17,7 +21,8 @@
 // No cell here ever reads "Est.", "Estimated" or "N/A".
 
 import * as XLSX from "xlsx-js-style";
-import { acos, tacos, adSalesValue, cpc, ratioCell, PCT_FMT, auditAoa, AUDIT_SHEET_NAME, type Ratio, type AuditRow } from "./acosTacosRules.ts";
+import { cpc, PCT_FMT, auditAoa, AUDIT_SHEET_NAME, type Ratio, type AuditRow } from "./acosTacosRules.ts";
+import { buildAcosTacosSheet, skuAcos, skuTacosRatio, netSalesValue, netReturns, pairDerivedAdSales, type AcosTacosWindow, type AcosTacosTotals } from "./historicalTotalsRules.ts";
 import { historicalTotals, type HistoricalTotals } from "./historicalReportRatios.ts";
 
 export const ACOS_TACOS_SHEET_NAME = "ACOS & TACOS";
@@ -29,7 +34,6 @@ const n = (v: unknown): number => {
   const x = Number(v);
   return Number.isFinite(x) ? x : 0;
 };
-const r2 = (v: number) => Math.round(v * 100) / 100;
 
 /** One SKU's figures for one window. */
 export interface AcosTacosWindowInput {
@@ -80,26 +84,42 @@ export interface AcosTacosRow {
 }
 
 /** Per-SKU row of one window, by the shared rules. */
-export function acosTacosRow(sku: string, productId: string, name: string, w: AcosTacosWindowInput, noAds = false): AcosTacosRow {
+/** Maps one window onto the shared window of historicalTotalsRules (no figure computed twice):
+ *  Spend with GST defaults to × 1.18; Ad Sales = actual, else ad orders × price; Total Sales = actual,
+ *  else ordered units × price (kept apart as derivedTotalSales for the audit sheet). */
+export function toSharedWindow(w: AcosTacosWindowInput, noAds = false): AcosTacosWindow {
   const price = n(w.price) > 0 ? n(w.price) : 0;
   const spend = noAds ? 0 : n(w.spend);
   const spendTax = noAds ? 0 : w.spendTax !== undefined ? n(w.spendTax) : spend * GST;
   const adOrders = noAds ? 0 : n(w.adOrders);
   const adRevenue = noAds ? 0 : n(w.adRevenue);
   const orders = n(w.orders);
-  const returns = n(w.returns);
   const actualSales = n(w.totalSales);
-  const totalSales = actualSales > 0 ? actualSales : price > 0 ? Math.max(0, orders) * price : 0;
+  const derivedTotalSales = actualSales > 0 ? 0 : price > 0 ? Math.max(0, orders) * price : 0;
   return {
-    sku, productId, name, price, spend, spendTax, adOrders,
-    adSales: adSalesValue(adRevenue, adOrders, price),
-    orders, returns, final: orders - returns,
-    totalSales,
-    netSales: totalSales - (price > 0 ? returns * price : 0),
-    cpc: cpc(spendTax, adOrders),
-    acos: acos({ spend, adRevenue, adOrders, sellingPrice: price }),
-    // Actual revenue only as totalRevenue, so the audit sheet can tell actual from qty × price.
-    tacos: tacos({ spend, totalRevenue: actualSales, orders, sellingPrice: price }),
+    spend, spendTax, adOrders,
+    actualAdSales: adRevenue,
+    derivedAdSales: pairDerivedAdSales(adRevenue, adOrders, price),
+    orders, returns: n(w.returns),
+    totalSales: actualSales > 0 ? actualSales : derivedTotalSales,
+    derivedTotalSales,
+    price,
+  };
+}
+
+export function acosTacosRow(sku: string, productId: string, name: string, w: AcosTacosWindowInput, noAds = false, floorFinalAtZero = false): AcosTacosRow {
+  const sw = toSharedWindow(w, noAds);
+  const price = n(sw.price);
+  const final = floorFinalAtZero ? Math.max(0, sw.orders - sw.returns) : sw.orders - sw.returns;
+  return {
+    sku, productId, name, price, spend: sw.spend, spendTax: sw.spendTax, adOrders: sw.adOrders,
+    adSales: sw.actualAdSales + sw.derivedAdSales,
+    orders: sw.orders, returns: sw.returns, final,
+    totalSales: sw.totalSales,
+    netSales: netSalesValue(sw.totalSales, netReturns(sw.returns, sw.orders, floorFinalAtZero), price, sw.orders),
+    cpc: cpc(sw.spendTax, sw.adOrders),
+    acos: skuAcos(sw, price),
+    tacos: skuTacosRatio(sw, price),
   };
 }
 
@@ -122,13 +142,14 @@ export interface AcosTacosWindowTotals {
 
 /** Platform total of a window: plain sums of the rows; ratios Σ spend ÷ Σ ad sales / Σ total sales. */
 export function acosTacosTotals(rows: AcosTacosRow[], noAds = false): AcosTacosWindowTotals {
-  const s = { spend: 0, spendTax: 0, adOrders: 0, adSales: 0, orders: 0, returns: 0, totalSales: 0, netSales: 0 };
+  const s = { spend: 0, spendTax: 0, adOrders: 0, adSales: 0, orders: 0, returns: 0, final: 0, totalSales: 0, netSales: 0 };
   for (const r of rows) {
+    s.final += r.final;
     s.spend += r.spend; s.spendTax += r.spendTax; s.adOrders += r.adOrders; s.adSales += r.adSales;
     s.orders += r.orders; s.returns += r.returns; s.totalSales += r.totalSales; s.netSales += r.netSales;
   }
   const t = historicalTotals({ spend: s.spend, spendTax: s.spendTax, adRevenue: s.adSales, totalRevenue: s.totalSales, noAds });
-  return { ...s, final: s.orders - s.returns, cpc: cpc(s.spendTax, s.adOrders), acos: t.acos, tacos: t.tacos, json: t.json };
+  return { ...s, cpc: cpc(s.spendTax, s.adOrders), acos: t.acos, tacos: t.tacos, json: t.json };
 }
 
 export interface AcosTacosSheetOpts {
@@ -143,6 +164,8 @@ export interface AcosTacosSheetOpts {
   unmapped?: { w30?: { spend: number; spendTax?: number; adOrders?: number; adRevenue?: number }; w7?: { spend: number; spendTax?: number; adOrders?: number; adRevenue?: number } };
   /** No ad spend data for the platform at all (Shopify): spend 0, ACOS / TACOS 0.00%. */
   noAds?: boolean;
+  /** Flipkart / Meesho seller rule: Final = max(0, Orders − Returns) per SKU (see historicalTotalsRules). */
+  floorFinalAtZero?: boolean;
 }
 
 export const acosTacosHeader = (idHeader: string) => [
@@ -153,11 +176,6 @@ const MONEY_COLS = [3, 4, 5, 7, 11, 12, 13];
 const UNIT_COLS = [6, 8, 9, 10];
 const RATIO_COLS = [14, 15];
 
-const rowCells = (r: AcosTacosRow): (string | number)[] => [
-  r.sku, r.productId, r.name, r.price > 0 ? r2(r.price) : "",
-  r2(r.spend), r2(r.spendTax), r.adOrders, r2(r.adSales), r.orders, r.returns, r.final,
-  r2(r.totalSales), r2(r.netSales), r2(r.cpc), ratioCell(r.acos), ratioCell(r.tacos),
-];
 
 export interface AcosTacosSheetResult {
   aoa: (string | number)[][];
@@ -174,49 +192,48 @@ export interface AcosTacosSheetResult {
   missingPrice: { sku: string; window: string }[];
 }
 
-/** Builds the sheet's AOA and totals (pure: no Supabase). */
-export function buildAcosTacosAoa(o: AcosTacosSheetOpts): AcosTacosSheetResult {
-  const header = acosTacosHeader(o.idHeader);
-  const width = header.length;
-  const aoa: (string | number)[][] = [];
-  const headerRows: number[] = [];
-  const totalRows: number[] = [];
-  const audit: AuditRow[] = [];
-  const missingPrice: { sku: string; window: string }[] = [];
+const withJson = (t: AcosTacosTotals, noAds: boolean): AcosTacosWindowTotals => ({
+  ...t,
+  json: historicalTotals({ spend: t.spend, spendTax: t.spendTax, adRevenue: t.adSales, totalRevenue: t.totalSales, noAds }).json,
+});
 
-  const block = (label: string, key: "w30" | "w7") => {
-    const rows = o.skus.map((s) => acosTacosRow(s.sku, s.productId || "", s.name, s[key], o.noAds));
-    const um = o.unmapped?.[key];
-    if (!o.noAds && um && (n(um.spend) > 0 || n(um.spendTax) > 0)) {
-      rows.push(acosTacosRow(UNMAPPED_SKU_LABEL, "", "Ad spend whose ad row has no SKU", {
-        spend: um.spend, spendTax: um.spendTax, adOrders: n(um.adOrders), adRevenue: n(um.adRevenue), orders: 0, returns: 0, price: 0,
-      }));
-    }
-    const totals = acosTacosTotals(rows, o.noAds);
-    const title = [`${o.platform} — ${label}`, ...Array(width - 1).fill("")];
-    aoa.push(title);
-    headerRows.push(aoa.length);
-    aoa.push(header);
-    for (const r of rows) {
-      aoa.push(rowCells(r));
-      audit.push({ platform: o.platform, window: label, sku: r.sku, name: r.name, sellingPrice: r.price, spend: r.spend, adSales: r.adSales, totalSales: r.totalSales, acos: r.acos, tacos: r.tacos });
-      // The unmapped row has no SKU, hence no price: its ratios are blank but it is not a price issue.
-      if (r.sku !== UNMAPPED_SKU_LABEL && (r.acos.basis === "MissingPrice" || r.tacos.basis === "MissingPrice")) missingPrice.push({ sku: r.sku, window: label });
-    }
-    totalRows.push(aoa.length);
-    aoa.push([
-      `${o.platform.toUpperCase()} TOTAL (Σ)`, "", "", "",
-      r2(totals.spend), r2(totals.spendTax), totals.adOrders, r2(totals.adSales), totals.orders, totals.returns, totals.final,
-      r2(totals.totalSales), r2(totals.netSales), r2(totals.cpc), ratioCell(totals.acos), ratioCell(totals.tacos),
-    ]);
-    audit.push({ platform: o.platform, window: label, sku: `${o.platform.toUpperCase()} TOTAL`, name: "Σ of the SKU rows", sellingPrice: 0, spend: totals.spend, adSales: totals.adSales, totalSales: totals.totalSales, acos: totals.acos, tacos: totals.tacos });
-    return { rows, totals };
+const unmappedWindow = (u: { spend: number; spendTax?: number; adOrders?: number; adRevenue?: number } | undefined): AcosTacosWindow => {
+  const spend = n(u?.spend);
+  return {
+    spend, spendTax: u?.spendTax !== undefined ? n(u.spendTax) : spend * GST, adOrders: n(u?.adOrders),
+    actualAdSales: n(u?.adRevenue), derivedAdSales: 0, orders: 0, returns: 0, totalSales: 0,
   };
+};
 
-  const b30 = block(o.label30, "w30");
-  aoa.push(Array(width).fill(""));
-  const b7 = block(o.label7, "w7");
-  return { aoa, headerRows, totalRows, rows30: b30.rows, rows7: b7.rows, totals30: b30.totals, totals7: b7.totals, audit, missingPrice };
+/** Builds the sheet's AOA and totals (pure: no Supabase) with the shared builder. */
+export function buildAcosTacosAoa(o: AcosTacosSheetOpts): AcosTacosSheetResult {
+  const noAds = !!o.noAds;
+  const skus = o.skus.map((s) => ({
+    sku: s.sku, asin: s.productId || "", name: s.name, price: n(s.w30.price) || n(s.w7.price),
+    w30: toSharedWindow(s.w30, noAds), w7: toSharedWindow(s.w7, noAds),
+  }));
+  const unmapped = !noAds && o.unmapped ? { w30: unmappedWindow(o.unmapped.w30), w7: unmappedWindow(o.unmapped.w7) } : null;
+  const sheet = buildAcosTacosSheet(skus, unmapped, { label30: o.label30, label7: o.label7 }, {
+    platform: o.platform,
+    idHeader: o.idHeader,
+    totalLabel: `${o.platform.toUpperCase()} TOTAL (Σ)`,
+    unmappedLabel: UNMAPPED_SKU_LABEL,
+    unmappedDescription: "Ad spend whose ad row has no SKU",
+    captionPrefix: `${o.platform} — `,
+    floorFinalAtZero: o.floorFinalAtZero,
+  });
+  const rowsOf = (key: "w30" | "w7") => o.skus.map((s) => acosTacosRow(s.sku, s.productId || "", s.name, s[key], noAds, !!o.floorFinalAtZero));
+  return {
+    aoa: sheet.aoa,
+    headerRows: sheet.headerRows,
+    totalRows: sheet.totalRows,
+    rows30: rowsOf("w30"),
+    rows7: rowsOf("w7"),
+    totals30: withJson(sheet.totals.w30, noAds),
+    totals7: withJson(sheet.totals.w7, noAds),
+    audit: sheet.auditRows,
+    missingPrice: sheet.missingPrice,
+  };
 }
 
 const acosColor = (v: number) => (v < 0.25 ? "92D050" : v > 0.4 ? "FF0000" : "FFCC00");

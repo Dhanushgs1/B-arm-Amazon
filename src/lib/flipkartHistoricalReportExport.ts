@@ -889,6 +889,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   const atSheet = buildAcosTacosAoa({
     platform: "Flipkart",
     idHeader: "FSN",
+    floorFinalAtZero: true,
     label30,
     label7,
     skus: tacosSkuRows.map((r) => ({ sku: r.sku, productId: r.meta.fsn, name: r.meta.name, w30: atWin(r.wA, r.meta.price), w7: atWin(r.wB, r.meta.price) })),
@@ -1236,7 +1237,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       ? ["Returns = the Quantity of every row in the dedicated Returns report whose Return Requested Date falls in this window, per SKU — it tracks a return from the moment it's requested through in-transit/completed, which the Order report's order_item_status can still show as pending (RETURN_REQUESTED) or can miss entirely if the underlying order falls outside this window."]
       : ["Returns = the Quantity of Order report rows with status RETURNED (no dedicated Returns report was uploaded for this window, so this is the fallback — upload one to get the fuller, more accurate figure described above)."],
     ["Total Units (#) = the SKU's ad-attributed units across ALL its campaigns, so it repeats on every campaign row for that SKU, while Ad Units (#) is just that one campaign's share. For a SKU advertised by a single campaign the two are equal."],
-    ["Total Sales = listing Price × ordered units per SKU (every non-cancelled ordered unit, returns NOT deducted — GROSS, the same definition as Amazon / Meesho; the Flipkart order report carries no prices). Net Sales = Price × (Orders − Returns), shown next to it and not used in any ratio. Before 9 Dec 2026 this report's Total Sales was the net figure. No ERP invoice data is used."],
+    ["Total Sales = listing Price × ordered units per SKU (every non-cancelled ordered unit, returns NOT deducted — GROSS, the same definition as Amazon / Meesho; the Flipkart order report carries no prices). Net Sales = Price × max(0, Orders − Returns) per SKU (the seller's Flipkart rule, same as the Weekly report), shown next to it and not used in any ratio. Before 9 Dec 2026 this report's Total Sales was the net figure. No ERP invoice data is used."],
     ["RATIOS (user rules, 9 Dec 2026; spend is ALWAYS Ad Spent WITHOUT GST). ACOS = Ad Spent ÷ Ad Sales (FSN Total Revenue; else ad units × Price; with spend but no ad units, Ad Spent ÷ Price). TACOS = Ad Spent ÷ Total Sales (with spend but no orders, Ad Spent ÷ Price). Nothing spent → 0.00%. A ratio that needs a price when the SKU has none is left blank. On a campaign row TACOS is that campaign's spend over the SKU's whole Total Sales. GRAND TOTAL ratios = Σ Ad Spent ÷ Σ Ad Sales and Σ Ad Spent ÷ Σ Total Sales — never an average of row percentages. ACOS / TACOS cells hold values, not formulas. CPC = Spend with GST ÷ Ad Units (Spend with GST when there are none); Spend with GST, Final and CPC are live Excel formulas."],
     ["The Analysis report's GRAND TOTAL covers advertised SKUs only; the ACOS & TACOS sheet's Flipkart total covers the whole account (advertised and non-advertised SKUs), so its TACOS can be lower."],
     ...acosTacosNotes("Flipkart", {

@@ -106,7 +106,8 @@ function windowRow(data: LoadedData, sku: string, label: string, win: PeriodWind
     units,
     orders: data.orderCountOf(sku, label),
     returns,
-    final: units - returns,
+    // Seller's Meesho rule (29 Sep 2026, same as the Meesho Weekly report): Final floored at 0 per SKU.
+    final: Math.max(0, units - returns),
     sales,
     // Meesho: the shared price rule for THIS window (meeshoPriceRules.ts) — the same price the Daily
     // Ad Spend and Weekly reports use for the same SKU and dates. Shopify: its own average order value.
@@ -122,7 +123,7 @@ const toWindowInput = (w: WinRow): AcosTacosWindowInput => ({
 });
 
 /** Ratios of one window by the shared rules (Shopify: no ads → 0%). */
-const rowOf = (sku: string, name: string, w: WinRow, hasAds: boolean): AcosTacosRow => acosTacosRow(sku, "", name, toWindowInput(w), !hasAds);
+const rowOf = (sku: string, name: string, w: WinRow, hasAds: boolean): AcosTacosRow => acosTacosRow(sku, "", name, toWindowInput(w), !hasAds, true);
 
 /** Data-availability warning when the selected range runs past the last order on file (pure). */
 export function dataAvailabilityWarning(o: { platform: string; table: string; dataThrough: string | null; endDate: string; staleDays: number }): string | null {
@@ -233,7 +234,7 @@ export async function buildChannelHistoricalReportWorkbook(opts: { channel: Hist
   }
 
   // ACOS & TACOS sheet (per SKU, both windows, platform total rows) + internal audit sheet.
-  const sheet = buildAcosTacosAoa({ platform: info.name, idHeader: "Product ID", label30, label7, skus: skuInputs, noAds: !info.hasAds });
+  const sheet = buildAcosTacosAoa({ platform: info.name, idHeader: "Product ID", label30, label7, skus: skuInputs, noAds: !info.hasAds, floorFinalAtZero: true });
   const wsAt = acosTacosWorksheet(sheet);
 
   // Data availability (selected range is never changed; the gap is reported instead).

@@ -1,3 +1,4 @@
+import { orderLineGross } from "@/lib/amazonReturnRules";
 import * as XLSX from "xlsx-js-style";
 import { fcToState, fcToAreaManual } from "@/lib/analysisReportExport";
 import { refreshOrderStatuses, ledgerBalancesBySku, snapshotLedgerBalances, carryForwardLedgerBalances, isEmptyUnmappedRow, medianUnitSalePriceBySku, reportPrice, type PriceBasis, type LedgerBalanceMode, type LedgerBalanceRow, historyRowAsOrderLine, unresolvedPendingOrderLines, UNRESOLVED_SOURCE_DATA, type ReturnLine, type CappedReturn } from "@/lib/historicalReportRules";
@@ -693,9 +694,14 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
         s.salesRevenue += itemPrice;
         return;
       }
+      // Shared rule (amazonReturnRules.orderLineGross, same as Weekly): only a PENDING line with no
+      // item-price is valued at qty × Selling Price. A Shipped line with item-price 0 is a free
+      // replacement and stays ₹0.
+      const pending = String(r.order_status || "").trim().toLowerCase().startsWith("pending");
+      if (!pending) return;
       const skuPrice = metaMap.get(r.sku)?.price || 0;
       if (skuPrice > 0) {
-        s.salesRevenue += qty * skuPrice;
+        s.salesRevenue += orderLineGross({ itemPrice, quantity: qty, orderStatus: String(r.order_status || ""), listingPrice: skuPrice });
         pricedFromSkuPrice.lines++;
         pricedFromSkuPrice.units += qty;
         pricedFromSkuPrice.value += qty * skuPrice;
@@ -1028,7 +1034,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     const final = w.orderUnits - w.returns; // unclamped — matches the Final Excel formula below
     return [
       w.spendTax, w.spend, w.advUnits, w.totalUnits, w.orderUnits, w.returns, final, computeCpc(w),
-      w.adSales, ratioCell(computeAcos(w, price)), w.salesRevenue, netSalesValue(w.salesRevenue, w.returns, price), ratioCell(computeTacos(w, price)),
+      w.adSales, ratioCell(computeAcos(w, price)), w.salesRevenue, netSalesValue(w.salesRevenue, w.returns, price, w.orderUnits), ratioCell(computeTacos(w, price)),
     ];
   };
 
@@ -2060,7 +2066,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     ["TACOS is per SKU: the SKU's Spend (all its campaigns, without GST) ÷ the SKU's Total Sales in the window. On the Analysis report the TACOS value therefore repeats on every campaign row of a SKU — the 'ACOS & TACOS' sheet shows the SKU-level Spend and Total Sales it is computed from."],
     ["GRAND TOTAL / platform total / Key Insights ratios: Overall ACOS = Σ Spend ÷ Σ Ad Sales; Overall TACOS = Σ Spend ÷ Σ Total Sales — from summed figures, never an average of row percentages. Σ Ad Sales = actual ad revenue + derived (ad orders × price) only, never a price fallback. Unmapped SB/SD spend is included in Σ Spend (it is real spend) while its sales are not attributed (see below), so it is visible on the totals rather than hidden."],
     ["Ad Sales source: Sponsored Products = Amazon's '7 Day Total Sales' (sales_7d) per campaign x advertised SKU x day, from the SP Advertised Product upload. Sponsored Brands = the campaign's 'Sales'; Sponsored Display = the campaign's '14 Day Total Sales' (the only sales column Amazon's SD export has). SB/SD carry no SKU, so each campaign-day's Sales is split to SKUs with EXACTLY the same Campaign → SKU share used for that campaign-day's spend (the seller's own mapping on the Upload page — not a new allocation); the per-SKU slices add back up to the campaign's reported sales. An UNMAPPED campaign's spend stays in the Unmapped row and NO sales are attributed to any SKU for it" + (winAMap.unmappedAdSales > 0 ? ` (₹${winAMap.unmappedAdSales.toFixed(2)} of SB/SD sales in the 30-day window belong to unmapped campaigns and are therefore not in any SKU's Ad Sales).` : " (no unmapped SB/SD sales in the 30-day window).")],
-    [`Total Sales source (GROSS — returns are NOT deducted): Σ item-price of the SKU's counted order lines in the window — the SAME lines as Orders (cancelled lines and non-standard order IDs excluded, statuses refreshed as described below). Amazon's item-price is the line total for the quantity, tax-inclusive. A counted line with a blank item-price (Amazon leaves it blank while an order is Pending) is valued at quantity × the SKU's Selling Price (the Price column). ${winAMap.pricedFromSkuPrice.lines ? `30 days: ${winAMap.pricedFromSkuPrice.lines} such line(s), ${winAMap.pricedFromSkuPrice.units} unit(s), ₹${r2(winAMap.pricedFromSkuPrice.value).toLocaleString("en-IN")} of Total Sales derived this way (7 days: ${winBMap.pricedFromSkuPrice.lines} line(s), ₹${r2(winBMap.pricedFromSkuPrice.value).toLocaleString("en-IN")}).` : "30 days: every counted order line has an item-price, so nothing was derived."}${winAMap.unpricedNoPrice.lines ? ` ⚠ ${winAMap.unpricedNoPrice.lines} blank-price line(s) (${winAMap.unpricedNoPrice.units} unit(s)) belong to SKU(s) with no Selling Price on file (${[...winAMap.unpricedNoPrice.skus].join(", ")}), so they add ₹0 to Total Sales — a data issue, no price is invented.` : ""} Net Sales = Total Sales (gross) − returned units × Selling Price; shown separately on the Analysis report, the 'ACOS & TACOS' sheet and both totals.`],
+    [`Total Sales source (GROSS — returns are NOT deducted): Σ item-price of the SKU's counted order lines in the window — the SAME lines as Orders (cancelled lines and non-standard order IDs excluded, statuses refreshed as described below). Amazon's item-price is the line total for the quantity, tax-inclusive. A counted PENDING line with a blank item-price (Amazon leaves it blank while an order is Pending) is valued at quantity × the SKU's Selling Price (the Price column); a Shipped line with item-price 0 (free replacement) stays ₹0 — same rule as the Weekly report. ${winAMap.pricedFromSkuPrice.lines ? `30 days: ${winAMap.pricedFromSkuPrice.lines} such line(s), ${winAMap.pricedFromSkuPrice.units} unit(s), ₹${r2(winAMap.pricedFromSkuPrice.value).toLocaleString("en-IN")} of Total Sales derived this way (7 days: ${winBMap.pricedFromSkuPrice.lines} line(s), ₹${r2(winBMap.pricedFromSkuPrice.value).toLocaleString("en-IN")}).` : "30 days: every counted order line has an item-price, so nothing was derived."}${winAMap.unpricedNoPrice.lines ? ` ⚠ ${winAMap.unpricedNoPrice.lines} blank-price line(s) (${winAMap.unpricedNoPrice.units} unit(s)) belong to SKU(s) with no Selling Price on file (${[...winAMap.unpricedNoPrice.skus].join(", ")}), so they add ₹0 to Total Sales — a data issue, no price is invented.` : ""} Net Sales = Total Sales (gross) − returned units × price (Price = Total Sales ÷ Orders, else the Selling Price — the same rule as the Weekly report); shown separately on the Analysis report, the 'ACOS & TACOS' sheet and both totals.`],
     ["AD DATA SOURCE (9 Dec 2026, same as the Daily Ad Spend report): per day, the daily combined \"Last 7 days\" upload (barm_daily_am_ads) with the SB/SD campaign cards; a day the daily upload lacks uses the SP/SB/SD Upload-page cards. " +
       `Days from the daily upload: ${adSource.dailyDays.filter((d) => d >= win30.start).length}; days from the cards: ${adSource.cardDays.length}${adSource.cardDays.length ? ` (${adSource.cardDays.map(dotDate).join(", ")})` : ""}. ` +
       (adSource.duplicates ? `${adSource.duplicates} exact duplicate daily-upload line(s) (₹${(Math.round(adSource.duplicateSpend * 100) / 100)} spend) were counted once.` : "No duplicate daily-upload lines in the window.")],

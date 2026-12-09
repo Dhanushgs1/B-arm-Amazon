@@ -52,7 +52,8 @@ export function flipkartWindowRatios(i: FlipkartWindowInput): FlipkartWindowRati
   const price = n(i.price);
   const units = i.orderUnits !== undefined ? n(i.orderUnits) : n(i.netUnits);
   const totalSales = price > 0 ? price * Math.max(0, units) : 0;
-  const netSales = price > 0 ? price * (units - n(i.returns)) : 0;
+  // Seller's Flipkart rule (29 Sep 2026, same as the Flipkart Weekly report): Net = Price × max(0, Orders − Returns).
+  const netSales = price > 0 ? price * Math.max(0, units - n(i.returns)) : 0;
   return {
     acos: acos({ spend: i.spend, adRevenue: i.adRevenue, adOrders: i.adUnits, sellingPrice: price }),
     tacos: tacos({ spend: i.spend, totalRevenue: totalSales, orders: units, sellingPrice: price }),

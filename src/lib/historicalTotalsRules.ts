@@ -84,9 +84,12 @@ export function pairDerivedAdSales(adRevenue: number, advUnits: number, price: n
   return n(adRevenue) > 0 ? 0 : adSalesValue(0, advUnits, price);
 }
 
-/** Net Sales = gross Total Sales − returned units × selling price (no deduction without a price). */
-export function netSalesValue(grossSales: number, returns: number, price: number | undefined): number {
-  const p = n(price);
+/** Net Sales = gross Total Sales − returned units × price, the SAME price rule as the Weekly report
+ *  (amazonReturnRules.periodFigures): Price = Gross ÷ Orders when the window has orders, else the
+ *  fallback (selling) price. No deduction when no price is known (no invented value). */
+export function netSalesValue(grossSales: number, returns: number, price: number | undefined, orders?: number): number {
+  const o = n(orders);
+  const p = o > 0 ? n(grossSales) / o : n(price);
   return n(grossSales) - (p > 0 ? n(returns) * p : 0);
 }
 
@@ -109,7 +112,7 @@ export function computeGrandTotals(pairs: GrandPairInput[], skus: GrandSkuInput[
     orderUnits += n(s.orderUnits);
     returns += n(s.returns);
     totalRevenue += n(s.totalRevenue);
-    netRevenue += netSalesValue(s.totalRevenue, s.returns, s.price);
+    netRevenue += netSalesValue(s.totalRevenue, s.returns, s.price, s.orderUnits);
   }
   const adRevenue = actualAdRevenue + derivedAdRevenue;
   return {
@@ -162,6 +165,10 @@ export interface AcosTacosWindow {
   returns: number;
   /** GROSS Total Sales (actual item-price, plus qty × price for blank-price Pending lines). */
   totalSales: number;
+  /** The part of totalSales that is ordered qty × selling price (no actual revenue on file). Audit only. */
+  derivedTotalSales?: number;
+  /** Window's own selling price, when it differs from the SKU's (Flipkart / Meesho / Shopify). */
+  price?: number;
 }
 
 export interface AcosTacosSkuInput {
@@ -186,6 +193,8 @@ export function skuAcos(w: AcosTacosWindow, price: number): Ratio {
 
 /** Per-SKU TACOS: Spend ÷ gross Total Sales; else orders × price; else Spend ÷ price (shared rule). */
 export function skuTacosRatio(w: AcosTacosWindow, price: number): Ratio {
+  const total = n(w.totalSales);
+  if (n(w.derivedTotalSales) > 0 && total > 0 && n(w.spend) > 0) return { value: n(w.spend) / total, basis: "QtyXPrice", denominator: total };
   return tacos({ spend: w.spend, totalRevenue: w.totalSales, orders: w.orders, sellingPrice: price });
 }
 
@@ -218,6 +227,29 @@ export interface AcosTacosSheet {
   unmappedRows: number[];
   auditRows: AuditRow[];
   totals: { w30: AcosTacosTotals; w7: AcosTacosTotals };
+  /** SKU / window pairs whose ACOS or TACOS is blank for lack of a valid selling price. */
+  missingPrice: { sku: string; window: string }[];
+}
+
+/** Platform wording of the sheet. Defaults = Amazon. */
+export interface AcosTacosSheetOptions {
+  platform?: string;
+  /** Header of the product-id column ("ASIN", "FSN", "Product ID"). */
+  idHeader?: string;
+  totalLabel?: string;
+  unmappedLabel?: string;
+  unmappedDescription?: string;
+  /** Caption prefix, e.g. "Flipkart — " (Amazon: none). */
+  captionPrefix?: string;
+  /** Seller's Flipkart / Meesho rule (29 Sep 2026, same as their Weekly reports): per SKU, Final Orders =
+   *  max(0, Orders − Returns) and Net Sales = price × that. Amazon leaves Final unclamped (a return can
+   *  belong to an earlier order) — the seller's Amazon workbook. */
+  floorFinalAtZero?: boolean;
+}
+
+/** Returns that come off Net Sales: all of them, or (floored platforms) at most the window's orders. */
+export function netReturns(returns: number, orders: number, floorFinalAtZero = false): number {
+  return floorFinalAtZero ? Math.min(n(returns), Math.max(0, n(orders))) : n(returns);
 }
 
 export const UNMAPPED_SHEET_LABEL = "⚠ Unmapped SB/SD campaigns";
@@ -232,7 +264,15 @@ export function buildAcosTacosSheet(
   skus: AcosTacosSkuInput[],
   unmapped: { w30: AcosTacosWindow; w7: AcosTacosWindow } | null,
   labels: { label30: string; label7: string },
+  options: AcosTacosSheetOptions = {},
 ): AcosTacosSheet {
+  const platform = options.platform ?? "Amazon";
+  const header = [...ACOS_TACOS_COLS] as string[];
+  header[AT.asin] = options.idHeader ?? "ASIN";
+  const totalLabel = options.totalLabel ?? PLATFORM_TOTAL_LABEL;
+  const unmappedLabel = options.unmappedLabel ?? UNMAPPED_SHEET_LABEL;
+  const unmappedDescription = options.unmappedDescription ?? "Spend of SB/SD campaigns with no Campaign → SKU mapping (assign on the Upload page)";
+  const missingPrice: { sku: string; window: string }[] = [];
   const aoa: (string | number)[][] = [];
   const captionRows: number[] = [], headerRows: number[] = [], dataRows: number[] = [], totalRows: number[] = [], unmappedRows: number[] = [];
   const auditRows: AuditRow[] = [];
@@ -242,45 +282,51 @@ export function buildAcosTacosSheet(
 
   const block = (key: "w30" | "w7", label: string, windowName: string) => {
     const cap = blank();
-    cap[0] = label;
+    cap[0] = `${options.captionPrefix ?? ""}${label}`;
     captionRows.push(aoa.length);
     aoa.push(cap);
     headerRows.push(aoa.length);
-    aoa.push([...ACOS_TACOS_COLS]);
-    const t = { spend: 0, spendTax: 0, adOrders: 0, adSales: 0, orders: 0, returns: 0, totalSales: 0, netSales: 0 };
+    aoa.push([...header]);
+    const t = { spend: 0, spendTax: 0, adOrders: 0, adSales: 0, orders: 0, returns: 0, final: 0, totalSales: 0, netSales: 0 };
+    const floor = !!options.floorFinalAtZero;
     for (const s of skus) {
       const w = s[key];
+      const price = w.price !== undefined ? n(w.price) : n(s.price);
       const adSales = n(w.actualAdSales) + n(w.derivedAdSales);
-      const net = netSalesValue(w.totalSales, w.returns, s.price);
-      const a = skuAcos(w, s.price);
-      const ta = skuTacosRatio(w, s.price);
+      const net = netSalesValue(w.totalSales, netReturns(w.returns, w.orders, floor), price, w.orders);
+      const final = floor ? Math.max(0, n(w.orders) - n(w.returns)) : n(w.orders) - n(w.returns);
+      const a = skuAcos(w, price);
+      const ta = skuTacosRatio(w, price);
       dataRows.push(aoa.length);
       aoa.push([
-        s.sku, s.asin, s.name, s.price > 0 ? r2(s.price) : "", r2(n(w.spend)), r2(n(w.spendTax)), n(w.adOrders),
-        r2(adSales), n(w.orders), n(w.returns), n(w.orders) - n(w.returns), r2(n(w.totalSales)), r2(net),
+        s.sku, s.asin, s.name, price > 0 ? r2(price) : "", r2(n(w.spend)), r2(n(w.spendTax)), n(w.adOrders),
+        r2(adSales), n(w.orders), n(w.returns), final, r2(n(w.totalSales)), r2(net),
         r2(cpc(w.spendTax, w.adOrders)), ratioCell(a), ratioCell(ta),
       ]);
-      auditRows.push({ platform: "Amazon", window: windowName, sku: s.sku, name: s.name, sellingPrice: s.price, spend: w.spend, adSales, totalSales: w.totalSales, acos: a, tacos: ta });
+      auditRows.push({ platform, window: windowName, sku: s.sku, name: s.name, sellingPrice: price, spend: w.spend, adSales, totalSales: w.totalSales, acos: a, tacos: ta });
+      if (a.basis === "MissingPrice" || ta.basis === "MissingPrice") missingPrice.push({ sku: s.sku, window: windowName });
       t.spend += n(w.spend); t.spendTax += n(w.spendTax); t.adOrders += n(w.adOrders); t.adSales += adSales;
-      t.orders += n(w.orders); t.returns += n(w.returns); t.totalSales += n(w.totalSales); t.netSales += net;
+      t.orders += n(w.orders); t.returns += n(w.returns); t.final += final; t.totalSales += n(w.totalSales); t.netSales += net;
     }
     if (unmapped && (n(unmapped[key].spend) > 0 || n(unmapped[key].spendTax) > 0)) {
       const w = unmapped[key];
-      // No SKU, so no price and no sales attributed: ratios from the sums (Σ spend ÷ 0 → blank).
-      const a = overallAcos(w.spend, 0);
+      // No SKU, so no price: only ACTUAL ad sales / ad orders the source carries for this spend (Amazon:
+      // none — unmapped SB/SD sales are not attributed). Ratios from those sums (Σ spend ÷ 0 → blank).
+      const adSales = n(w.actualAdSales);
+      const adOrders = n(w.adOrders);
+      const a = overallAcos(w.spend, adSales);
       const ta = overallTacos(w.spend, 0);
       unmappedRows.push(aoa.length);
       dataRows.push(aoa.length);
       aoa.push([
-        UNMAPPED_SHEET_LABEL, "", "Spend of SB/SD campaigns with no Campaign → SKU mapping (assign on the Upload page)", "",
-        r2(n(w.spend)), r2(n(w.spendTax)), 0, 0, 0, 0, 0, 0, 0, r2(cpc(w.spendTax, 0)), ratioCell(a), ratioCell(ta),
+        unmappedLabel, "", unmappedDescription, "",
+        r2(n(w.spend)), r2(n(w.spendTax)), adOrders, r2(adSales), 0, 0, 0, 0, 0, r2(cpc(w.spendTax, adOrders)), ratioCell(a), ratioCell(ta),
       ]);
-      auditRows.push({ platform: "Amazon", window: windowName, sku: UNMAPPED_SHEET_LABEL, name: "", sellingPrice: 0, spend: w.spend, adSales: 0, totalSales: 0, acos: a, tacos: ta });
-      t.spend += n(w.spend); t.spendTax += n(w.spendTax);
+      auditRows.push({ platform, window: windowName, sku: unmappedLabel, name: "", sellingPrice: 0, spend: w.spend, adSales, totalSales: 0, acos: a, tacos: ta });
+      t.spend += n(w.spend); t.spendTax += n(w.spendTax); t.adOrders += adOrders; t.adSales += adSales;
     }
     const tot: AcosTacosTotals = {
       ...t,
-      final: t.orders - t.returns,
       cpc: cpc(t.spendTax, t.adOrders),
       acos: overallAcos(t.spend, t.adSales),
       tacos: overallTacos(t.spend, t.totalSales),
@@ -288,17 +334,17 @@ export function buildAcosTacosSheet(
     totals[key] = tot;
     totalRows.push(aoa.length);
     aoa.push([
-      PLATFORM_TOTAL_LABEL, "", "Σ of the rows above; ratios = Σ Spend ÷ Σ Ad Sales and Σ Spend ÷ Σ Total Sales", "",
+      totalLabel, "", "Σ of the rows above; ratios = Σ Spend ÷ Σ Ad Sales and Σ Spend ÷ Σ Total Sales", "",
       r2(tot.spend), r2(tot.spendTax), tot.adOrders, r2(tot.adSales), tot.orders, tot.returns, tot.final,
       r2(tot.totalSales), r2(tot.netSales), r2(tot.cpc), ratioCell(tot.acos), ratioCell(tot.tacos),
     ]);
-    auditRows.push({ platform: "Amazon", window: windowName, sku: PLATFORM_TOTAL_LABEL, name: "", sellingPrice: 0, spend: tot.spend, adSales: tot.adSales, totalSales: tot.totalSales, acos: tot.acos, tacos: tot.tacos });
+    auditRows.push({ platform, window: windowName, sku: totalLabel, name: "", sellingPrice: 0, spend: tot.spend, adSales: tot.adSales, totalSales: tot.totalSales, acos: tot.acos, tacos: tot.tacos });
   };
 
   block("w30", labels.label30, "Last 30 days");
   aoa.push(blank());
   block("w7", labels.label7, "Last 7 days");
-  return { aoa, captionRows, headerRows, dataRows, totalRows, unmappedRows, auditRows, totals };
+  return { aoa, captionRows, headerRows, dataRows, totalRows, unmappedRows, auditRows, totals, missingPrice };
 }
 
 /** True when any cell of an AOA carries a word the 9 Dec 2026 spec bans from user-facing output. */

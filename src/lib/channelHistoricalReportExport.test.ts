@@ -109,7 +109,7 @@ test("Meesho: ACOS = spend ÷ (ad orders × price); no ad orders → spend ÷ pr
   assert.equal(m2[col("Ad Sales")], 0); // price fallback never enters Ad Sales
   assert.equal(m2[col("Total Sales (gross)")], 0); // …nor Total Sales
   close(m2[col("CPC")], 70.8);
-  assert.equal(res.audit.find((a) => a.sku === "M2" && a.window === "30")?.acos.basis, "PriceFallback");
+  assert.equal(res.audit.find((a) => a.sku === "M2" && a.window === "Last 30 days")?.acos.basis, "PriceFallback");
 });
 
 test("missing price → blank ratio cell, flagged; never a fabricated number", () => {
@@ -121,7 +121,7 @@ test("missing price → blank ratio cell, flagged; never a fabricated number", (
   assert.equal(row[col("Selling Price")], "");
   assert.equal(row[col("ACOS")], "");
   assert.equal(row[col("TACOS")], "");
-  assert.deepEqual(res.missingPrice, [{ sku: "B-VD-TPE-PK5-2", window: "30" }]);
+  assert.deepEqual(res.missingPrice, [{ sku: "B-VD-TPE-PK5-2", window: "Last 30 days" }]);
 });
 
 test("Shopify (no ads): ACOS / TACOS 0.00% on rows and totals, spend 0", () => {

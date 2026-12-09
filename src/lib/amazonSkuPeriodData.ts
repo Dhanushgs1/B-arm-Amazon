@@ -12,6 +12,7 @@ import { returnsOnlyPrice, returnUnitValue, periodFigures, orderLineGross } from
 import { erpFeedLagWarning, expectedErpThrough } from "@/lib/erpFeedRules";
 import { istToday } from "@/lib/amazonOrderTimeRules";
 import { weeklyReturnsBySkuPeriod, type WeeklyReturnRow } from "@/lib/weeklyReturnsRules";
+import { medianUnitSalePriceBySku, reportPrice } from "@/lib/historicalReportRules";
 
 // Per-SKU, per-period Amazon sales figures from the app's synced MIS tables (orders, AM/FBA/
 // SellerFlex returns) — never live SellerMate. Shared by the Weekly Sales Report (two periods:
@@ -232,6 +233,15 @@ export async function loadAmazonSkuPeriodData(opts: {
   // Order ids with a cancelled line, per period (the Overall page counts the ones with no live line).
   const cancelledOrdersByPeriod = new Map<string, Set<string>>();
 
+  // Selling price for a counted line with no item-price yet (Pending), user rule 9 Dec 2026: Order Qty ×
+  // SKU Selling Price, where the price is the SAME basis the Historical report uses (historicalReportRules
+  // reportPrice): the median actual unit sale price of the SKU's counted lines, else the listing price.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const salePriceBySku = medianUnitSalePriceBySku((orderRows as any[])
+    .filter((r) => r.sku && !String(r.order_status || "").toLowerCase().startsWith("cancelled") && isStandardOrderId(r.amazon_order_id))
+    .map((r) => ({ sku: r.sku, quantity: Number(r.quantity) || 0, itemPrice: Number(r.item_price) || 0 })));
+  const sellingPriceOf = (sku: string) => reportPrice(salePriceBySku.get(sku), catalogPriceBySku.get(sku) || 0).price;
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   orderRows.forEach((r: any) => {
     if (!r.sku || !r.purchase_datetime) return;
@@ -272,7 +282,7 @@ export async function loadAmazonSkuPeriodData(opts: {
     // its units but no sales — the listing price used to be substituted, overstating gross sales.
     // A PENDING line at ₹0 is not priced yet (Amazon prices an order once it is confirmed), so it keeps
     // the listing-price estimate until a newer upload brings the real price.
-    s.totalSales += orderLineGross({ itemPrice: Number(r.item_price) || 0, quantity: qty, orderStatus: String(r.order_status || ""), listingPrice: catalogPriceBySku.get(r.sku) || 0 });
+    s.totalSales += orderLineGross({ itemPrice: Number(r.item_price) || 0, quantity: qty, orderStatus: String(r.order_status || ""), listingPrice: sellingPriceOf(r.sku) });
     if (r.amazon_order_id) countOrder(r.sku, pd.label, String(r.amazon_order_id));
   });
 

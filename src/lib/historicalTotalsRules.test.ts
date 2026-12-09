@@ -40,11 +40,13 @@ test("Ad Sales total = actual + derived (ad orders × price) per campaign row", 
   assert.equal(t.adRevenue, 2200);
 });
 
-test("Net Sales = gross − returned units × price; gross is unchanged", () => {
+test("Net Sales = gross − returned units × price (Price = gross ÷ orders, as the Weekly report); gross is unchanged", () => {
   const t = computeGrandTotals(pairs, skus);
   assert.equal(t.totalRevenue, 6000);
-  assert.equal(t.netRevenue, 6000 - 2 * 200);
-  assert.equal(netSalesValue(1000, 3, 0), 1000); // no price → no deduction (no invented value)
+  assert.equal(t.netRevenue, 6000 - 2 * (5000 / 10)); // SKU A: gross 5000 over 10 orders → 500 a unit
+  assert.equal(netSalesValue(1000, 3, 0), 1000); // no orders, no price → no deduction (no invented value)
+  assert.equal(netSalesValue(0, 2, 250, 0), -500); // returns with no orders in the window → selling price
+  assert.equal(netSalesValue(1200, 1, 999, 4), 900); // orders present → gross ÷ orders, not the selling price
 });
 
 test("Final is Orders minus Returns, unclamped", () => {
@@ -215,4 +217,19 @@ test("export source: the old 'TACOS' sheet name is gone; ACOS & TACOS and the au
   assert.ok(SRC.includes("book_append_sheet(wb, wsAt, ACOS_TACOS_SHEET_NAME)"));
   assert.ok(SRC.includes("book_append_sheet(wb, wsAudit, AUDIT_SHEET_NAME)"));
   assert.ok(!SRC.includes("cpcPerNetOrder"));
+});
+
+test("Flipkart / Meesho floor (seller rule): Final = max(0, Orders − Returns), Net = price × that; Amazon unclamped", () => {
+  const w = (orders: number, returns: number, totalSales: number): AcosTacosWindow => ({ spend: 0, spendTax: 0, adOrders: 0, actualAdSales: 0, derivedAdSales: 0, orders, returns, totalSales });
+  const skus: AcosTacosSkuInput[] = [
+    { sku: "R", asin: "", name: "returns only", price: 670, w30: w(0, 1, 0), w7: w(0, 1, 0) },
+    { sku: "S", asin: "", name: "sold", price: 100, w30: w(3, 1, 300), w7: w(3, 1, 300) },
+  ];
+  const fk = buildAcosTacosSheet(skus, null, { label30: "30", label7: "7" }, { platform: "Flipkart", floorFinalAtZero: true });
+  assert.equal(fk.totals.w30.final, 2);       // 0 + 2, not 2 − 1
+  assert.equal(fk.totals.w30.netSales, 200);  // R adds 0, S 300 − 100
+  assert.equal(fk.totals.w30.returns, 2);     // returns column still shows every return
+  const am = buildAcosTacosSheet(skus, null, { label30: "30", label7: "7" });
+  assert.equal(am.totals.w30.final, 1);
+  assert.equal(am.totals.w30.netSales, 200 - 670);
 });
