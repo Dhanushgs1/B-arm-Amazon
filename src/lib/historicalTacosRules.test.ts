@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cpcFormula, cpcPerNetOrder, hasWindowActivity, NOT_APPLICABLE, skuTacos, tacosSheetRowIncluded } from "./historicalTacosRules.ts";
+import { cpcFormula, cpcPerAdOrder, hasWindowActivity, skuTacos, tacosSheetRowIncluded } from "./historicalTacosRules.ts";
 import { ratioCell } from "./acosTacosRules.ts";
 
 const w = (spendTax: number, orderUnits: number, returns: number) => ({ spendTax, orderUnits, returns });
@@ -34,35 +34,20 @@ test("hasWindowActivity is true for any one of spend, orders or returns", () => 
   assert.equal(hasWindowActivity(w(0, 0, 0)), false);
 });
 
-// ── CPC (display) ─────────────────────────────────────────────────────────
+// ── CPC (approved B-ARM rule) ───────────────────────────────────────────────
 
-test("spend with zero or negative net orders: CPC is N/A, never zero", () => {
-  assert.equal(cpcPerNetOrder(1143.99, 0), NOT_APPLICABLE);
-  assert.equal(cpcPerNetOrder(500, -2), NOT_APPLICABLE);
-  assert.equal(cpcPerNetOrder(300, 3), 100);
+test("CPC = spend incl GST ÷ ad orders; spend incl GST when ad orders is 0 — never N/A", () => {
+  assert.equal(cpcPerAdOrder(1143.99, 0), 1143.99);
+  assert.equal(cpcPerAdOrder(300, 3), 100);
+  assert.equal(cpcFormula("C5", "F5"), "IF(F5>0,C5/F5,C5)");
 });
 
-test("CPC formula returns N/A when Final orders is zero or negative", () => {
-  assert.equal(cpcFormula("C5", "F5"), 'IF(F5>0,C5/F5,"N/A")');
-});
+// ── TACOS ──────────────────────────────────────────────────────────────────
 
-// ── TACOS = pre-tax spend ÷ actual total sales ─────────────────────────────
-
-test("actual TACOS from real revenue", () => {
-  assert.deepEqual(skuTacos(250, 1000), { value: 0.25, basis: "Actual" });
+test("TACOS: actual revenue, else qty × price, else price; never N/A", () => {
   assert.equal(ratioCell(skuTacos(250, 1000)), 0.25);
-});
-
-test("zero orders (no revenue): TACOS is N/A, never zero and never Spend ÷ 1", () => {
-  assert.deepEqual(skuTacos(1143.99, 0), { value: null, basis: "N/A" });
-  assert.equal(ratioCell(skuTacos(1143.99, 0)), "N/A");
-});
-
-test("no spend with revenue: TACOS is a real 0%", () => {
-  assert.deepEqual(skuTacos(0, 4000), { value: 0, basis: "Actual" });
-});
-
-test("TACOS does not depend on price (zero-price SKU with sales still has a TACOS)", () => {
-  // The old rule was (Spend+Tax ÷ Final) ÷ Price, N/A at price 0. Revenue-based TACOS needs no price.
-  assert.deepEqual(skuTacos(300, 1500), { value: 0.2, basis: "Actual" });
+  assert.equal(skuTacos(100, 0, 2, 250).value, 0.2);
+  assert.equal(skuTacos(100, 0, 0, 400).value, 0.25);
+  assert.equal(ratioCell(skuTacos(100, 0, 0, 0)), "");
+  assert.equal(skuTacos(0, 0).value, 0);
 });

@@ -17,17 +17,16 @@ const am = (sku: string, qty: number, orderId = `A-${sku}-${qty}`): Line => ({ o
 const fba = (sku: string, qty: number, orderId = `F-${sku}-${qty}`): Line => ({ orderId, sku, qty });
 const sf = (sku: string, qty: number, orderId = `S-${sku}-${qty}`): Line => ({ orderId, sku, qty });
 
-test("AM-present SKU counts AM returns only, ignoring its FBA and SellerFlex returns", () => {
-  // B-INSEM-KIT-style case: AM 23 units, FBA 14 and SellerFlex 9 on the same SKU. Only the AM 23 counts.
+test("all channels: a SKU with AM, FBA and SellerFlex returns on different orders counts all of them", () => {
+  // All-channel rule (9 Dec 2026): AM 23 + FBA 14 + SellerFlex 9 on different orders = 46.
   const r = sellerReturnsBySku({
     am: [am("X", 10, "a1"), am("X", 13, "a2")],
     fba: [fba("X", 14, "f1")],
     sf: [sf("X", 9, "s1")],
     orderedByLine: NONE,
   });
-  assert.equal(r.bySku.get("X"), 23);
+  assert.equal(r.bySku.get("X"), 46);
   assert.ok(r.amSkus.has("X"));
-  assert.ok(!r.fallbackSkus.has("X"));
 });
 
 test("AM-absent SKU counts FBA plus SellerFlex returns", () => {
@@ -42,14 +41,14 @@ test("AM-absent SKU counts FBA plus SellerFlex returns", () => {
   assert.ok(!r.amSkus.has("Y"));
 });
 
-test("the AM rule is decided per SKU: one SKU's AM does not suppress another SKU's FBA/SellerFlex", () => {
+test("B-IR-LP-200-1 case (2–8 Dec): 1 AM + 2 FBA returns on 3 different orders = 3, not 1", () => {
   const r = sellerReturnsBySku({
     am: [am("A", 2)],
     fba: [fba("A", 5), fba("B", 3)],
     sf: [sf("B", 1)],
     orderedByLine: NONE,
   });
-  assert.equal(r.bySku.get("A"), 2, "A has AM, so its FBA 5 is ignored");
+  assert.equal(r.bySku.get("A"), 7, "A: AM 2 + FBA 5 on different orders");
   assert.equal(r.bySku.get("B"), 4, "B has no AM, so FBA 3 + SellerFlex 1 count");
 });
 
@@ -65,8 +64,9 @@ test("SellerFlex duplicates on (order, shipment, mSKU) count once", () => {
   assert.equal(r.bySku.get("Z"), 2);
 });
 
-test("a SellerFlex line on an AM-present SKU is not counted", () => {
-  const r = sellerReturnsBySku({ am: [am("C", 1)], fba: [], sf: [sf("C", 5)], orderedByLine: NONE });
+test("the same returned unit reported by AM and FBA on the same order line counts once (cap merges sources)", () => {
+  const ordered = new Map([["O7|C", 1]]);
+  const r = sellerReturnsBySku({ am: [am("C", 1, "O7")], fba: [fba("C", 1, "O7")], sf: [], orderedByLine: ordered });
   assert.equal(r.bySku.get("C"), 1);
 });
 
@@ -79,7 +79,7 @@ test("the ordered-quantity cap still applies to the counted lines", () => {
 });
 
 test("Final is Orders minus Returns, subtracted once, with SellerFlex inside Returns only", () => {
-  // SKU E: 10 orders, AM 2 (SellerFlex 5 is ignored because AM exists). SKU F: 4 orders, no AM, FBA 1 + SellerFlex 1.
+  // SKU E: 10 orders, AM 2 + SellerFlex 5 = 7. SKU F: 4 orders, FBA 1 + SellerFlex 1.
   const r = sellerReturnsBySku({
     am: [am("E", 2)],
     fba: [fba("F", 1)],
@@ -93,6 +93,6 @@ test("Final is Orders minus Returns, subtracted once, with SellerFlex inside Ret
       { sku: "F", totalUnits: 0, orderUnits: 4, returns: r.bySku.get("F") || 0, totalRevenue: 0 },
     ],
   );
-  assert.equal(totals.returns, 4, "E 2 (AM) + F 2 (FBA 1 + SellerFlex 1)");
-  assert.equal(totals.final, 14 - 4, "Final = Orders − Returns once");
+  assert.equal(totals.returns, 9, "E 7 (AM 2 + SF 5) + F 2 (FBA 1 + SellerFlex 1)");
+  assert.equal(totals.final, 14 - 9, "Final = Orders − Returns once");
 });

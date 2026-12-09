@@ -443,10 +443,13 @@ async function fetchMisDateFiltered<T extends Record<string, any>>(
   return applyMemoryFilter(rows.map(mapRow), apply);
 }
 
-export async function fetchMisAmazonOrders(apply: ApplyFn): Promise<ReturnType<typeof mapMisAmazonOrderRow>[]> {
+export async function fetchMisAmazonOrders(apply: ApplyFn, opts: { erpOnly?: boolean } = {}): Promise<ReturnType<typeof mapMisAmazonOrderRow>[]> {
   // purchase-date is IST wall-clock, purchase_datetime (what callers filter
   // on) is UTC — up to a day apart, hence the 1-day margin.
   const rows = await fetchMisDateFiltered("amazon_orders", "purchase-date", "purchase_datetime", 1, apply, mapMisAmazonOrderRow);
+  // erpOnly (user rule, 9 Dec 2026): the Weekly and Historical reports read the ERP feed ONLY — never
+  // mixed with the daily upload, never filled. They warn when the range runs past the ERP data instead.
+  if (opts.erpOnly) return rows;
   // Orders the ERP feed is missing (whole days, e.g. 27–29 Nov 2026, or single orders) are taken from
   // the seller's verified daily "AM ord" upload — never an order amazon_orders already has, and the
   // copy stops counting once the feed receives the order (fillMissingMisDays in

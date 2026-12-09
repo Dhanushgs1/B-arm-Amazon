@@ -68,8 +68,16 @@ export interface MeeshoOrderRow {
 }
 
 /** Every Meesho order in meesho_barm_ord + barm_daily_ms_barm_orders, one row per Sub Order No (latest load wins). */
-export function fetchMeeshoOrderRows(): Promise<MeeshoOrderRow[]> {
+export function fetchMeeshoOrderRows(opts: { erpOnly?: boolean } = {}): Promise<MeeshoOrderRow[]> {
+  // erpOnly (user rule, 9 Dec 2026): Weekly + Historical read meesho_barm_ord ONLY, never merged with the
+  // daily upload. Daily Ad Spend / Overview keep the merged history (their existing source).
+  if (opts.erpOnly) return sharedFetch(`${MEESHO_ORDERS_TABLE}#erp`, loadMeeshoErpOrderRows);
   return sharedFetch(MEESHO_ORDERS_TABLE, loadMeeshoOrderRows);
+}
+
+async function loadMeeshoErpOrderRows(): Promise<MeeshoOrderRow[]> {
+  const raw = await fetchAllRows(MEESHO_ORDERS_TABLE, (q) => q);
+  return mergeMeeshoSubOrders(raw.map(fromMeeshoBarmOrd)).rows;
 }
 
 async function loadMeeshoOrderRows(): Promise<MeeshoOrderRow[]> {
