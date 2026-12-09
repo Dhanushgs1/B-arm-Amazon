@@ -62,7 +62,7 @@ function SplitBars({ rows, limit }: { rows: MeeshoSplitRow[]; limit?: number }) 
 export function MeeshoBreakdowns() {
   const { startDate, endDate } = useDashboard();
   const [search, setSearch] = useState("");
-  const { data: rows, isLoading, error } = useQuery({ queryKey: ["meesho-order-rows"], queryFn: fetchMeeshoOrderRows });
+  const { data: rows, isLoading, error } = useQuery({ queryKey: ["meesho-order-rows"], queryFn: () => fetchMeeshoOrderRows() });
 
   if (isLoading || (!rows && !error)) {
     return (
