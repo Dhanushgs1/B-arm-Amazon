@@ -77,6 +77,8 @@ export async function loadAmazonSkuPeriodData(opts: {
   /** @deprecated No effect: every report now gets the daily-upload fill per order, inside
    *  fetchMisAmazonOrders (misAdapters.ts). Kept so existing callers still compile. */
   fillFromDailyUpload?: boolean;
+  /** Weekly / Historical (user rule 9 Dec 2026): ERP amazon_orders ONLY, never filled from the daily upload. */
+  erpOnly?: boolean;
 }) {
   const { periods, includeAds = true, includeStock = true } = opts;
   if (periods.length === 0) throw new Error("loadAmazonSkuPeriodData: no periods");
@@ -106,7 +108,7 @@ export async function loadAmazonSkuPeriodData(opts: {
   // Fetch every relevant row once across the whole span of the periods, split by date in memory
   // below — same "fetch once, filter per window" approach historicalAnalysisReportExport.ts uses for its 30/7-day windows.
   const [orderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, campaignAdRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
-    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", ordersWindow.gte).lt("purchase_datetime", ordersWindow.lt)),
+    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", ordersWindow.gte).lt("purchase_datetime", ordersWindow.lt), { erpOnly: !!opts.erpOnly }),
     fetchMisAmazonReturns((q) => q.gte("return_request_date", rangeStart).lte("return_request_date", rangeEnd)),
     fetchMisFbaReturns((q) =>
       q.gte("return_date", fbaReturnsWindow.gte).lt("return_date", fbaReturnsWindow.lt)
