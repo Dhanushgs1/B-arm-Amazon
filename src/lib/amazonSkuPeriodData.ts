@@ -287,7 +287,7 @@ export async function loadAmazonSkuPeriodData(opts: {
   });
 
   // ── Ad spend/clicks per SKU per period (Sponsored Products) ──
-  const adsBySkuPeriod = new Map<string, { spend: number; adSales: number; clicks: number; impressions: number }>();
+  const adsBySkuPeriod = new Map<string, { spend: number; adSales: number; adOrders: number; clicks: number; impressions: number }>();
   // Plain sum of every SP-card row's raw spend (no orphan-campaign divisor). Rows the daily combined
   // upload wrote (incl. its per-SKU Brand/Display split) are left out — that upload feeds the 7-Day
   // Ad Spend Report alone (amazonAdSourceRules.ts, 27 Oct 2026).
@@ -298,9 +298,11 @@ export async function loadAmazonSkuPeriodData(opts: {
     const pd = periodForDate(String(r.report_date).slice(0, 10));
     if (!pd) return;
     const key = `${sku}|${pd.label}`;
-    const cur = adsBySkuPeriod.get(key) || { spend: 0, adSales: 0, clicks: 0, impressions: 0 };
+    const cur = adsBySkuPeriod.get(key) || { spend: 0, adSales: 0, adOrders: 0, clicks: 0, impressions: 0 };
     cur.spend += Number(r.spend) || 0;
     cur.adSales += Number(r.sales_7d) || 0;
+    // Ad orders = SP units_7d (the Historical rule: Brand/Display carry no SKU-level units).
+    cur.adOrders += Number(r.units_7d) || 0;
     cur.clicks += Number(r.clicks) || 0;
     cur.impressions += Number(r.impressions) || 0;
     adsBySkuPeriod.set(key, cur);
@@ -319,11 +321,40 @@ export async function loadAmazonSkuPeriodData(opts: {
     const pd = periodForDate(a.report_date);
     if (!pd) return;
     const key = `${a.sku}|${pd.label}`;
-    const cur = adsBySkuPeriod.get(key) || { spend: 0, adSales: 0, clicks: 0, impressions: 0 };
+    const cur = adsBySkuPeriod.get(key) || { spend: 0, adSales: 0, adOrders: 0, clicks: 0, impressions: 0 };
     cur.spend += a.spend;
     adsBySkuPeriod.set(key, cur);
   });
-  const adsOf = (sku: string, label: string) => adsBySkuPeriod.get(`${sku}|${label}`);
+  // Brand/Display ad SALES per SKU (weekly SKU Ad Sales): each campaign-day sales figure (SB `sales`,
+  // SD `sales_14d`, else `sales`) is split over the mapped SKUs with the SAME weights as its spend, the
+  // Historical 7/30 rule (9 Dec 2026). Campaign-days the SP rows already split are skipped, so no sale is
+  // counted twice; an unmapped campaign's sales reach no SKU (no mapping to carry them).
+  const campaignWeights = new Map<string, { sku: string; weight: number }[]>();
+  for (const m of campaignAdRows.map) {
+    const c = String(m.campaign_name ?? "");
+    const sku = String(m.sku ?? "").trim();
+    if (!c || !sku) continue;
+    const w = Number(m.weight);
+    const list = campaignWeights.get(c) || [];
+    list.push({ sku, weight: Number.isFinite(w) && w > 0 ? w : 1 });
+    campaignWeights.set(c, list);
+  }
+  for (const r of campaignAdRows.rows.filter((r) => !isSplitCoveredCampaignRow(r, splitDays))) {
+    const sales = Number(r.sales_14d ?? r.sales) || 0;
+    const pd = periodForDate(String(r.report_date ?? "").slice(0, 10));
+    const list = campaignWeights.get(String(r.campaign_name ?? ""));
+    const total = list ? list.reduce((t, e) => t + e.weight, 0) : 0;
+    if (sales <= 0 || !pd || !list || total <= 0) continue;
+    for (const e of list) {
+      const key = `${e.sku}|${pd.label}`;
+      const cur = adsBySkuPeriod.get(key) || { spend: 0, adSales: 0, adOrders: 0, clicks: 0, impressions: 0 };
+      cur.adSales += (sales * e.weight) / total;
+      adsBySkuPeriod.set(key, cur);
+    }
+  }
+  // adOrders is optional in the shared shape: Meesho's per-SKU ads carry no ad-order count.
+  const adsOf = (sku: string, label: string): { spend: number; adSales: number; adOrders?: number; clicks: number; impressions: number } | undefined =>
+    adsBySkuPeriod.get(`${sku}|${label}`);
   const hasAdData = adRows.length > 0 || campaignAllocations.length > 0;
   // Return rows name the product too — a SKU with returns but no orders in the window otherwise
   // showed as its raw SKU and could be filed under "Other", which the report hides (amazonReturnRules.ts).

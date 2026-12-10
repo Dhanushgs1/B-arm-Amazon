@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "https://deno.land/std@0.224.0/testing/asserts.ts";
+import { assert, assertAlmostEquals, assertEquals } from "https://deno.land/std@0.224.0/testing/asserts.ts";
 
 // The report module builds its Supabase client when it loads, which needs a URL and key. These tests only
 // call pure functions, so give it fake values (never a real project) when none are set, then load it.
@@ -22,16 +22,18 @@ Deno.test("computeCpc = Spend with GST ÷ AD orders; Spend with GST when there a
 
 Deno.test("windowAcos: actual ad revenue, else ad orders × price, else Spend ÷ price; no spend 0%; no price → uncomputable", () => {
   // Amazon: the AM-ads rows' own spend ÷ their sales
-  assertEquals(windowAcos({ spend: 300, units: 3, adAttributedSpend: 250, adAttributedSales: 1000, adOrders: 2 }, 500).value, 0.25);
+  assertAlmostEquals(windowAcos({ spend: 300, units: 3, adAttributedSpend: 250, adAttributedSales: 1000, adOrders: 2 }, 500).value!, 0.295); // 250 x 1.18 / 1000
   assertEquals(windowAcos({ spend: 300, units: 3, adAttributedSpend: 250, adAttributedSales: 1000, adOrders: 2 }, 500).basis, "Actual");
   // Flipkart ads export revenue
-  assertEquals(windowAcos({ spend: 100, units: 1, adSales: 400 }, 0).value, 0.25);
+  assertAlmostEquals(windowAcos({ spend: 100, units: 1, adSales: 400 }, 0).value!, 0.295); // 100 x 1.18 / 400
   // Meesho: ad orders × price
   const ms = windowAcos({ spend: 100, units: 0, adOrders: 2 }, 250);
-  assertEquals([ms.value, ms.basis], [0.2, "AdOrdersXPrice"]);
+  assertAlmostEquals(ms.value!, 0.236); // 100 x 1.18 / (2 x 250)
+  assertEquals(ms.basis, "AdOrdersXPrice");
   // spend, no ad orders: Spend ÷ price
   const fb = windowAcos({ spend: 100, units: 0, adOrders: 0 }, 400);
-  assertEquals([fb.value, fb.basis], [0.25, "PriceFallback"]);
+  assertAlmostEquals(fb.value!, 0.295); // 100 x 1.18 / 400
+  assertEquals(fb.basis, "PriceFallback");
   // no spend: 0%
   assertEquals(windowAcos({ spend: 0, units: 5 }, 0).value, 0);
   // spend, no sales, no price: no value (blank cell) — never Spend ÷ 1
@@ -40,15 +42,17 @@ Deno.test("windowAcos: actual ad revenue, else ad orders × price, else Spend ÷
 });
 
 Deno.test("windowTacos: total sales, else order qty × price, else Spend ÷ price; Meesho ad view keeps every order in totalSales", () => {
-  assertEquals(windowTacos({ spend: 100, units: 2, revenue: 1000 }, 300).value, 0.1);
+  assertAlmostEquals(windowTacos({ spend: 100, units: 2, revenue: 1000 }, 300).value!, 0.118); // 100 x 1.18 / 1000
   const qty = windowTacos({ spend: 100, units: 2, revenue: 0 }, 250);
-  assertEquals([qty.value, qty.basis], [0.2, "QtyXPrice"]);
+  assertAlmostEquals(qty.value!, 0.236); // 100 x 1.18 / (2 x 250)
+  assertEquals(qty.basis, "QtyXPrice");
   const fb = windowTacos({ spend: 100, units: 0, revenue: 0 }, 500);
-  assertEquals([fb.value, fb.basis], [0.2, "PriceFallback"]);
+  assertAlmostEquals(fb.value!, 0.236); // 100 x 1.18 / 500
+  assertEquals(fb.basis, "PriceFallback");
   assertEquals(windowTacos({ spend: 0, units: 0, revenue: 0 }, 0).value, 0);
   assertEquals(windowTacos({ spend: 100, units: 0, revenue: 0 }, 0).value, null);
   // Meesho ad view: units = ad orders, totalSales = every order's revenue
-  assertEquals(windowTacos({ spend: 100, units: 3, revenue: 750, totalSales: 2000, adOrders: 3 }, 250).value, 0.05);
+  assertAlmostEquals(windowTacos({ spend: 100, units: 3, revenue: 750, totalSales: 2000, adOrders: 3 }, 250).value!, 0.059); // 100 x 1.18 / 2000
 });
 
 Deno.test("computeAcos / acosCell / acosSortRank: missing price with spend sorts worst and stores null; no spend is 0", () => {
@@ -59,7 +63,7 @@ Deno.test("computeAcos / acosCell / acosSortRank: missing price with spend sorts
   assertEquals(acosCell({ spend: 0, units: 0 }, 0), 0);
   const known = { spend: 100, units: 1, adSales: 400 };
   assert(acosSortRank(miss, 0) > acosSortRank(known, 0), "missing-price spend ranks worst");
-  assertEquals(actionSheetAcos(known, 0), 0.25);
+  assertAlmostEquals(actionSheetAcos(known, 0), 0.295); // 100 x 1.18 / 400
 });
 
 Deno.test("meeshoRawSheetRows keeps each order's raw row and falls back to the flat fields when raw is empty (8 Dec: sheet read 'no data' while the leaderboard had 140 units)", () => {
@@ -86,7 +90,7 @@ Deno.test("computeAcos prefers Amazon's own ad-attributed spend/sales when on fi
   // that ACOS match the raw export number-for-number.
   assertEquals(
     computeAcos({ spend: 999, units: 999, adAttributedSpend: 516.18, adAttributedSales: 379.04, adOrders: 30 }, 999),
-    516.18 / 379.04
+    (516.18 * 1.18) / 379.04
   );
   // units: 0 here means real Orders is 0 -- since the seller's later, confirmed instruction (see the
   // dedicated override test group below) makes that ALWAYS win over Amazon's own adAttributedSpend/
@@ -103,7 +107,7 @@ Deno.test("computeAcos prefers Amazon's own ad-attributed spend/sales when on fi
   // longer the old Spend(no tax)/Total Sales proxy this test originally pinned before this feature
   // existed. The realistic version of "no Sponsored Products row at all" (SB/SD-only Amazon spend)
   // is adOrders undefined/0, which is covered by the last-resort CPC/Price test group instead.
-  assertEquals(computeAcos({ spend: 100, units: 10, adOrders: 4 }, 20), 100 / 80);
+  assertAlmostEquals(computeAcos({ spend: 100, units: 10, adOrders: 4 }, 20), (100 * 1.18) / 80); // GST-inclusive spend
 });
 
 Deno.test("computeAcos: real Orders = 0 and Spend = 0 -> ACOS = 0%, not the blank sentinel", () => {
@@ -261,7 +265,7 @@ Deno.test("groupProductsByName's DAY ad-attributed merge sums every variant's sp
   // longer dropped from the ACOS pair) — Sales sums too, so a zero-sale variant contributes 0.
   assertEquals(rows[0].day.adAttributedSpend, 195.19 + 38.77);
   assertEquals(rows[0].day.adAttributedSales, 189.52);
-  assertEquals(computeAcos(rows[0].day, rows[0].price), (195.19 + 38.77) / 189.52);
+  assertAlmostEquals(computeAcos(rows[0].day, rows[0].price), ((195.19 + 38.77) * 1.18) / 189.52); // GST-inclusive spend
   assertEquals(rows[0].day.spend, 195.19 + 38.77);
   // RANGE: unchanged, always summed this same way.
   assertEquals(rows[0].range.adAttributedSpend, 1150.58 + 220.0);

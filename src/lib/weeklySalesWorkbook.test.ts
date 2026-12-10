@@ -58,3 +58,26 @@ test("weekly workbook without ad data: ACOS / TACOS 0.00% (Shopify-style)", () =
   assert.equal(built.kpis.now.tacos.value, 0);
   assert.equal(built.kpis.now.spend, 0);
 });
+
+test("weekly SKU Ad Sales sheet: per SKU ad sales, GST-inclusive spend, CPC / ACOS / TACOS from the shared rule; blank when no ad sales", () => {
+  const adsMap: Record<string, { spend: number; adSales: number; adOrders: number }> = {
+    [`A1|${L}`]: { spend: 100, adSales: 400, adOrders: 2 },
+    [`A1|${T}`]: { spend: 120, adSales: 0, adOrders: 0 },
+  };
+  const amazonData = { ...data, hasAdData: true, adsOf: (sku: string, label: string) => adsMap[`${sku}|${label}`] };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const built = renderWeeklySalesWorkbook({ thisWeek, lastWeek, periods, data: amazonData as any, channel: { ...channel, name: "Amazon" }, adTotals: { [L]: { spend: 100, adSales: 400, adOrders: 2 }, [T]: { spend: 120, adSales: 0, adOrders: 0 } } });
+  const ws = built.wb.Sheets["SKU Ad Sales"] as Record<string, { v?: unknown }>;
+  assert.ok(ws, "SKU Ad Sales sheet exists");
+  // Last-week block starts at column D (index 3): Price D, Gross E, Net F, Spend G, Spend with GST H, Ad Orders I, Ad Sales J, CPC K, ACOS L, TACOS M.
+  assert.equal(ws["G3"].v, 100);
+  assert.equal(ws["H3"].v, 118); // 100 x 1.18
+  assert.equal(ws["I3"].v, 2);
+  assert.equal(ws["J3"].v, 400);
+  assert.equal(ws["K3"].v, 59); // 118 / 2 ad orders
+  assert.equal(ws["L3"].v, 0.295); // 118 / 400
+  assert.equal(ws["J4"].v, 400); // TOTAL row sums the SKU ad sales
+  // This-week block: spend but no ad sales → ACOS is blank, never a price estimate.
+  assert.equal(typeof ws["V3"]?.v === "number", false);
+  assert.doesNotMatch(allText(built.wb as never), /Est\.|Estimated/);
+});

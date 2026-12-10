@@ -17,7 +17,7 @@ import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/product
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, fetchMasterSkuidAmazonCatalog, fetchMasterSkuidsByName, gstMultiplierFromTax, DEFAULT_GST_MULTIPLIER } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 import { SITE_URL } from "@/lib/siteUrl";
-import { acos as acosRule, tacos as tacosRule, overallAcos as overallAcosRule, overallTacos as overallTacosRule, cpc as cpcRule, ratioCell, ratioJson, auditAoa, missingPriceRows, AUDIT_SHEET_NAME, BLANK, type AuditRow, type Ratio, type RatioBasis, type RatioJson } from "@/lib/acosTacosRules";
+import { acos as acosRule, tacos as tacosRule, overallAcos as overallAcosRule, overallTacos as overallTacosRule, cpc as cpcRule, ratioCell, ratioJson, auditAoa, missingPriceRows, AUDIT_SHEET_NAME, BLANK, type AuditRow, type Ratio, type RatioBasis, type RatioJson, basisLabel } from "@/lib/acosTacosRules";
 
 // ── Ad Spend Report ──────────────────────────────────────────────────────────
 // Cross-marketplace (Amazon + Flipkart + Meesho) ad-spend snapshot: which
@@ -3575,7 +3575,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   // Flipkart's ads-export "Total Revenue"/direct+indirect Units Sold; Meesho's ad report's own
   // "Orders by ad" count, and that count x Price for Ad Sales (Meesho's ad export has no ₹ sales
   // figure directly).
-  const SKU_WISE_METRIC_NAMES = ["Spend (without tax)", "Spend (with tax)", "Orders", "Total Sales", "CPC", "ACOS", "TACOS", "Total Ad Sales", "Total Ad Orders"];
+  const SKU_WISE_METRIC_NAMES = ["Spend (without tax)", "Spend (with tax)", "Orders", "Total Sales", "CPC", "ACOS", "TACOS", "Total Ad Sales", "Total Ad Orders", "ACOS denominator (Ad Sales used)", "ACOS basis", "TACOS denominator (Total Sales used)", "TACOS basis"];
   const SKU_WISE_COLS = 3 + SKU_WISE_METRIC_NAMES.length * 2;
   const skuWiseRows: (string | number | null | RatioSheetCell)[][] = [];
   adPlatforms.forEach(({ platform, products, revenueRangeBySku }) => {
@@ -3602,10 +3602,16 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
           : round2((p.range.adOrders || 0) * p.price);
         const dayAdOrders = platform === "Amazon" ? (p.day.adOrders !== undefined ? p.day.adOrders : null) : p.day.adOrders || 0;
         const rangeAdOrders = platform === "Amazon" ? (p.range.adOrders !== undefined ? p.range.adOrders : null) : p.range.adOrders || 0;
+        // Denominator and basis: the exact sales each ratio divided by (windowAcos / windowTacos), so a
+        // derived or fallback denominator is shown with its own basis, not hidden behind the ratio.
+        const denomCells = (w: WindowAgg) => {
+          const ac = windowAcos(w, p.price), tc = windowTacos(w, p.price);
+          return [round2(ac.denominator ?? 0), basisLabel(ac.basis), round2(tc.denominator ?? 0), basisLabel(tc.basis)];
+        };
         skuWiseRows.push([
           p.sku, platform, priceCell(p.price),
-          round2(p.day.spend), round2(spendTax(p.day)), p.day.units, round2(dayTotalSales), round2(computeCpc(p.day)), acosText(p.day, p.price), tacosText(p.day, p.price), dayAdSales, dayAdOrders,
-          round2(p.range.spend), round2(spendTax(p.range)), p.range.units, round2(rangeTotalSales), round2(computeCpc(p.range)), acosText(p.range, p.price), tacosText(p.range, p.price), rangeAdSales, rangeAdOrders,
+          round2(p.day.spend), round2(spendTax(p.day)), p.day.units, round2(dayTotalSales), round2(computeCpc(p.day)), acosText(p.day, p.price), tacosText(p.day, p.price), dayAdSales, dayAdOrders, ...denomCells(p.day),
+          round2(p.range.spend), round2(spendTax(p.range)), p.range.units, round2(rangeTotalSales), round2(computeCpc(p.range)), acosText(p.range, p.price), tacosText(p.range, p.price), rangeAdSales, rangeAdOrders, ...denomCells(p.range),
         ]);
       });
   });

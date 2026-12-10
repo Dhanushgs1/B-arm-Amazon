@@ -6,6 +6,7 @@ import { fetchAllRows } from "@/lib/historicalAnalysisReportExport";
 import { spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
 import { amazonAdRowsForReports } from "@/lib/amazonAdSourceRules";
 import { weekAdKpis, weeklyKpis, weekSalesTotals, weeklyKpiSheetRows, type WeeklyKpiPair } from "@/lib/weeklyEmailKpis";
+import { spendWithTax, cpc as cpcRule, overallAcos, overallTacos, ratioCell } from "@/lib/acosTacosRules";
 
 // SKU-wise Weekly Sales Report, built for the Weekly Report email attachment (and the weekly
 // download). Fixed to exactly two periods (last week / this week — the same windows the email
@@ -1340,6 +1341,80 @@ export function renderWeeklySalesWorkbook(opts: {
   }
 
   XLSX.utils.book_append_sheet(wb, ws, `${channel.name} Sales`);
+
+  // ── SKU Ad Sales (Amazon, when ad data is on file): per SKU and period the gross and net sales, ad spend
+  // without and with GST, ad orders, ad sales, CPC, ACOS and TACOS. Every ratio comes from the shared rule
+  // (acosTacosRules.ts): ACOS = Spend with GST ÷ Ad Sales, TACOS = Spend with GST ÷ Gross Sales, CPC = Spend
+  // with GST ÷ Ad Orders. A missing denominator stays blank; nothing falls back to a price estimate.
+  if (channel.name === "Amazon" && opts.adTotals && hasAdData) {
+    const SKU_AD_PER_PERIOD = ["Price", "Gross Sales", "Net Sales", "Ad Spend (without GST)", "Ad Spend (with GST)", "Ad Orders", "Ad Sales", "CPC", "ACOS", "TACOS"];
+    const perPeriod = SKU_AD_PER_PERIOD.length;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const skuAdAoa: any[][] = [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const skuHeader1: any[] = ["Product", "SKU", "Category"];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const skuHeader2: any[] = ["", "", ""];
+    periods.forEach((pd) => { skuHeader1.push(pd.label, ...Array(perPeriod - 1).fill("")); skuHeader2.push(...SKU_AD_PER_PERIOD); });
+    skuAdAoa.push(skuHeader1, skuHeader2);
+    const sum = Array.from({ length: periods.length }, () => ({ gross: 0, net: 0, spend: 0, adOrders: 0, adSales: 0 }));
+    rowsByCategory.forEach((p) => {
+      const cat = catBySku.get(p.sku) || "Other";
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const rowData: any[] = [p.name, p.sku, cat];
+      periods.forEach((pd, i) => {
+        const stat = p.periods[pd.label];
+        const ad = adsOf(p.sku, pd.label) as { spend?: number; adOrders?: number; adSales?: number } | undefined;
+        const spend = ad?.spend || 0;
+        const adOrders = ad?.adOrders || 0;
+        const adSales = ad?.adSales || 0;
+        const gross = grossOfStat(stat);
+        const net = stat?.totalSales || 0;
+        const price = stat?.price || 0;
+        rowData.push(
+          price > 0 ? Math.round(price * 100) / 100 : "",
+          Math.round(gross * 100) / 100,
+          Math.round(net * 100) / 100,
+          Math.round(spend * 100) / 100,
+          Math.round(spendWithTax(spend) * 100) / 100,
+          adOrders,
+          Math.round(adSales * 100) / 100,
+          Math.round(cpcRule(spendWithTax(spend), adOrders) * 100) / 100,
+          ratioCell(overallAcos(spend, adSales)),
+          ratioCell(overallTacos(spend, gross)),
+        );
+        sum[i].gross += gross; sum[i].net += net; sum[i].spend += spend; sum[i].adOrders += adOrders; sum[i].adSales += adSales;
+      });
+      skuAdAoa.push(rowData);
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const totalRow: any[] = ["TOTAL (Σ)", "", ""];
+    periods.forEach((_pd, i) => {
+      const t = sum[i];
+      totalRow.push(
+        "",
+        Math.round(t.gross * 100) / 100,
+        Math.round(t.net * 100) / 100,
+        Math.round(t.spend * 100) / 100,
+        Math.round(spendWithTax(t.spend) * 100) / 100,
+        t.adOrders,
+        Math.round(t.adSales * 100) / 100,
+        Math.round(cpcRule(spendWithTax(t.spend), t.adOrders) * 100) / 100,
+        ratioCell(overallAcos(t.spend, t.adSales)),
+        ratioCell(overallTacos(t.spend, t.gross)),
+      );
+    });
+    skuAdAoa.push(totalRow);
+    skuAdAoa.push([]);
+    skuAdAoa.push(["Notes"]);
+    skuAdAoa.push(["Ad Sales (actual, Amazon-reported): Sponsored Products 7-day sales + Sponsored Brands sales + Sponsored Display 14-day sales. Brand/Display sales are split to SKUs with the same campaign-to-SKU weights as their spend; an unmapped campaign's sales reach no SKU. Campaign-days already split in the Sponsored Products rows are counted once."]);
+    skuAdAoa.push(["Derived revenue: Ad Sales has none (every figure is Amazon-reported). Gross Sales is the order value of every non-cancelled line; a Pending line with no item-price is valued at quantity × price, which is derived and not separated per SKU here."]);
+    skuAdAoa.push(["ACOS = Ad Spend with GST ÷ Ad Sales · TACOS = Ad Spend with GST ÷ Gross Sales · CPC = Ad Spend with GST ÷ Ad Orders. Ad Spend with GST = ad spend (ex-GST) × 1.18, applied once. Blank = no denominator."]);
+    const wsSkuAd = XLSX.utils.aoa_to_sheet(skuAdAoa);
+    wsSkuAd["!merges"] = periods.map((_pd, i) => ({ s: { r: 0, c: 3 + i * perPeriod }, e: { r: 0, c: 3 + i * perPeriod + perPeriod - 1 } }));
+    wsSkuAd["!cols"] = [{ wch: 40 }, { wch: 16 }, { wch: 18 }, ...Array.from({ length: periods.length * perPeriod }, () => ({ wch: 13 }))];
+    XLSX.utils.book_append_sheet(wb, wsSkuAd, "SKU Ad Sales");
+  }
 
   // ═══════════════════════════════════════════════════════════════════════
   // ── Sheet 4: Executive Dashboard ──

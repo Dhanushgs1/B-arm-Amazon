@@ -4956,7 +4956,7 @@ async function buildAdSpendReportWorkbook(opts) {
   blockDivider(wsDetail, detCol(8), detailAoa.map((row, r) => row.length >= DETAIL_COLS_OUT ? r : -1).filter((r) => r >= 0));
   finalizeRatioSheet(wsDetail, wsDetailEst);
   XLSX4.utils.book_append_sheet(wb, wsDetail, "Ad spend report");
-  const SKU_WISE_METRIC_NAMES = ["Spend (without tax)", "Spend (with tax)", "Orders", "Total Sales", "CPC", "ACOS", "TACOS", "Total Ad Sales", "Total Ad Orders"];
+  const SKU_WISE_METRIC_NAMES = ["Spend (without tax)", "Spend (with tax)", "Orders", "Total Sales", "CPC", "ACOS", "TACOS", "Total Ad Sales", "Total Ad Orders", "ACOS denominator (Ad Sales used)", "ACOS basis", "TACOS denominator (Total Sales used)", "TACOS basis"];
   const SKU_WISE_COLS = 3 + SKU_WISE_METRIC_NAMES.length * 2;
   const skuWiseRows = [];
   adPlatforms.forEach(({ platform, products, revenueRangeBySku }) => {
@@ -4968,6 +4968,10 @@ async function buildAdSpendReportWorkbook(opts) {
       const rangeAdSales = platform === "Amazon" ? p.range.adAttributedSales !== void 0 ? round2(p.range.adAttributedSales) : null : platform === "Flipkart" ? round2(p.range.adSales || 0) : round2((p.range.adOrders || 0) * p.price);
       const dayAdOrders = platform === "Amazon" ? p.day.adOrders !== void 0 ? p.day.adOrders : null : p.day.adOrders || 0;
       const rangeAdOrders = platform === "Amazon" ? p.range.adOrders !== void 0 ? p.range.adOrders : null : p.range.adOrders || 0;
+      const denomCells = (w) => {
+        const ac = windowAcos(w, p.price), tc = windowTacos(w, p.price);
+        return [round2(ac.denominator ?? 0), basisLabel(ac.basis), round2(tc.denominator ?? 0), basisLabel(tc.basis)];
+      };
       skuWiseRows.push([
         p.sku,
         platform,
@@ -4981,6 +4985,7 @@ async function buildAdSpendReportWorkbook(opts) {
         tacosText(p.day, p.price),
         dayAdSales,
         dayAdOrders,
+        ...denomCells(p.day),
         round2(p.range.spend),
         round2(spendTax(p.range)),
         p.range.units,
@@ -4989,7 +4994,8 @@ async function buildAdSpendReportWorkbook(opts) {
         acosText(p.range, p.price),
         tacosText(p.range, p.price),
         rangeAdSales,
-        rangeAdOrders
+        rangeAdOrders,
+        ...denomCells(p.range)
       ]);
     });
   });

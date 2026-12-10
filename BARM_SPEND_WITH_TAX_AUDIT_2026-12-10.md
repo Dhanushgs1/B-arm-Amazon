@@ -95,3 +95,11 @@ Other stored rows: not re-run. The before/after comparison covers this one produ
 - Email recipients and schedules: unchanged (only text labels in the email functions changed).
 - Unrelated automations: unchanged.
 - Historical raw data: unchanged. Verified by reading only; no DB writes were made in this session.
+
+## Update: weekly SKU Ad Sales, denominators, Edge regression fix
+
+- **Weekly SKU Ad Sales (Amazon):** new sheet "SKU Ad Sales" in the Weekly Sales workbook, per SKU and period: Price, Gross Sales, Net Sales, Ad Spend (without and with GST), Ad Orders, Ad Sales, CPC, ACOS, TACOS. Ad Sales = Sponsored Products 7-day sales + Brands sales + Display 14-day sales. Brand/Display sales are split to SKUs with the same campaign-to-SKU weights as their spend (the Historical 9 Dec rule). Campaign-days already split in the SP rows are skipped, so no sale is counted twice. Unmapped campaigns reach no SKU. No price estimate is used for ad sales. Derived revenue: Gross Sales includes Pending lines valued at quantity × price, which is not separated per SKU.
+- **SKU Wise sheet:** four new columns per block: ACOS denominator (Ad Sales used), ACOS basis, TACOS denominator (Total Sales used), TACOS basis. They come from the same windowAcos / windowTacos call that produces the ratio, so the shown denominator is the one divided by.
+- **Edge regression tests:** five Deno tests that encode ACOS values (ex-GST) were failing on this branch because of the GST change. Updated to the ×1.18 rule. Deno Edge tests: 69/69 pass on both the baseline 49c8f1f and this branch.
+- **Not done:** the main Summary and Ad spend report grids do not yet show denominator and basis columns. They use a fixed column map with merged headers, so adding columns needs a layout change to be verified visually first.
+- **Node "10 baseline failures":** these are Deno-style Edge test files (imports from https://deno.land) that Node cannot load. They pass under Deno.
