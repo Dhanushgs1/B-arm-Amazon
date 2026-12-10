@@ -112,7 +112,7 @@ test("no Shopify data at all: every card row counts", () => {
 });
 
 test("ratios", () => {
-  assert.deepEqual(googleAdsRatios(346.93, 685), { acos: 346.93 / 685, roas: 685 / 346.93 });
+  assert.deepEqual(googleAdsRatios(346.93, 685), { acos: (346.93 * 1.18) / 685, roas: 685 / (346.93 * 1.18) });
   assert.deepEqual(googleAdsRatios(355.62, 0), { acos: null, roas: 0 });
   // 24 Oct case: Shopify Ad Sales exist but no Google Ads spend file yet — not a 0% ACOS.
   assert.deepEqual(googleAdsRatios(0, 599), { acos: null, roas: null });

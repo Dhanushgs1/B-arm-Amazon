@@ -5,6 +5,7 @@
 // demo data in src/lib/marketplace.ts.
 
 import { fetchAllRows } from "@/lib/amazonReportShared";
+import { spendWithTax } from "@/lib/acosTacosRules";
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 const SUPABASE_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
@@ -121,9 +122,12 @@ function aggregateAdRows(rows: any[]) {
     impressions += Number(row.impressions || 0);
     clicks += Number(row.clicks || 0);
   });
-  const roas = spend > 0 ? sales / spend : 0;
-  const acos = sales > 0 ? (spend / sales) * 100 : 0;
-  const cpc = clicks > 0 ? spend / clicks : 0;
+  // GST-inclusive business metrics (Spend with Tax = raw ad spend × 1.18): ROAS = Sales ÷ Spend with Tax,
+  // ACOS = Spend with Tax ÷ Sales. Clicks-based CPC is a click cost, kept on raw spend × 1.18 below.
+  const spendTax = spendWithTax(spend);
+  const roas = spendTax > 0 ? sales / spendTax : 0;
+  const acos = sales > 0 ? (spendTax / sales) * 100 : 0;
+  const cpc = clicks > 0 ? spendTax / clicks : 0;
   const ctr = impressions > 0 ? (clicks / impressions) * 100 : 0;
   return { spend, sales, roas, acos, orders, impressions, clicks, cpc, ctr };
 }
@@ -217,7 +221,7 @@ export async function fetchFlipkartOverview(
   const grossSales = ov.sales;
   const netSales = ov.sales - (ov.cancels + ov.returns) * avgPrice;
   const organicSales = Math.max(0, grossSales - ad.sales);
-  const tacos = grossSales > 0 ? (ad.spend / grossSales) * 100 : 0;
+  const tacos = grossSales > 0 ? (spendWithTax(ad.spend) / grossSales) * 100 : 0;
   const cvr = ad.clicks > 0 ? (ad.orders / ad.clicks) * 100 : 0;
   // Gross sales vs the SAME metric last period — was previously (and wrongly)
   // comparing this period's retail sales against last period's AD sales,
@@ -550,7 +554,8 @@ export async function fetchFlipkartCampaigns(
     totalSpend,
     totalSales,
     totalOrders,
-    overallRoas: totalSpend > 0 ? totalSales / totalSpend : 0,
+    // ROAS = Ad Sales ÷ Spend with Tax (raw Flipkart ad spend × 1.18, acosTacosRules.ts).
+    overallRoas: totalSpend > 0 ? totalSales / spendWithTax(totalSpend) : 0,
   };
 }
 

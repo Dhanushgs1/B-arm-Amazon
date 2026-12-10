@@ -108,8 +108,8 @@ test("Flipkart workbook: ACOS & TACOS sheet, gross Total Sales, unmapped spend, 
   assert.equal(x1[c("Total Sales (gross)")], 2500); // 5 × 500, returns NOT deducted
   assert.equal(x1[c("Net Sales")], 2000);           // (5 − 1) × 500
   assert.equal(x1[c("Ad Sales")], 1000);
-  assert.equal(x1[c("ACOS")], 0.1);
-  assert.equal(x1[c("TACOS")], 0.04);
+  assert.equal(x1[c("ACOS")], 0.118);
+  assert.equal(x1[c("TACOS")], 0.0472);
   assert.equal(x1[c("CPC")], Math.round((100 * 1.18 / 3) * 100) / 100);
   const salt = at.find((r) => r[0] === "B-SITZ-SALT-400G") as unknown[];
   assert.equal(salt[c("ACOS")], "");
@@ -122,8 +122,8 @@ test("Flipkart workbook: ACOS & TACOS sheet, gross Total Sales, unmapped spend, 
   assert.equal(built.totals30.spend, 150);
   assert.equal(built.totals30.totalRevenue, 2500);
   assert.equal(built.totals30.netSales, 2000);
-  assert.deepEqual(built.totals30.acos, { value: 0.15, basis: "Actual" });
-  assert.deepEqual(built.totals30.tacos, { value: 0.06, basis: "Actual" });
+  assert.deepEqual(built.totals30.acos, { value: 0.177, basis: "Actual" });
+  assert.deepEqual(built.totals30.tacos, { value: 0.0708, basis: "Actual" });
   assert.deepEqual(built.missingPriceSkus, ["B-SITZ-SALT-400G"]);
   assert.ok(built.dataAvailabilityWarnings.some((w: string) => /^⚠ Data availability: Flipkart ERP orders \(fk_orders\) only reach 26-11-2026/.test(w)));
 

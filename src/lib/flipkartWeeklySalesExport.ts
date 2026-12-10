@@ -1793,7 +1793,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     [hasListings
       ? "Price and the sales figure come from the uploaded Listings snapshot. It is a CURRENT snapshot with no date column, so it is the price as of the upload, not necessarily the price during these weeks."
       : "⚠ NO Listings snapshot uploaded — Price reads 0 for every SKU, so 'Gross Sales (Price × Orders)', Net Sales and Growth % are 0 throughout and are NOT usable in this file. Upload the Listings export and regenerate."],
-    ["Ad Spend (without GST) = the daily ads upload's spend. Ad Spend (with GST) = × 1.18. Sales & Ads Summary: Ad Sales = the ads export's revenue (actual), else ad units × price; ACOS = spend without GST ÷ ad sales; TACOS = spend without GST ÷ GROSS sales; CPC = spend with GST ÷ ad units."],
+    ["Ad Spend (without GST) = the daily ads upload's spend. Ad Spend (with GST) = × 1.18. Sales & Ads Summary: Ad Sales = the ads export's revenue (actual), else ad units × price; ACOS = Spend with Tax ÷ ad sales; TACOS = Spend with Tax ÷ GROSS sales; CPC = Spend with Tax ÷ ad units; ROAS = ad sales ÷ Spend with Tax."],
     ["Discontinued and uncategorised SKUs are excluded from the sheet."],
     [""],
     ["Growth Summary / Category Breakdown / Executive Dashboard / CEO Decision Center — added to match the Amazon Weekly Sales Report's format. Every 'Sales' figure in these sheets is the SAME computed price x orders basis as the 'Flipkart Sales' sheet above, not realised revenue — see the caveat restated at the top of each sheet. All scores, health bands and recommended actions compare only the two weeks shown, same as the Amazon report's equivalent sheets."],

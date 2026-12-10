@@ -6,7 +6,8 @@
 //
 // User spec, 9 Dec 2026 (supersedes the earlier "(Est.)" / "N/A" labels):
 //
-//   Spend               = ad spend EXCLUDING GST.  Spend incl. GST = Spend × 1.18 (display + CPC only).
+//   Spend with Tax      = raw ad spend EXCLUDING GST × 1.18 (GST-inclusive business metric, 10 Dec 2026).
+//                         Used by every ACOS, TACOS, CPC and ROAS; the raw ex-GST spend is stored unchanged.
 //
 //   ACOS  = Spend ÷ Ad Sales × 100, where Ad Sales is, in priority order:
 //           1. actual ad revenue from the ad platform                         basis "Actual"
@@ -67,6 +68,16 @@ const n = (v: unknown): number => {
   return Number.isFinite(x) ? x : 0;
 };
 
+/** India GST on advertising spend (B-ARM decision, 10 Dec 2026). Same value as DEFAULT_GST_MULTIPLIER. */
+export const GST_MULTIPLIER = 1.18;
+
+/**
+ * GST-inclusive business spend = raw ex-GST ad spend × 1.18. Every ACOS, TACOS, CPC and ROAS in B-ARM
+ * takes the RAW ex-GST spend and applies this exactly once, inside the functions below. Callers must
+ * never pass an already-taxed figure (that would apply GST twice). Raw ex-GST spend stays in the database.
+ */
+export const spendWithTax = (spendExGst: unknown): number => n(spendExGst) * GST_MULTIPLIER;
+
 export interface AcosInput {
   /** Ad spend EXCLUDING GST. */
   spend: number;
@@ -80,7 +91,7 @@ export interface AcosInput {
 
 /** Per-row ACOS (SKU / product / campaign). */
 export function acos(i: AcosInput): Ratio {
-  const spend = n(i.spend);
+  const spend = spendWithTax(i.spend);
   const rev = n(i.adRevenue);
   if (rev > 0) return { value: spend / rev, basis: "Actual", denominator: rev };
   if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
@@ -109,7 +120,7 @@ export function tacos(i: TacosInput): Ratio;
 export function tacos(spend: number, totalRevenue: number | null | undefined, orders?: number | null, sellingPrice?: number | null): Ratio;
 export function tacos(a: TacosInput | number, b?: number | null, c?: number | null, d?: number | null): Ratio {
   const i: TacosInput = typeof a === "number" ? { spend: a, totalRevenue: b, orders: c, sellingPrice: d } : a;
-  const spend = n(i.spend);
+  const spend = spendWithTax(i.spend);
   const rev = n(i.totalRevenue);
   if (rev > 0) return { value: spend / rev, basis: "Actual", denominator: rev };
   if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
@@ -135,7 +146,7 @@ export function adSalesValue(adRevenue: number | null | undefined, adOrders: num
  * parameter is accepted for older call sites (it is simply added to the ad sales).
  */
 export function overallAcos(totalSpend: number, totalAdSales: number, extraDerivedAdSales = 0): Ratio {
-  const spend = n(totalSpend);
+  const spend = spendWithTax(totalSpend);
   const sales = n(totalAdSales) + n(extraDerivedAdSales);
   if (sales > 0) return { value: spend / sales, basis: "Actual", denominator: sales };
   if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
@@ -144,11 +155,21 @@ export function overallAcos(totalSpend: number, totalAdSales: number, extraDeriv
 
 /** Overall TACOS from aggregated sums (Σ total sales, never PriceFallback denominators). */
 export function overallTacos(totalSpend: number, totalRevenue: number): Ratio {
-  const spend = n(totalSpend);
+  const spend = spendWithTax(totalSpend);
   const sales = n(totalRevenue);
   if (sales > 0) return { value: spend / sales, basis: "Actual", denominator: sales };
   if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
   return { value: null, basis: "NoDenominator", denominator: 0 };
+}
+
+/**
+ * ROAS = Ad Sales ÷ Spend with Tax (GST-inclusive business ROAS, not the Amazon Ads console figure).
+ * Returns null when there is no spend (nothing to divide by); 0 when spend exists but no ad sales.
+ */
+export function roas(adSales: number | null | undefined, spendExGst: number | null | undefined): number | null {
+  const s = spendWithTax(spendExGst);
+  if (s <= 0) return null;
+  return n(adSales) / s;
 }
 
 /** CPC = Spend incl. GST ÷ Ad Order Quantity; Spend incl. GST when there are no ad orders. */
@@ -258,7 +279,7 @@ export interface AuditRow {
 
 export const AUDIT_SHEET_NAME = "Calculation audit";
 export const AUDIT_HEADER = [
-  "Platform", "Window", "SKU", "Product", "Selling Price", "Spend (without GST)", "Ad Sales", "Total Sales",
+  "Platform", "Window", "SKU", "Product", "Selling Price", "Spend with Tax", "Ad Sales", "Total Sales",
   "ACOS", "ACOS basis", "ACOS denominator", "TACOS", "TACOS basis", "TACOS denominator",
 ];
 
@@ -268,7 +289,7 @@ export function auditAoa(rows: AuditRow[]): (string | number)[][] {
   for (const r of rows) {
     out.push([
       r.platform, r.window, r.sku, r.name ?? "", Math.round(n(r.sellingPrice) * 100) / 100,
-      Math.round(n(r.spend) * 100) / 100, Math.round(n(r.adSales) * 100) / 100, Math.round(n(r.totalSales) * 100) / 100,
+      Math.round(spendWithTax(r.spend) * 100) / 100, Math.round(n(r.adSales) * 100) / 100, Math.round(n(r.totalSales) * 100) / 100,
       ratioCell(r.acos), basisLabel(r.acos.basis), Math.round(n(r.acos.denominator) * 100) / 100,
       ratioCell(r.tacos), basisLabel(r.tacos.basis), Math.round(n(r.tacos.denominator) * 100) / 100,
     ]);

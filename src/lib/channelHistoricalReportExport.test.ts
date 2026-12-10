@@ -66,8 +66,8 @@ test("ACOS & TACOS sheet: header columns, both windows, total row = Σ SKU rows"
   }
   close(total30[col("Ad Spend without GST")], 170);
   // Ratios from sums: ACOS = 170 ÷ (800 + 1×100), TACOS = 170 ÷ (10×200 + 4×100).
-  close(total30[col("ACOS")], Math.round((170 / 900) * 10000) / 10000);
-  close(total30[col("TACOS")], Math.round((170 / 2400) * 10000) / 10000);
+  close(total30[col("ACOS")], Math.round((170 * 1.18 / 900) * 10000) / 10000);
+  close(total30[col("TACOS")], Math.round((170 * 1.18 / 2400) * 10000) / 10000);
   // 7-day block exists with its own total; B had no spend → 0%.
   assert.equal(res.aoa[h7 + 2][0], "B");
   assert.equal(res.aoa[h7 + 2][col("ACOS")], 0);
@@ -84,7 +84,7 @@ test("Flipkart: Total Sales is GROSS (ordered units × price); Net Sales deducts
   assert.equal(row[col("Total Sales (gross)")], 556 * 7);
   assert.equal(row[col("Net Sales")], 556 * 6);
   close(row[col("CPC")], Math.round(((403.28 * 1.18) / 3) * 100) / 100);
-  close(row[col("TACOS")], Math.round((403.28 / (556 * 7)) * 10000) / 10000);
+  close(row[col("TACOS")], Math.round((403.28 * 1.18 / (556 * 7)) * 10000) / 10000);
   // Same figures as the shared Flipkart rule.
   const fk = ratios.flipkartWindowRatios({ spend: 403.28, adRevenue: 1668, adUnits: 3, price: 556, orderUnits: 7, returns: 1 });
   assert.equal(fk.totalSales, 556 * 7);
@@ -103,9 +103,9 @@ test("Meesho: ACOS = spend ÷ (ad orders × price); no ad orders → spend ÷ pr
   const h = res.headerRows[0];
   const m1 = res.aoa[h + 1], m2 = res.aoa[h + 2];
   assert.equal(m1[col("Ad Sales")], 1200);
-  close(m1[col("ACOS")], 0.1);
-  close(m1[col("TACOS")], 0.04);
-  close(m2[col("ACOS")], Math.round((60 / 250) * 10000) / 10000);
+  close(m1[col("ACOS")], 0.118);
+  close(m1[col("TACOS")], 0.0472);
+  close(m2[col("ACOS")], Math.round((60 * 1.18 / 250) * 10000) / 10000);
   assert.equal(m2[col("Ad Sales")], 0); // price fallback never enters Ad Sales
   assert.equal(m2[col("Total Sales (gross)")], 0); // …nor Total Sales
   close(m2[col("CPC")], 70.8);
@@ -202,7 +202,7 @@ test("Meesho workbook: ERP-only loader, renamed sheet, audit last, unmapped-SKU 
   assert.equal(built.totals30.adRevenue, 1200); // Σ ad sales = 4 × 300
   assert.equal(built.totals30.totalRevenue, 4000);
   assert.equal(built.totals30.netSales, 4000 - 2 * 300);
-  assert.deepEqual(built.totals30.tacos, { value: Math.round((170 / 4000) * 10000) / 10000, basis: "Actual" });
+  assert.deepEqual(built.totals30.tacos, { value: Math.round((170 * 1.18 / 4000) * 10000) / 10000, basis: "Actual" });
   // Stale data: TACOS is still computed; a data-availability warning is returned and written to Notes.
   assert.equal(built.dataAvailabilityWarnings.length, 1);
   assert.match(built.dataAvailabilityWarnings[0], /^⚠ Data availability/);

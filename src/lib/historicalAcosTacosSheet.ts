@@ -318,12 +318,12 @@ export function acosTacosNotes(platform: string, opts: { adSalesLine: string; to
   }
   return [
     `"${ACOS_TACOS_SHEET_NAME}" sheet: one block per window (Last 30 days, then Last 7 days), one row per SKU and a ${platform} total row. Every ₹ / unit figure on the total row is the plain sum of the SKU rows above it; any ad spend whose row carries no SKU is listed on its own "${UNMAPPED_SKU_LABEL}" row so the sums still match.`,
-    "Ad Spend without GST is the ad export's spend (excludes GST); Ad Spend with GST = × the SKU's GST rate (18% when none is on file). Every ratio uses spend WITHOUT GST.",
+    "Ad Spend without GST is the ad export's spend (excludes GST); Ad Spend with GST = × the SKU's GST rate (18% when none is on file). Every ratio uses Spend with Tax (Ad Spend without GST × 1.18).",
     opts.adSalesLine,
     opts.totalSalesLine,
     "Net Sales = Total Sales − Returns × Selling Price (shown separately; not used in any ratio). Final Orders = Total Orders − Returns.",
-    "ACOS = Ad Spend without GST ÷ Ad Sales. With spend but no ad orders, ACOS = spend ÷ selling price (one sale). No spend → 0.00%.",
-    "TACOS = Ad Spend without GST ÷ Total Sales. With spend but no orders, TACOS = spend ÷ selling price. No spend → 0.00%. The selling-price fallback is used for that one ratio only — it is never added to Ad Sales, Total Sales or any total.",
+    "ACOS = Ad Spend with Tax ÷ Ad Sales. With spend but no ad orders, ACOS = spend ÷ selling price (one sale). No spend → 0.00%.",
+    "TACOS = Ad Spend with Tax ÷ Total Sales. With spend but no orders, TACOS = spend ÷ selling price. No spend → 0.00%. The selling-price fallback is used for that one ratio only — it is never added to Ad Sales, Total Sales or any total.",
     "Total rows: ACOS = Σ spend ÷ Σ Ad Sales, TACOS = Σ spend ÷ Σ Total Sales — from the sums, never an average of row percentages.",
     "CPC = Ad Spend with GST ÷ Ad Orders (Ad Spend with GST when there are no ad orders).",
     "A ratio that needs a selling price when the SKU has no valid price is left blank (no price is invented); such SKUs are listed below and on the Calculation audit sheet.",

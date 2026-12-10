@@ -13,14 +13,14 @@
 //
 // Ratios follow the ONE shared rule set (acosTacosRules.ts, user spec 9 Dec 2026):
 //   Ad Sales (per pair) = actual ad revenue, else ad orders × selling price (adSalesValue).
-//   ACOS  = Σ Spend (without GST) ÷ Σ Ad Sales   (overallAcos at total level, never averaged)
-//   TACOS = Σ Spend (without GST) ÷ Σ Total Sales (overallTacos at total level)
+//   ACOS  = Σ Spend with Tax ÷ Σ Ad Sales   (overallAcos at total level, never averaged)
+//   TACOS = Σ Spend with Tax ÷ Σ Total Sales (overallTacos at total level)
 //   CPC   = Spend with GST ÷ Ad Orders; Spend with GST when there are no ad orders.
 //   A price fallback (Spend ÷ price) is a per-row ratio only — never added to any Ad Sales / Total Sales
 //   figure or total. No cell ever reads "Est.", "Estimated" or "N/A": an uncomputable ratio is blank.
 
 import {
-  acos, tacos, overallAcos, overallTacos, adSalesValue, cpc, ratioCell, type Ratio, type AuditRow,
+  acos, tacos, overallAcos, overallTacos, adSalesValue, cpc, ratioCell, type Ratio, type AuditRow, spendWithTax,
 } from "./acosTacosRules.ts";
 
 const n = (v: unknown): number => {
@@ -187,14 +187,14 @@ export function skuAcos(w: AcosTacosWindow, price: number): Ratio {
   const derived = n(w.derivedAdSales);
   const sales = actual + derived;
   // Any derived part (a campaign row with ad orders but no ad revenue) marks the basis as derived.
-  if (sales > 0) return { value: n(w.spend) / sales, basis: derived > 0 ? "AdOrdersXPrice" : "Actual", denominator: sales };
+  if (sales > 0) return { value: spendWithTax(w.spend) / sales, basis: derived > 0 ? "AdOrdersXPrice" : "Actual", denominator: sales };
   return acos({ spend: w.spend, adRevenue: 0, adOrders: w.adOrders, sellingPrice: price });
 }
 
 /** Per-SKU TACOS: Spend ÷ gross Total Sales; else orders × price; else Spend ÷ price (shared rule). */
 export function skuTacosRatio(w: AcosTacosWindow, price: number): Ratio {
   const total = n(w.totalSales);
-  if (n(w.derivedTotalSales) > 0 && total > 0 && n(w.spend) > 0) return { value: n(w.spend) / total, basis: "QtyXPrice", denominator: total };
+  if (n(w.derivedTotalSales) > 0 && total > 0 && n(w.spend) > 0) return { value: spendWithTax(w.spend) / total, basis: "QtyXPrice", denominator: total };
   return tacos({ spend: w.spend, totalRevenue: w.totalSales, orders: w.orders, sellingPrice: price });
 }
 

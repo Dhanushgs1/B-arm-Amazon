@@ -3,6 +3,7 @@
 import { useDashboard } from "@/lib/DashboardContext";
 import { useQuery } from "@tanstack/react-query";
 import { mcp, mcpAllInventory } from "@/lib/api";
+import { spendWithTax } from "@/lib/acosTacosRules";
 import {
   Bot, Send, User, Sparkles, Loader2, ArrowRight,
   TrendingUp, TrendingDown, Package, Megaphone,
@@ -314,8 +315,9 @@ Based on these metrics, provide a concise, expert, and direct answer. Avoid gene
         const adSales = cSum.totalSales || 0;
         const totalSales = rSum.totalSales || adSales;
         const orgSales = totalSales - adSales;
-        const roas = cSum.overallRoas || 0;
-        const tacos = rSum.overallTacos || (totalSales ? (adSpend / totalSales) * 100 : 0);
+        // GST-inclusive business metrics (Spend with Tax = raw spend × 1.18): ROAS = Ad Sales ÷ Spend with Tax.
+        const roas = spendWithTax(adSpend) > 0 ? adSales / spendWithTax(adSpend) : 0;
+        const tacos = rSum.overallTacos || (totalSales ? (spendWithTax(adSpend) / totalSales) * 100 : 0);
         reply = `Here is your **Executive KPI Summary** for ${dateText}:\n\n- **Total Sales**: ${cur(totalSales, currency)}\n- **Ad Sales**: ${cur(adSales, currency)}\n- **Organic Sales**: ${cur(orgSales, currency)}\n- **Ad Spend**: ${cur(adSpend, currency)}\n- **ROAS**: ${roas.toFixed(2)}x\n- **TACOS**: ${tacos.toFixed(2)}%\n\nYour account is generating steady volume. I recommend checking the **Optimization** tab to find new dayparting opportunities!`;
       } catch (e) {
         reply = "I couldn't fetch the summary metrics right now.";

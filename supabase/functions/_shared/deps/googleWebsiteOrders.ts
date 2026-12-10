@@ -1,3 +1,5 @@
+import { spendWithTax } from "./acosTacosRules.ts";
+
 // COPY of src/lib/googleWebsiteOrders.ts for the Edge job — keep the two identical.
 // Google (website) orders for the Ad Spend Report's Google row — which order lines count, and which
 // of them Google Ads can take credit for. Dependency-free so it can be unit tested;
@@ -158,9 +160,10 @@ export function mergeGoogleWebsiteOrders(cardRows: GoogleCardRow[], shopifyOrder
  *  and ACOS is null when there are no Ad Sales. */
 export function googleAdsRatios(spend: number, adSales: number): { acos: number | null; roas: number | null } {
   if (!(spend > 0)) return { acos: null, roas: null };
+  const spendTax = spendWithTax(spend); // Spend with Tax (10 Dec 2026)
   return {
-    acos: adSales > 0 ? spend / adSales : null,
-    roas: adSales / spend,
+    acos: adSales > 0 ? spendTax / adSales : null,
+    roas: adSales / spendTax,
   };
 }
 

@@ -8,6 +8,10 @@
 // days. SellerMate's most recent day can be partial, which the email footnote says.
 //
 // Pure aggregation (buildAcosTrend) is separate from the fetch so it can be tested offline.
+//
+// ACOS here is GST-inclusive (Spend with Tax ÷ Sales, 10 Dec 2026, acosTacosRules.ts). The raw spend
+// is the ex-GST figure, so every ACOS in this file goes through spendWithTax once.
+import { spendWithTax } from "./acosTacosRules.ts";
 
 /** Campaigns below this 7-day spend are left out: a single ₹30 click with no sale would otherwise
  *  read as a "no sales" campaign and bury the ones actually costing money. */
@@ -49,7 +53,7 @@ export interface AcosTrendRow {
 
 // Rounded to 2 decimals so float noise (980 / 7000 * 100 = 14.000000000000002) never pushes a
 // campaign sitting exactly at the threshold over it.
-const acosOf = (spend: number, sales: number) => (sales > 0 ? Math.round((spend / sales) * 10_000) / 100 : null);
+const acosOf = (spend: number, sales: number) => (sales > 0 ? Math.round((spendWithTax(spend) / sales) * 10_000) / 100 : null);
 
 function trendOf(days: AcosDay[], threshold: number): AcosTrendRow["trend"] {
   const sum = (xs: AcosDay[]) => xs.reduce((a, d) => ({ spend: a.spend + d.spend, sales: a.sales + d.sales }), { spend: 0, sales: 0 });
@@ -57,8 +61,8 @@ function trendOf(days: AcosDay[], threshold: number): AcosTrendRow["trend"] {
   const late = sum(days.slice(-3));
   if (early.spend <= 0) return "new";
   // No-sales windows compare as "very high" rather than as missing.
-  const a = early.sales > 0 ? (early.spend / early.sales) * 100 : 999;
-  const b = late.sales > 0 ? (late.spend / late.sales) * 100 : late.spend > 0 ? 999 : a;
+  const a = early.sales > 0 ? (spendWithTax(early.spend) / early.sales) * 100 : 999;
+  const b = late.sales > 0 ? (spendWithTax(late.spend) / late.sales) * 100 : late.spend > 0 ? 999 : a;
   // Moves smaller than a quarter of the threshold (3.5 points at 14%) read as noise.
   const band = Math.max(2, threshold / 4);
   return b > a + band ? "worse" : b < a - band ? "better" : "flat";

@@ -9,8 +9,8 @@ test("weekAdKpis sums SP sales_7d over every day of the week, not just the end d
   const { spend, adSales } = weekAdKpis(sp, [], [], "2026-09-11", "2026-09-17");
   assert.equal(spend, 700);
   assert.equal(adSales, 2800); // the old end-date-only reading gave 400
-  assert.equal(acosPctOf({ spend, adSales }), 25);
-  assert.equal(roasOf({ spend, adSales }), 4);
+  assert.equal(acosPctOf({ spend, adSales }).toFixed(2), "29.50"); // GST-inclusive: 700 × 1.18 ÷ 2800
+  assert.equal(roasOf({ spend, adSales }).toFixed(4), (4 / 1.18).toFixed(4));
 });
 
 test("weekAdKpis sums SB sales and SD sales_14d over every in-range day and ignores out-of-range rows", () => {
@@ -59,8 +59,8 @@ test("weeklyKpis: GST x1.18, CPC on spend with GST / ad orders, ACOS on ad sales
   const k = weeklyKpis({ ...base, hasAds: true, spend: 1000, adSales: 4000, adOrders: 5 });
   assert.equal(k.spendInclGst, 1000 * GST_MULTIPLIER);
   assert.equal(k.cpc, 1180 / 5);
-  assert.equal(k.acos.value, 0.25);
-  assert.equal(k.tacos.value, 0.1); // 1000 / gross 10000, never net 8000
+  assert.equal(k.acos.value!.toFixed(6), (0.25 * 1.18).toFixed(6));
+  assert.equal(k.tacos.value!.toFixed(6), (0.1 * 1.18).toFixed(6)); // 1000 × 1.18 / gross 10000, never net 8000
   const noOrders = weeklyKpis({ ...base, hasAds: true, spend: 1000, adSales: 0, adOrders: 0 });
   assert.equal(noOrders.cpc, 1180);
 });
@@ -86,7 +86,7 @@ test("mail compare rows: Gross + Net + spend without/with GST + Ad Sales + CPC +
   const text = JSON.stringify(rows);
   assert.doesNotMatch(text, /Est\.|Estimated|N\/A/);
   assert.equal(rows.find((r) => r.label.startsWith("ACOS"))!.thisStr, "—");
-  assert.equal(rows.find((r) => r.label.startsWith("ACOS"))!.lastStr, "25.00%");
+  assert.equal(rows.find((r) => r.label.startsWith("ACOS"))!.lastStr, "29.50%");
 });
 
 test("workbook KPI sheet rows: numeric ratio cells, blank when uncomputable, no Est./N/A", () => {
@@ -95,7 +95,7 @@ test("workbook KPI sheet rows: numeric ratio cells, blank when uncomputable, no 
   const { aoa, formats } = weeklyKpiSheetRows("W1", "W2", { last, now });
   assert.equal(aoa.length, formats.length);
   const acosRow = aoa.find((r) => String(r[0]).startsWith("ACOS"))!;
-  assert.equal(acosRow[1], 0.25);
+  assert.equal(acosRow[1], 0.295);
   assert.equal(acosRow[2], "");
   assert.doesNotMatch(JSON.stringify(aoa), /Est\.|Estimated|N\/A/);
   assert.ok(aoa.some((r) => String(r[0]).startsWith("Gross Sales")) && aoa.some((r) => String(r[0]).startsWith("Net Sales")));

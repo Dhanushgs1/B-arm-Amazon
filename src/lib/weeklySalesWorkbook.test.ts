@@ -41,14 +41,14 @@ test("weekly workbook: Gross + Net columns, Sales & Ads Summary first, KPIs = ma
   assert.equal(built.wb.SheetNames[0], "Sales & Ads Summary");
   assert.equal(built.kpis.now.grossSales, 1200);
   assert.equal(built.kpis.now.netSales, 1000);
-  assert.equal(built.kpis.now.tacos.value, 0.1); // 120 / gross 1200
-  assert.equal(built.kpis.last.acos.value, 0.25);
+  assert.equal(built.kpis.now.tacos.value!.toFixed(6), (0.1 * 1.18).toFixed(6)); // 120 × 1.18 / gross 1200
+  assert.equal(built.kpis.last.acos.value!.toFixed(6), (0.25 * 1.18).toFixed(6));
   const text = allText(built.wb as never);
   assert.doesNotMatch(text, /Est\.|Estimated|N\/A/);
   assert.ok(text.includes("Gross Sales (order value)") && text.includes("Net Sales (after returns)"));
   // The mail's rows are built from the very same kpis object.
   const rows = weeklyCompareRows(built.kpis);
-  assert.equal(rows.find((r) => r.label.startsWith("TACOS"))!.thisStr, "10.00%");
+  assert.equal(rows.find((r) => r.label.startsWith("TACOS"))!.thisStr, "11.80%");
 });
 
 test("weekly workbook without ad data: ACOS / TACOS 0.00% (Shopify-style)", () => {

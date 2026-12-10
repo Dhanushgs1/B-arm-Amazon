@@ -45,8 +45,8 @@ export function weekAdKpis(
   return { spend, adSales, adOrders };
 }
 
-export const roasOf = (a: { spend: number; adSales: number }) => (a.spend > 0 ? a.adSales / a.spend : 0);
-export const acosPctOf = (a: { spend: number; adSales: number }) => (a.adSales > 0 ? (a.spend / a.adSales) * 100 : 0);
+export const roasOf = (a: { spend: number; adSales: number }) => (a.spend > 0 ? a.adSales / (a.spend * GST_MULTIPLIER) : 0);
+export const acosPctOf = (a: { spend: number; adSales: number }) => (a.adSales > 0 ? ((a.spend * GST_MULTIPLIER) / a.adSales) * 100 : 0);
 
 type PeriodStat = { orders: number; totalSales: number };
 export type ProductPeriods = { sku: string; name: string; category: string; periods: Record<string, PeriodStat | undefined> };
@@ -199,8 +199,8 @@ export function weeklyKpiSheetRows(lastLabel: string, thisLabel: string, k: Week
   push("Ad Sales", r2(L.adSales), r2(T.adSales), change(L.adSales, T.adSales), "money");
   push("Ad Orders", L.adOrders, T.adOrders, change(L.adOrders, T.adOrders), "int");
   push("CPC (spend with GST ÷ ad orders)", r2(L.cpc), r2(T.cpc), change(L.cpc, T.cpc), "money");
-  push("ACOS (spend without GST ÷ ad sales)", ratioCell(L.acos), ratioCell(T.acos), ratioChange(L.acos, T.acos), "pct");
-  push("TACOS (spend without GST ÷ gross sales)", ratioCell(L.tacos), ratioCell(T.tacos), ratioChange(L.tacos, T.tacos), "pct");
+  push("ACOS (Spend with Tax ÷ ad sales)", ratioCell(L.acos), ratioCell(T.acos), ratioChange(L.acos, T.acos), "pct");
+  push("TACOS (Spend with Tax ÷ gross sales)", ratioCell(L.tacos), ratioCell(T.tacos), ratioChange(L.tacos, T.tacos), "pct");
   push("ROAS (ad sales ÷ spend)", r2(L.roas), r2(T.roas), change(L.roas, T.roas), "text");
   return { aoa, formats };
 }

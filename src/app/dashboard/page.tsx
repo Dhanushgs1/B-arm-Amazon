@@ -9,6 +9,7 @@ import { mcp, mcpAllPages, mcpAllInventory, fetchUnifiedDailyTrend, aggregateTre
 import { fetchMissingCampaignHistory, injectMissingCampaignsAsPaused } from "@/lib/campaignPersistence";
 import { fetchLknOrdersSummary, fetchLknOrderUnitsIst } from "@/lib/lknOrders";
 import { fetchUploadedAmazonTotals } from "@/lib/uploadedAmazonTotals";
+import { spendWithTax } from "@/lib/acosTacosRules";
 import { KPICard } from "@/components/KPICard";
 import { QueryErrorState } from "@/components/QueryErrorState";
 import { TrendChart, UnifiedTrendChart } from "@/components/TrendChart";
@@ -247,7 +248,8 @@ export default function DashboardOverview() {
       totalAdSpend += r.adSpend || 0;
       totalUnitsOrdered += r.unitsOrdered || 0;
     }
-    const overallTacos = totalSales > 0 ? (totalAdSpend / totalSales) * 100 : 0;
+    // GST-inclusive TACOS: Spend with Tax ÷ Total Sales (acosTacosRules.ts).
+    const overallTacos = totalSales > 0 ? (spendWithTax(totalAdSpend) / totalSales) * 100 : 0;
     return { totalSales, totalAdSales, totalAdSpend, totalUnitsOrdered, overallTacos };
   }, [retailRows]);
   const ctr = s.totalImpressions ? (s.totalClicks / s.totalImpressions) * 100 : 0;
@@ -264,7 +266,7 @@ export default function DashboardOverview() {
   const organicSales = useUploaded ? uploadedTotals.organicSales : Math.max(0, totalSales - adSales);
   const adSpendValue = useUploaded ? uploadedTotals.totalAdSpend : s.totalSpend || 0;
   const tacos = useUploaded
-    ? (totalSales > 0 ? (adSpendValue / totalSales) * 100 : 0)
+    ? (totalSales > 0 ? (spendWithTax(adSpendValue) / totalSales) * 100 : 0)
     : rs.overallTacos || 0;
 
   // Same staleness problem as Total Sales, but retail's totalUnitsOrdered has no

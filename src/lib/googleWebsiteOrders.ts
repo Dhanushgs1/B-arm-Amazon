@@ -1,3 +1,5 @@
+import { spendWithTax } from "./acosTacosRules.ts";
+
 // Google (website) orders for the Ad Spend Report's Google row — which order lines count, and which
 // of them Google Ads can take credit for. Dependency-free so it can be unit tested;
 // supabase/functions/_shared/deps/googleWebsiteOrders.ts is a copy for the Edge job — keep the two
@@ -154,14 +156,16 @@ export function mergeGoogleWebsiteOrders(cardRows: GoogleCardRow[], shopifyOrder
   return { lines, dropped, shopifyFrom };
 }
 
-/** Google Ads ACOS (Spend without tax ÷ Ad Sales) and ROAS (Ad Sales ÷ Spend without tax). Both
- *  null when spend is 0 — that means no Google Ads report is on file for the window, not free ads —
- *  and ACOS is null when there are no Ad Sales. */
+/** Google Ads ACOS (Spend with Tax ÷ Ad Sales) and ROAS (Ad Sales ÷ Spend with Tax), 10 Dec 2026.
+ *  `spend` is the raw ex-GST Google Ads cost; spendWithTax applies GST once. Both null when spend is 0 —
+ *  that means no Google Ads report is on file for the window, not free ads — and ACOS is null when
+ *  there are no Ad Sales. */
 export function googleAdsRatios(spend: number, adSales: number): { acos: number | null; roas: number | null } {
   if (!(spend > 0)) return { acos: null, roas: null };
+  const spendTax = spendWithTax(spend);
   return {
-    acos: adSales > 0 ? spend / adSales : null,
-    roas: adSales / spend,
+    acos: adSales > 0 ? spendTax / adSales : null,
+    roas: adSales / spendTax,
   };
 }
 

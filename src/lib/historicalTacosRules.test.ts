@@ -45,9 +45,9 @@ test("CPC = spend incl GST ÷ ad orders; spend incl GST when ad orders is 0 — 
 // ── TACOS ──────────────────────────────────────────────────────────────────
 
 test("TACOS: actual revenue, else qty × price, else price; never N/A", () => {
-  assert.equal(ratioCell(skuTacos(250, 1000)), 0.25);
-  assert.equal(skuTacos(100, 0, 2, 250).value, 0.2);
-  assert.equal(skuTacos(100, 0, 0, 400).value, 0.25);
+  assert.equal(ratioCell(skuTacos(250, 1000)), 0.295);
+  assert.equal(skuTacos(100, 0, 2, 250).value, 0.236);
+  assert.equal(skuTacos(100, 0, 0, 400).value, 0.295);
   assert.equal(ratioCell(skuTacos(100, 0, 0, 0)), "");
   assert.equal(skuTacos(0, 0).value, 0);
 });

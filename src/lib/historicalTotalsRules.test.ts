@@ -54,15 +54,15 @@ test("Final is Orders minus Returns, unclamped", () => {
   assert.equal(computeGrandTotals([], [{ sku: "C", totalUnits: 0, orderUnits: 0, returns: 5, totalRevenue: 0 }]).final, -5);
 });
 
-test("total ACOS = Σ spend (without GST) ÷ Σ ad sales — not an average, not Spend with GST", () => {
+test("total ACOS = Σ Spend with Tax ÷ Σ ad sales — not an average, not raw ex-GST spend", () => {
   const t = computeGrandTotals(pairs, skus);
-  close(t.acos.value, 400 / 2200);
+  close(t.acos.value, (400 * 1.18) / 2200);
   assert.equal(t.acos.basis, "Actual");
-  assert.notEqual(t.acos.value, 472 / 2200);
+  assert.notEqual(t.acos.value, 400 / 2200);
 });
 
 test("total TACOS = Σ spend ÷ Σ gross total sales", () => {
-  close(computeGrandTotals(pairs, skus).tacos.value, 400 / 6000);
+  close(computeGrandTotals(pairs, skus).tacos.value, (400 * 1.18) / 6000);
 });
 
 test("spend with no ad sales anywhere: total ACOS is blank-valued (NoDenominator), never Est./N/A", () => {
@@ -149,15 +149,15 @@ test("missing price → ACOS and TACOS cells are blank, flagged MissingPrice on 
 test("derived ad sales: Ad Sales = ad orders × price, ACOS on it, basis AdOrdersXPrice", () => {
   const rowB = sheet.aoa[sheet.headerRows[0] + 2];
   assert.equal(rowB[AT.adSales], 450);
-  close(rowB[AT.acos] as number, 0.2); // 90 / 450
+  close(rowB[AT.acos] as number, 0.236); // 90 × 1.18 / 450
   assert.equal(skuAcos(sheetSkus[1].w30, 150).basis, "AdOrdersXPrice");
 });
 
 test("ratio cells are numbers (fractions), never text", () => {
   const rowA = sheet.aoa[sheet.headerRows[0] + 1];
   assert.equal(typeof rowA[AT.acos], "number");
-  close(rowA[AT.acos] as number, 0.125);
-  close(rowA[AT.tacos] as number, 0.05);
+  close(rowA[AT.acos] as number, 0.1475);
+  close(rowA[AT.tacos] as number, 0.059);
 });
 
 test("Total Sales stays gross; Net Sales = gross − returns × price", () => {
@@ -173,13 +173,13 @@ test("platform total row: Σ of the rows (incl. unmapped spend), ratios Σ ÷ Σ
   assert.equal(t.adSales, 800 + 450);
   assert.equal(t.totalSales, 2750);
   assert.equal(t.netSales, 1600 + 600 + 0);
-  close(t.acos.value, 270 / 1250);
-  close(t.tacos.value, 270 / 2750);
+  close(t.acos.value, (270 * 1.18) / 1250);
+  close(t.tacos.value, (270 * 1.18) / 2750);
   const avg = (0.125 + 0.2) / 2;
   assert.notEqual(t.acos.value, avg);
   const row = sheet.aoa[sheet.totalRows[0]];
   assert.equal(row[AT.spend], 270);
-  close(row[AT.acos] as number, Math.round((270 / 1250) * 10000) / 10000);
+  close(row[AT.acos] as number, Math.round(((270 * 1.18) / 1250) * 10000) / 10000);
   close(row[AT.cpc] as number, Math.round(((118 + 106.2 + 59 + 35.4) / 7) * 100) / 100);
 });
 
@@ -187,7 +187,7 @@ test("7-day block totals use only the 7-day figures", () => {
   const t = sheet.totals.w7;
   assert.equal(t.spend, 30);
   assert.equal(t.adSales, 200);
-  close(t.acos.value, 30 / 200);
+  close(t.acos.value, (30 * 1.18) / 200);
 });
 
 test("no 'Est.', 'Estimated' or 'N/A' anywhere in the sheet AOA or the audit AOA", () => {

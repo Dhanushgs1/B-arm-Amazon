@@ -11,6 +11,7 @@ import {
 import { PageHero } from "@/components/PageHero";
 import { KPICard } from "@/components/KPICard";
 import { DataTable } from "@/components/DataTable";
+import { spendWithTax } from "@/lib/acosTacosRules";
 import { cn } from "@/lib/utils";
 
 const cur = (val: number) => `₹${new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Math.round(val || 0))}`;
@@ -28,7 +29,8 @@ export function MarketplaceCampaigns({ marketplace }: MarketplaceCampaignsProps)
   const totalSpend = useMemo(() => campaigns.reduce((acc, c) => acc + c.spend, 0), [campaigns]);
   const totalSales = useMemo(() => campaigns.reduce((acc, c) => acc + c.sales, 0), [campaigns]);
   const totalOrders = useMemo(() => campaigns.reduce((acc, c) => acc + c.orders, 0), [campaigns]);
-  const overallRoas = totalSpend ? totalSales / totalSpend : 0;
+  // ROAS = Ad Sales ÷ Spend with Tax (acosTacosRules.ts). Campaign spend here is the raw ex-GST figure.
+  const overallRoas = totalSpend ? totalSales / spendWithTax(totalSpend) : 0;
 
   const toggleCampaignStatus = (id: string) => {
     setCampaigns((prev) =>

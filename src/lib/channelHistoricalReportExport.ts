@@ -253,7 +253,7 @@ export async function buildChannelHistoricalReportWorkbook(opts: { channel: Hist
       : []),
     ...info.notes.map((n) => [n]),
     ["Orders = distinct orders containing the product. The GRAND TOTAL counts each order once, so it is less than the sum of the rows when an order has several products."],
-    ["Final = Units − Returns. ACOS / TACOS cells are values (no formulas); spend in every ratio is ad spend WITHOUT GST (user rules, 9 Dec 2026)."],
+    ["Final = Units − Returns. ACOS / TACOS cells are values (no formulas); spend in every ratio is Spend with Tax (ad spend × 1.18, GST-inclusive business metric, 10 Dec 2026)."],
     ...acosTacosNotes(info.name, {
       noAds: !info.hasAds,
       adSalesLine: "Ad Sales = Ad Orders ('Orders by ad') × Selling Price — the Meesho ad export has no ₹ ad revenue.",

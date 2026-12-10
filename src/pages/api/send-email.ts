@@ -1359,12 +1359,12 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
         <td style="${cellStyle}font-weight:800;">${data.noAds ? "0.00%" : ratioTxt(t.tacos?.value ?? 0)}</td>`;
     const totalsTable = t30 || t7 ? `
         <tr><td style="padding-top:18px;">
-          <h3 style="margin:0 0 8px;font-size:14px;font-weight:800;color:#111;">Overall ACOS &amp; TACOS (&#931; spend without GST &#247; &#931; sales)</h3>
+          <h3 style="margin:0 0 8px;font-size:14px;font-weight:800;color:#111;">Overall ACOS &amp; TACOS (&#931; Spend with Tax &#247; &#931; sales)</h3>
           <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border:1px solid #f0f0f0;border-radius:10px;overflow:hidden;">
             <thead><tr style="background:#f9fafb;">${["Window", "Ad spend (without GST)", "Ad spend (with GST)", "Ad sales", "Total sales (gross)", ...(hasNet ? ["Net sales"] : []), ...(hasCpc ? ["CPC"] : []), "ACOS", "TACOS"].map((h, i) => `<th style="padding:8px 10px;text-align:${i ? "right" : "left"};font-size:10px;font-weight:800;color:#6b7280;text-transform:uppercase;">${h}</th>`).join("")}</tr></thead>
             <tbody>${t30 ? `<tr>${totalsCell("30 days", t30)}</tr>` : ""}${t7 ? `<tr>${totalsCell("7 days", t7)}</tr>` : ""}</tbody>
           </table>
-          <p style="margin:6px 0 0;color:#9ca3af;font-size:10.5px;">ACOS = spend without GST &#247; ad sales (actual ad revenue, else ad orders &#215; selling price). TACOS = spend without GST &#247; gross total sales. Net sales = gross &#8722; returned units &#215; price. CPC = spend with GST &#247; ad orders. Spend with GST = spend &#215; 1.18. &#8212; = no valid selling price on file.</p>
+          <p style="margin:6px 0 0;color:#9ca3af;font-size:10.5px;">ACOS = Spend with Tax &#247; ad sales (actual ad revenue, else ad orders &#215; selling price). TACOS = Spend with Tax &#247; gross total sales. Net sales = gross &#8722; returned units &#215; price. CPC = spend with GST &#247; ad orders. Spend with GST = spend &#215; 1.18. &#8212; = no valid selling price on file.</p>
         </td></tr>` : "";
     const histNotes: string[] = [
       ...((data.notes as string[] | undefined) || []),

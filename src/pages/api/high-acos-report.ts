@@ -23,6 +23,7 @@ import { supabasePublic } from "@/lib/amazonReportUpload";
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { readEmailSettings } from "@/lib/emailSettingsStore";
 import { buildAcosTrend, lastIstDates, acosTrendCsv, HIGH_ACOS_DEFAULT_THRESHOLD, HIGH_ACOS_DAYS } from "@/lib/highAcosTrend";
+import { spendWithTax } from "@/lib/acosTacosRules";
 import { ACOS_CHANNELS, toPerDay, amazonRows, flipkartRows, meeshoRows, meeshoAvgPrice, type ChannelAdRow } from "@/lib/highAcosChannels";
 import { internalFetch, internalOrigin } from "@/lib/internalFetch";
 import { checkSessionOrInternal, guard, isInternalRequest } from "@/lib/apiAuth";
@@ -140,9 +141,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       const flaggedSpend = campaigns.reduce((a, c) => a + c.spend, 0);
       // Yesterday missing for this channel = its sheet was not in the upload, not "nothing above the limit".
       const uploaded = rows.some((r) => r.date === lastDate);
-      // TACOS = the channel's ad spend (without tax) ÷ its total sales, every order (7 Dec 2026).
+      // TACOS = the channel's Spend with Tax ÷ its total sales, every order (7 Dec 2026).
       const orderSales = channelSales[ch.key] ?? null;
-      const tacos = orderSales != null && orderSales > 0 && totalSpend > 0 ? totalSpend / orderSales : null;
+      const tacos = orderSales != null && orderSales > 0 && totalSpend > 0 ? spendWithTax(totalSpend) / orderSales : null;
       return { ...ch, campaigns, totalSpend, totalSales, orderSales, tacos, flaggedSpend, uploaded };
     });
     const flagged = channels.reduce((a, c) => a + c.campaigns.length, 0);

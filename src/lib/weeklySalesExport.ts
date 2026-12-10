@@ -69,7 +69,7 @@ export function appendWeeklyKpiSheet(wb: XLSX.WorkBook, opts: { channelName: str
   const { aoa, formats } = weeklyKpiSheetRows(opts.lastLabel, opts.thisLabel, opts.kpis);
   const title = [`${opts.channelName} Weekly Sales — Sales & Ads Summary`];
   const explain = [
-    "Ad spend is shown without GST and with GST (× 1.18). ACOS = spend without GST ÷ ad sales; TACOS = spend without GST ÷ GROSS sales; CPC = spend with GST ÷ ad orders. Gross Sales = order value before returns; Net Sales = Gross − returned units × price.",
+    "Ad spend is shown without GST and with GST (× 1.18). ACOS = Spend with Tax ÷ ad sales; TACOS = Spend with Tax ÷ GROSS sales; CPC = Spend with Tax ÷ ad orders; ROAS = ad sales ÷ Spend with Tax. Gross Sales = order value before returns; Net Sales = Gross − returned units × price.",
   ];
   const rows: (string | number)[][] = [title, explain, [], ...aoa, [], ...(opts.notes || []).map((n) => [n])];
   const ws = XLSX.utils.aoa_to_sheet(rows);

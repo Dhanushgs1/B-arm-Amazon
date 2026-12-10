@@ -310,7 +310,7 @@ export function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: strin
   const overallPlatforms = platforms.filter((p: any) => p.overall);
   const overallTable = overallPlatforms.length ? `
         <tr><td style="padding-top:18px;">
-          <p style="margin:0 0 6px;font-size:13px;font-weight:700;color:#111;">Overall ACOS &amp; TACOS (ad spend without GST; Σ spend ÷ Σ revenue)</p>
+          <p style="margin:0 0 6px;font-size:13px;font-weight:700;color:#111;">Overall ACOS &amp; TACOS (GST-inclusive: Spend with Tax ÷ Σ revenue)</p>
           <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-size:12px;">
             <thead><tr>
               <th ${td}>Platform</th><th ${td}>Window</th><th ${td}>Ad spend</th><th ${td}>Ad Sales</th><th ${td}>Total sales</th><th ${td}>ACOS</th><th ${td}>TACOS</th>
@@ -523,7 +523,7 @@ export function buildAdSpendDailyHtml(data: Record<string, any>, _toEmail: strin
           <p style="margin:16px 0 0;color:#9ca3af;font-size:11px;line-height:1.6;">
             ${data.productCount || 0} advertised products across platforms${data.lowSpendCampaignCount ? ` &#183; ${data.lowSpendCampaignCount} low-spend campaigns flagged` : ""}.
             Full per-product breakdown, Ad Status Report, Action Sheet and Low Spend Campaigns are in the attached workbook.<br/>
-            ACOS = ad spend (without tax) &#247; ad sales: actual ad revenue; with none, ad orders &#215; selling price (Meesho: Orders by ad &#215; price); with no ad orders, spend &#247; selling price. No spend = 0%; &#8212; = no valid selling price on file (blank in the workbook). TACOS = ad spend (without tax) &#247; total sales of every order. CPC = ad spend (with tax) &#247; ad orders (ad spend with tax when there are none). Totals are &#931; spend &#247; &#931; sales.
+            ACOS = Spend with Tax (ad spend without tax × 1.18) &#247; ad sales: actual ad revenue; with none, ad orders &#215; selling price (Meesho: Orders by ad &#215; price); with no ad orders, spend &#247; selling price. No spend = 0%; &#8212; = no valid selling price on file (blank in the workbook). TACOS = Spend with Tax &#247; total sales of every order. CPC = Spend with Tax &#247; ad orders (Spend with Tax when there are none). ROAS = ad sales &#247; Spend with Tax. Totals are &#931; Spend with Tax &#247; &#931; sales. GST-inclusive business metrics; they differ from the Amazon Ads console.
           </p>
         </td></tr>
         <tr><td align="center" style="padding-top:24px;">

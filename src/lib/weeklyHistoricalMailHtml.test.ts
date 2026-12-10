@@ -26,7 +26,7 @@ test("weekly mail: KPI rows from weeklyCompareRows render Gross/Net/GST/CPC/ACOS
     departments: [], notes: [],
   }, "x@example.com");
   assert.doesNotMatch(html, FORBIDDEN);
-  for (const want of ["Gross Sales", "Net Sales", "Ad Spend (without GST)", "Ad Spend (with GST)", "Ad Sales", "CPC", "ACOS", "TACOS", "25.00%", "—"]) {
+  for (const want of ["Gross Sales", "Net Sales", "Ad Spend (without GST)", "Ad Spend (with GST)", "Ad Sales", "CPC", "ACOS", "TACOS", "29.50%", "—"]) {
     assert.ok(html.includes(want), want);
   }
 });

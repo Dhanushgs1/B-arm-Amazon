@@ -1,4 +1,4 @@
-// Bundled for deploy (26 Nov 2026 IST): src/lib/adSpendReportExport.ts of Vercel commit test/barm-reports-acos-tacos-20261209 with its src/lib deps,
+// Bundled for deploy (26 Nov 2026 IST): src/lib/adSpendReportExport.ts of Vercel commit 49c8f1f-plus-spend-with-tax-wip with its src/lib deps,
 // amazonReportUpload/siteUrl replaced by Deno stand-ins (same as v62). Source of truth = that commit.
 // src/lib/adSpendReportExport.ts
 import XLSX4 from "npm:xlsx-js-style@1.2.0";
@@ -847,6 +847,123 @@ function metaCampaignPart(name) {
   return i >= 0 ? name.slice(0, i) : name;
 }
 
+// src/lib/acosTacosRules.ts
+var BLANK = "";
+var n = (v) => {
+  const x = Number(v);
+  return Number.isFinite(x) ? x : 0;
+};
+var GST_MULTIPLIER = 1.18;
+var spendWithTax = (spendExGst) => n(spendExGst) * GST_MULTIPLIER;
+function acos(i) {
+  const spend = spendWithTax(i.spend);
+  const rev = n(i.adRevenue);
+  if (rev > 0) return { value: spend / rev, basis: "Actual", denominator: rev };
+  if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
+  const price = n(i.sellingPrice);
+  if (price <= 0) return { value: null, basis: "MissingPrice", denominator: 0 };
+  const orders = n(i.adOrders);
+  if (orders > 0) return { value: spend / (orders * price), basis: "AdOrdersXPrice", denominator: orders * price };
+  return { value: spend / price, basis: "PriceFallback", denominator: price };
+}
+function tacos(a, b, c, d) {
+  const i = typeof a === "number" ? { spend: a, totalRevenue: b, orders: c, sellingPrice: d } : a;
+  const spend = spendWithTax(i.spend);
+  const rev = n(i.totalRevenue);
+  if (rev > 0) return { value: spend / rev, basis: "Actual", denominator: rev };
+  if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
+  const price = n(i.sellingPrice);
+  if (price <= 0) return { value: null, basis: "MissingPrice", denominator: 0 };
+  const orders = n(i.orders);
+  if (orders > 0) return { value: spend / (orders * price), basis: "QtyXPrice", denominator: orders * price };
+  return { value: spend / price, basis: "PriceFallback", denominator: price };
+}
+function overallAcos(totalSpend, totalAdSales, extraDerivedAdSales = 0) {
+  const spend = spendWithTax(totalSpend);
+  const sales = n(totalAdSales) + n(extraDerivedAdSales);
+  if (sales > 0) return { value: spend / sales, basis: "Actual", denominator: sales };
+  if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
+  return { value: null, basis: "NoDenominator", denominator: 0 };
+}
+function overallTacos(totalSpend, totalRevenue) {
+  const spend = spendWithTax(totalSpend);
+  const sales = n(totalRevenue);
+  if (sales > 0) return { value: spend / sales, basis: "Actual", denominator: sales };
+  if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
+  return { value: null, basis: "NoDenominator", denominator: 0 };
+}
+function cpc(spendInclGst, adOrders) {
+  const s = n(spendInclGst);
+  const o = n(adOrders);
+  return o > 0 ? s / o : s;
+}
+var round4 = (v) => Math.round(v * 1e4) / 1e4;
+function ratioCell(r) {
+  if (r.value === null) return BLANK;
+  return round4(r.value);
+}
+var ratioJson = (r) => ({ value: r.value === null ? null : round4(r.value), basis: r.basis });
+function basisLabel(b) {
+  switch (b) {
+    case "Actual":
+      return "Actual revenue";
+    case "AdOrdersXPrice":
+      return "Derived: ad orders \xD7 selling price";
+    case "QtyXPrice":
+      return "Derived: order qty \xD7 selling price";
+    case "PriceFallback":
+      return "Fallback: spend \xF7 selling price";
+    case "NoSpend":
+      return "No ad spend (0%)";
+    case "MissingPrice":
+      return "DATA ISSUE: no valid selling price";
+    case "NoDenominator":
+      return "DATA ISSUE: spend with no sales on file";
+  }
+}
+var AUDIT_SHEET_NAME = "Calculation audit";
+var AUDIT_HEADER = [
+  "Platform",
+  "Window",
+  "SKU",
+  "Product",
+  "Selling Price",
+  "Spend with Tax",
+  "Ad Sales",
+  "Total Sales",
+  "ACOS",
+  "ACOS basis",
+  "ACOS denominator",
+  "TACOS",
+  "TACOS basis",
+  "TACOS denominator"
+];
+function auditAoa(rows) {
+  const out = [AUDIT_HEADER];
+  for (const r of rows) {
+    out.push([
+      r.platform,
+      r.window,
+      r.sku,
+      r.name ?? "",
+      Math.round(n(r.sellingPrice) * 100) / 100,
+      Math.round(spendWithTax(r.spend) * 100) / 100,
+      Math.round(n(r.adSales) * 100) / 100,
+      Math.round(n(r.totalSales) * 100) / 100,
+      ratioCell(r.acos),
+      basisLabel(r.acos.basis),
+      Math.round(n(r.acos.denominator) * 100) / 100,
+      ratioCell(r.tacos),
+      basisLabel(r.tacos.basis),
+      Math.round(n(r.tacos.denominator) * 100) / 100
+    ]);
+  }
+  return out;
+}
+function missingPriceRows(rows) {
+  return rows.filter((r) => r.acos.basis === "MissingPrice" || r.tacos.basis === "MissingPrice");
+}
+
 // src/lib/googleWebsiteOrders.ts
 var num3 = (v) => {
   const n2 = Number(String(v ?? "").replace(/,/g, ""));
@@ -913,9 +1030,10 @@ function mergeGoogleWebsiteOrders(cardRows, shopifyOrders) {
 }
 function googleAdsRatios(spend, adSales) {
   if (!(spend > 0)) return { acos: null, roas: null };
+  const spendTax2 = spendWithTax(spend);
   return {
-    acos: adSales > 0 ? spend / adSales : null,
-    roas: adSales / spend
+    acos: adSales > 0 ? spendTax2 / adSales : null,
+    roas: adSales / spendTax2
   };
 }
 function metaAdsAttributedSales(shopifyOrders, start, end) {
@@ -2544,121 +2662,6 @@ function buildProductMarketingResolver(marketing) {
 
 // supabase/edge-build/ad-spend-report-shims/siteUrl.ts
 var SITE_URL = Deno.env.get("NEXT_PUBLIC_SITE_URL") || "https://amazon-ppc-analytics-dashboard.vercel.app";
-
-// src/lib/acosTacosRules.ts
-var BLANK = "";
-var n = (v) => {
-  const x = Number(v);
-  return Number.isFinite(x) ? x : 0;
-};
-function acos(i) {
-  const spend = n(i.spend);
-  const rev = n(i.adRevenue);
-  if (rev > 0) return { value: spend / rev, basis: "Actual", denominator: rev };
-  if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
-  const price = n(i.sellingPrice);
-  if (price <= 0) return { value: null, basis: "MissingPrice", denominator: 0 };
-  const orders = n(i.adOrders);
-  if (orders > 0) return { value: spend / (orders * price), basis: "AdOrdersXPrice", denominator: orders * price };
-  return { value: spend / price, basis: "PriceFallback", denominator: price };
-}
-function tacos(a, b, c, d) {
-  const i = typeof a === "number" ? { spend: a, totalRevenue: b, orders: c, sellingPrice: d } : a;
-  const spend = n(i.spend);
-  const rev = n(i.totalRevenue);
-  if (rev > 0) return { value: spend / rev, basis: "Actual", denominator: rev };
-  if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
-  const price = n(i.sellingPrice);
-  if (price <= 0) return { value: null, basis: "MissingPrice", denominator: 0 };
-  const orders = n(i.orders);
-  if (orders > 0) return { value: spend / (orders * price), basis: "QtyXPrice", denominator: orders * price };
-  return { value: spend / price, basis: "PriceFallback", denominator: price };
-}
-function overallAcos(totalSpend, totalAdSales, extraDerivedAdSales = 0) {
-  const spend = n(totalSpend);
-  const sales = n(totalAdSales) + n(extraDerivedAdSales);
-  if (sales > 0) return { value: spend / sales, basis: "Actual", denominator: sales };
-  if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
-  return { value: null, basis: "NoDenominator", denominator: 0 };
-}
-function overallTacos(totalSpend, totalRevenue) {
-  const spend = n(totalSpend);
-  const sales = n(totalRevenue);
-  if (sales > 0) return { value: spend / sales, basis: "Actual", denominator: sales };
-  if (spend <= 0) return { value: 0, basis: "NoSpend", denominator: 0 };
-  return { value: null, basis: "NoDenominator", denominator: 0 };
-}
-function cpc(spendInclGst, adOrders) {
-  const s = n(spendInclGst);
-  const o = n(adOrders);
-  return o > 0 ? s / o : s;
-}
-var round4 = (v) => Math.round(v * 1e4) / 1e4;
-function ratioCell(r) {
-  if (r.value === null) return BLANK;
-  return round4(r.value);
-}
-var ratioJson = (r) => ({ value: r.value === null ? null : round4(r.value), basis: r.basis });
-function basisLabel(b) {
-  switch (b) {
-    case "Actual":
-      return "Actual revenue";
-    case "AdOrdersXPrice":
-      return "Derived: ad orders \xD7 selling price";
-    case "QtyXPrice":
-      return "Derived: order qty \xD7 selling price";
-    case "PriceFallback":
-      return "Fallback: spend \xF7 selling price";
-    case "NoSpend":
-      return "No ad spend (0%)";
-    case "MissingPrice":
-      return "DATA ISSUE: no valid selling price";
-    case "NoDenominator":
-      return "DATA ISSUE: spend with no sales on file";
-  }
-}
-var AUDIT_SHEET_NAME = "Calculation audit";
-var AUDIT_HEADER = [
-  "Platform",
-  "Window",
-  "SKU",
-  "Product",
-  "Selling Price",
-  "Spend (without GST)",
-  "Ad Sales",
-  "Total Sales",
-  "ACOS",
-  "ACOS basis",
-  "ACOS denominator",
-  "TACOS",
-  "TACOS basis",
-  "TACOS denominator"
-];
-function auditAoa(rows) {
-  const out = [AUDIT_HEADER];
-  for (const r of rows) {
-    out.push([
-      r.platform,
-      r.window,
-      r.sku,
-      r.name ?? "",
-      Math.round(n(r.sellingPrice) * 100) / 100,
-      Math.round(n(r.spend) * 100) / 100,
-      Math.round(n(r.adSales) * 100) / 100,
-      Math.round(n(r.totalSales) * 100) / 100,
-      ratioCell(r.acos),
-      basisLabel(r.acos.basis),
-      Math.round(n(r.acos.denominator) * 100) / 100,
-      ratioCell(r.tacos),
-      basisLabel(r.tacos.basis),
-      Math.round(n(r.tacos.denominator) * 100) / 100
-    ]);
-  }
-  return out;
-}
-function missingPriceRows(rows) {
-  return rows.filter((r) => r.acos.basis === "MissingPrice" || r.tacos.basis === "MissingPrice");
-}
 
 // src/lib/adSpendReportExport.ts
 var LOW_SPEND_THRESHOLD = 50;
@@ -4771,7 +4774,7 @@ async function buildAdSpendReportWorkbook(opts) {
   {
     const ratioOf = (r) => ({ value: r.value, basis: r.basis });
     const totAoa = [
-      ["ACOS & TACOS \u2014 platform totals (ad spend without GST)", "", "", "", "", "", "", "", ""],
+      ["ACOS & TACOS \u2014 platform totals (Spend with Tax)", "", "", "", "", "", "", "", ""],
       ["Platform", "Window", "Ad spend (without tax)", "Ad Sales (actual)", "Ad Sales (ad orders \xD7 price)", "Ad Sales (total)", "Total sales", "ACOS", "TACOS"]
     ];
     platformSummaries.forEach((ps) => {
@@ -5194,8 +5197,8 @@ async function buildAdSpendReportWorkbook(opts) {
     ] : [],
     ["Spend (with tax) = raw ad spend x 1.18 (a flat 18% GST for every product), applied once after summing \u2014 never a per-row multiply."],
     [`CPC = Spend (with tax) \xF7 ad orders \u2014 the ad platform's own ad-attributed orders (Amazon "7 Day Total Orders", Flipkart ads units sold, Meesho "Orders by ad"; the "Ad orders" columns). When there are no ad orders, CPC = Spend (with tax). (Approved B-ARM rule, 9 Dec 2026 \u2014 it used to divide by every unit sold.)`],
-    [`ACOS (B-ARM rule, 9 Dec 2026 \u2014 every ACOS on the Summary, ACOS & TACOS totals, Ad spend report, SKU Wise and Action sheets, and the email; shared code src/lib/acosTacosRules.ts): spend is always WITHOUT GST. ACOS = Spend \xF7 Ad Sales. Ad Sales = the actual ad revenue \u2014 Amazon: the AM-ads rows' Spend \xF7 their "7 Day Total Sales" (Sponsored Products plus your per-SKU SB/SD split rows and mapped SB/SD campaigns, so spend and revenue share one scope); Flipkart: the ads export's Total Revenue. With no actual ad revenue: ad orders \xD7 selling price (Meesho always \u2014 its ads export has "Orders by ad" but no \u20B9 revenue); with no ad orders either but spend: Spend \xF7 selling price. No spend: 0%. No valid selling price where one is needed: the cell is left blank and the product is listed on the Calculation audit sheet \u2014 a price is never invented. Platform ACOS (ACOS & TACOS totals sheet and the mail) = \u03A3 spend \xF7 \u03A3 Ad Sales (actual + ad orders \xD7 price) \u2014 never an average of product ACOS, and never including the Spend \xF7 price figures.`],
-    ["TACOS (9 Dec 2026): Spend (without tax) \xF7 total sales revenue of the product in the same window \u2014 every order, ad and organic (Amazon: item-price of non-cancelled orders; Flipkart: Invoice Amount, else listing price \xD7 units for a line without one; Meesho: every order's Supplier Listed Price \xD7 quantity). With no sales: order quantity \xD7 price, else Spend \xF7 price; no spend: 0%; blank when no price is on file. Platform TACOS = \u03A3 spend \xF7 \u03A3 total sales of every product on the platform. Meta/Google rows have no TACOS (no per-product total sales)."],
+    [`ACOS (B-ARM rule, 9 Dec 2026 \u2014 every ACOS on the Summary, ACOS & TACOS totals, Ad spend report, SKU Wise and Action sheets, and the email; shared code src/lib/acosTacosRules.ts): spend is always Spend with Tax (raw ad spend \xD7 1.18, GST-inclusive business metric). ACOS = Spend with Tax \xF7 Ad Sales. Ad Sales = the actual ad revenue \u2014 Amazon: the AM-ads rows' Spend \xF7 their "7 Day Total Sales" (Sponsored Products plus your per-SKU SB/SD split rows and mapped SB/SD campaigns, so spend and revenue share one scope); Flipkart: the ads export's Total Revenue. With no actual ad revenue: ad orders \xD7 selling price (Meesho always \u2014 its ads export has "Orders by ad" but no \u20B9 revenue); with no ad orders either but spend: Spend \xF7 selling price. No spend: 0%. No valid selling price where one is needed: the cell is left blank and the product is listed on the Calculation audit sheet \u2014 a price is never invented. Platform ACOS (ACOS & TACOS totals sheet and the mail) = \u03A3 Spend with Tax \xF7 \u03A3 Ad Sales (actual + ad orders \xD7 price) \u2014 never an average of product ACOS, and never including the Spend \xF7 price figures.`],
+    ["TACOS (GST-inclusive, 10 Dec 2026): Spend with Tax \xF7 total sales revenue of the product in the same window \u2014 every order, ad and organic (Amazon: item-price of non-cancelled orders; Flipkart: Invoice Amount, else listing price \xD7 units for a line without one; Meesho: every order's Supplier Listed Price \xD7 quantity). With no sales: order quantity \xD7 price, else Spend \xF7 price; no spend: 0%; blank when no price is on file. Platform TACOS = \u03A3 Spend with Tax \xF7 \u03A3 total sales of every product on the platform. Meta/Google rows have no TACOS (no per-product total sales)."],
     ['"Orders" = units sold of that product in the window, from the Orders/Order report, cancelled orders excluded. This is NOT ad-click-attributed units.'],
     [`Meesho ad metrics count ad orders only \u2014 Summary, Ad spend report, SKU Wise Report, Action Sheet and the daily email: Orders = "Orders by ad" from Meesho's own Ads report (matches the Meesho (B Arm) Spend sheet 1:1 for the same SKU and date), Summary / Ad spend report Total Sales = Ad Sales (Ad Orders x Price), CPC = Spend (with tax) / Ad Orders, ACOS = Spend \xF7 (Ad Orders \xD7 Price); Spend \xF7 Price when there are no ad orders. Ad Sales on the SKU Wise sheet is that same ad orders \xD7 price figure. Total Sales and TACOS on the SKU Wise sheet use every Meesho order. Overall sales QTS/Value and the Meesho (B Arm) orders leaderboard still count every Meesho order. The orders sheet's "Order source = Ad order" tag is NOT used \u2014 Meesho's two exports don't always agree on it. Amazon/Flipkart are unaffected.`],
     ['"Day" = the single reporting day above. "Range" = that day and the', rangeDays - 1, "days before it, inclusive."],

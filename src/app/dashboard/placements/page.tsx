@@ -6,6 +6,7 @@ import { useDashboard } from "@/lib/DashboardContext";
 import { mcp } from "@/lib/api";
 import { exportToExcel } from "@/lib/excelExport";
 import { DataTable } from "@/components/DataTable";
+import { spendWithTax } from "@/lib/acosTacosRules";
 import { PageHero } from "@/components/PageHero";
 import { KPICard } from "@/components/KPICard";
 import { KpiDrilldownModal } from "@/components/KpiDrilldownModal";
@@ -119,8 +120,10 @@ export default function PlacementsPage() {
     const filtered = rows.filter((r: any) => (r.placementClassification || r.placement || "").toLowerCase().includes(placementStr));
     const spend = filtered.reduce((a: number, b: any) => a + (b.spend || 0), 0);
     const sales = filtered.reduce((a: number, b: any) => a + (b.sales || 0), 0);
-    const roas = spend > 0 ? (sales / spend) : 0;
-    const acos = sales > 0 ? (spend / sales) * 100 : 0;
+    // GST-inclusive business metrics: Spend with Tax = raw spend × 1.18 (acosTacosRules.ts).
+    const spendTax = spendWithTax(spend);
+    const roas = spendTax > 0 ? (sales / spendTax) : 0;
+    const acos = sales > 0 ? (spendTax / sales) * 100 : 0;
     return { spend, sales, roas, acos, rows: filtered };
   };
 

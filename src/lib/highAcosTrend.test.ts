@@ -11,11 +11,12 @@ const perDay = (...campaigns: ReturnType<typeof series>[]) =>
 
 test("keeps only campaigns whose 7-day ACOS is above the threshold", () => {
   const good = series("Good", DATES.map(() => [100, 1000])); // 10%
-  const bad = series("Bad", DATES.map(() => [100, 500])); // 20%
-  const edge = series("Edge", DATES.map(() => [140, 1000])); // exactly 14% — not above
+  // GST-inclusive ACOS (Spend with Tax = spend × 1.18, 10 Dec 2026): Good 11.8%, Bad 23.6%, Edge exactly 14%.
+  const bad = series("Bad", DATES.map(() => [100, 500])); // 23.6%
+  const edge = series("Edge", DATES.map(() => [140, 1180])); // exactly 14% (165.2 ÷ 1180) — not above
   const rows = buildAcosTrend(perDay(good, bad, edge), 14, 200);
   assert.deepEqual(rows.map((r) => r.name), ["Bad"]);
-  assert.equal(Math.round(rows[0].acos!), 20);
+  assert.equal(Math.round(rows[0].acos!), 24);
   assert.equal(rows[0].daysAbove, 7);
 });
 
@@ -67,5 +68,5 @@ test("csv has one column per day and every row", () => {
   const lines = acosTrendCsv(rows, DATES).split("\r\n");
   assert.equal(lines.length, 2);
   assert.match(lines[0], /ACOS % 2026-10-04/);
-  assert.match(lines[1], /^"Bad, ""quoted""","20.0"/);
+  assert.match(lines[1], /^"Bad, ""quoted""","23.6"/);
 });

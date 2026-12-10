@@ -6,6 +6,7 @@ import { MARKETPLACE_META, generateMarketplaceCampaigns, type MarketplaceId } fr
 import { PageHero } from "@/components/PageHero";
 import { KPICard } from "@/components/KPICard";
 import { DataTable } from "@/components/DataTable";
+import { spendWithTax } from "@/lib/acosTacosRules";
 
 const cur = (val: number) => `₹${new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Math.round(val || 0))}`;
 const num = (val: number) => new Intl.NumberFormat("en-IN").format(Math.round(val || 0));
@@ -34,8 +35,9 @@ export function MarketplacePlacements({ marketplace }: { marketplace: Exclude<Ma
           spend,
           sales,
           orders,
-          roas: Math.round(roas * 10) / 10,
-          acos: sales ? Math.round((spend / sales) * 1000) / 10 : 0,
+          // GST-inclusive business metrics (Spend with Tax = spend × 1.18), see acosTacosRules.ts.
+          roas: spendWithTax(spend) > 0 ? Math.round((sales / spendWithTax(spend)) * 10) / 10 : 0,
+          acos: sales ? Math.round((spendWithTax(spend) / sales) * 1000) / 10 : 0,
         };
       })
     );
