@@ -1,7 +1,7 @@
 import { fetchAllRows, isGenuineAmReturn, isGenuineFbaReturn } from "@/lib/historicalAnalysisReportExport";
 import { istDayWindowUtc, istDateOnly, isStandardOrderId, fetchAllRowsKeyset } from "@/lib/amazonReportShared";
 import { dedupeSellerFlexReturns, spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
-import { isSpCardRow, isCampaignCardRow, allocateCampaignSpend } from "@/lib/amazonAdSourceRules";
+import { amazonAdRowsForReports, allocateCampaignSpend } from "@/lib/amazonAdSourceRules";
 import { fetchMisAmazonOrders, fetchMisAmazonReturns, fetchMisFbaReturns, fetchMisSellerFlexReturns, fetchAllMisReportDataInfo } from "@/lib/misAdapters";
 import { staleSourceWarnings } from "@/lib/reportCoverage";
 import { categorizeTitle, resolveProductName } from "@/lib/categoryMap";
@@ -109,7 +109,7 @@ export async function loadAmazonSkuPeriodData(opts: {
   const coveragePromise = fetchAllMisReportDataInfo();
   // Fetch every relevant row once across the whole span of the periods, split by date in memory
   // below — same "fetch once, filter per window" approach historicalAnalysisReportExport.ts uses for its 30/7-day windows.
-  const [orderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adRows, campaignAdRows, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
+  const [orderRows, amReturnRows, fbaReturnRows, sfReturnRows, priceListingRows, ledgerRows, adSource, productMaster, masterSkuid, masterSkuidCatalog, productMarketing] = await Promise.all([
     fetchMisAmazonOrders((q) => q.gte("purchase_datetime", ordersWindow.gte).lt("purchase_datetime", ordersWindow.lt), { erpOnly: !!opts.erpOnly }),
     fetchMisAmazonReturns((q) => q.gte("return_request_date", rangeStart).lte("return_request_date", rangeEnd)),
     fetchMisFbaReturns((q) =>
@@ -129,25 +129,29 @@ export async function loadAmazonSkuPeriodData(opts: {
     // Sponsored-Products performance per advertised SKU per day — lets the category insights below
     // attribute a decline to ad pull-back rather than guessing. Optional: an account with no ads
     // uploaded simply yields no rows, and the campaign reason never fires.
-    includeAds
-      ? fetchAllRows("barm_amazon_sp_advertised_product", (q) =>
-          q.gte("report_date", rangeStart).lte("report_date", rangeEnd)
-        ).then((rows) => rows.filter(isSpCardRow)).catch(() => [])
-      : Promise.resolve([]),
-    // Sponsored Brands / Display spend from their own cards plus the campaign-to-SKU mapping — the
-    // SKU attribution the SP card can't carry (it has no Brand/Display rows). Optional like the SP rows.
+    // Amazon ad rows from the SAME source as the platform totals (amazonAdRowsForReports): per day, the
+    // daily combined upload (barm_daily_am_ads, deduplicated) when it has rows for that day, otherwise the
+    // Upload-page cards (SP, SB, SD). One source per day, so no day is counted twice, and a day the cards
+    // lack (e.g. after the SP/SB/SD cards stop) is still covered by the upload. SB/SD campaign rows get the
+    // campaign-to-SKU map for the SKU split below.
     includeAds
       ? Promise.all([
+          fetchAllRows("barm_amazon_sp_advertised_product", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd)),
           fetchAllRows("barm_amazon_sb_campaign", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd)),
           fetchAllRows("barm_amazon_sd_campaign", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd)),
           fetchAllRows("barm_amazon_campaign_sku_map", (q) => q, ["campaign_name", "sku"]),
-        ]).then(([sb, sd, map]) => ({ rows: [...sb, ...sd].filter(isCampaignCardRow), map })).catch(() => ({ rows: [], map: [] }))
-      : Promise.resolve({ rows: [], map: [] }),
+          fetchAllRows("barm_daily_am_ads", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd)),
+        ]).then(([sp, sb, sd, map, daily]) => {
+          const src = amazonAdRowsForReports(sp, sb, sd, daily);
+          return { adRows: src.spRows, campaignAdRows: { rows: [...src.sbRows, ...src.sdRows], map } };
+        }).catch(() => ({ adRows: [], campaignAdRows: { rows: [], map: [] } }))
+      : Promise.resolve({ adRows: [], campaignAdRows: { rows: [], map: [] } }),
     fetchProductMasterMap(),
     fetchMasterSkuidMap(),
     fetchMasterSkuidAmazonCatalog(),
     fetchProductMarketingMap(),
   ]);
+  const { adRows, campaignAdRows } = adSource;
   const { resolveName: resolveBarmName, resolveCategory: resolveBarmCategory } = buildProductMasterResolver(productMaster);
   const { resolveName: resolveSkuidName, resolveCategory: resolveSkuidCategory } = buildMasterSkuidResolver(masterSkuid);
   const { resolveName: resolveMarketingName, resolveCategory: resolveMarketingCategory } = buildProductMarketingResolver(productMarketing);
@@ -288,9 +292,9 @@ export async function loadAmazonSkuPeriodData(opts: {
 
   // ── Ad spend/clicks per SKU per period (Sponsored Products) ──
   const adsBySkuPeriod = new Map<string, { spend: number; adSales: number; adOrders: number; clicks: number; impressions: number }>();
-  // Plain sum of every SP-card row's raw spend (no orphan-campaign divisor). Rows the daily combined
-  // upload wrote (incl. its per-SKU Brand/Display split) are left out — that upload feeds the 7-Day
-  // Ad Spend Report alone (amazonAdSourceRules.ts, 27 Oct 2026).
+  // Plain sum of each SP row's raw spend (no orphan-campaign divisor). The rows come from
+  // amazonAdRowsForReports: per day, the daily combined upload (with its per-SKU split) when the upload
+  // has that day, else the SP card — the same source the platform totals and Ad Spend Report use.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   adRows.forEach((r: any) => {
     const sku = r.advertised_sku;

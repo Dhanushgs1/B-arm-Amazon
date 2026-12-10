@@ -538,8 +538,9 @@ export async function fetchFlipkartCampaigns(
   });
 
   const rows = Object.values(map).map((c) => {
-    c.roas = c.spend > 0 ? c.sales / c.spend : 0;
-    c.acos = c.sales > 0 ? (c.spend / c.sales) * 100 : 0;
+    // GST-inclusive ratios (Spend with Tax = raw ad spend × 1.18, applied once); c.spend stays raw.
+    c.roas = c.spend > 0 ? c.sales / spendWithTax(c.spend) : 0;
+    c.acos = c.sales > 0 ? (spendWithTax(c.spend) / c.sales) * 100 : 0;
     c.ctr = c.impressions > 0 ? (c.clicks / c.impressions) * 100 : 0;
     c.status = c.spend > 0 ? "ACTIVE" : "IDLE";
     return c;
