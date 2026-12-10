@@ -171,8 +171,9 @@ export interface AcosTacosSheetOpts {
 export const acosTacosHeader = (idHeader: string) => [
   "SKU", idHeader, "Product Name", "Selling Price", "Ad Spend without GST", "Ad Spend with GST", "Ad Orders", "Ad Sales",
   "Total Orders", "Returns", "Final Orders", "Total Sales (gross)", "Net Sales", "CPC", "ACOS", "TACOS",
+  "ACOS denominator (Ad Sales used)", "ACOS basis", "TACOS denominator (Total Sales used)", "TACOS basis",
 ];
-const MONEY_COLS = [3, 4, 5, 7, 11, 12, 13];
+const MONEY_COLS = [3, 4, 5, 7, 11, 12, 13, 16, 18];
 const UNIT_COLS = [6, 8, 9, 10];
 const RATIO_COLS = [14, 15];
 

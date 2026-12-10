@@ -114,6 +114,7 @@ test("columns are exactly the specified set, in order, for both window blocks", 
   assert.deepEqual([...ACOS_TACOS_COLS], [
     "SKU", "ASIN", "Product Name", "Selling Price", "Ad Spend without GST", "Ad Spend with GST", "Ad Orders",
     "Ad Sales", "Total Orders", "Returns", "Final Orders", "Total Sales (gross)", "Net Sales", "CPC", "ACOS", "TACOS",
+    "ACOS denominator (Ad Sales used)", "ACOS basis", "TACOS denominator (Total Sales used)", "TACOS basis",
   ]);
   assert.equal(sheet.headerRows.length, 2);
   for (const r of sheet.headerRows) assert.deepEqual(sheet.aoa[r], [...ACOS_TACOS_COLS]);
@@ -232,4 +233,20 @@ test("Flipkart / Meesho floor (seller rule): Final = max(0, Orders − Returns),
   const am = buildAcosTacosSheet(skus, null, { label30: "30", label7: "7" });
   assert.equal(am.totals.w30.final, 1);
   assert.equal(am.totals.w30.netSales, 200 - 670);
+});
+
+test("denominator columns show the exact sales used for ACOS and TACOS, with the basis of each", () => {
+  const numeric = sheet.aoa.filter((r) => typeof r[AT.acos] === "number");
+  assert.ok(numeric.length > 0);
+  for (const r of numeric) {
+    assert.equal(typeof r[AT.acosDen], "number");
+    assert.equal(typeof r[AT.tacosDen], "number");
+    assert.ok(typeof r[AT.acosBasis] === "string" && typeof r[AT.tacosBasis] === "string");
+    if (r[AT.acosBasis] === "Actual revenue") assert.equal(r[AT.acosDen], r[AT.adSales]);
+    if (r[AT.tacosBasis] === "Actual revenue") assert.equal(r[AT.tacosDen], r[AT.totalSales]);
+  }
+  // Totals: the ACOS denominator is Σ Ad Sales and the TACOS denominator is Σ Total Sales (gross).
+  const t = sheet.aoa[sheet.totalRows[0]];
+  assert.equal(t[AT.acosDen], t[AT.adSales]);
+  assert.equal(t[AT.tacosDen], t[AT.totalSales]);
 });

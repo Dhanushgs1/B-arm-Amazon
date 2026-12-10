@@ -1278,7 +1278,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
         ...(isTotal ? { border: { top: { style: "medium", color: { rgb: "312E81" } }, bottom: { style: "medium", color: { rgb: "312E81" } } } } : {}),
         ...(atUnmappedSet.has(r) ? { fill: { fgColor: { rgb: "FEF3C7" } } } : {}),
       };
-      if (c === AT.price || c === AT.spend || c === AT.spendTax || c === AT.adSales || c === AT.totalSales || c === AT.netSales || c === AT.cpc) {
+      if (c === AT.price || c === AT.spend || c === AT.spendTax || c === AT.adSales || c === AT.totalSales || c === AT.netSales || c === AT.cpc || c === AT.acosDen || c === AT.tacosDen) {
         style.numFmt = "#,##0.00";
       } else if (c >= AT.adOrders && c <= AT.final) {
         style.numFmt = "#,##0";
