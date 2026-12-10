@@ -52,7 +52,6 @@ test("ACOS & TACOS sheet: header columns, both windows, total row = Σ SKU rows"
   assert.deepEqual(acosTacosHeader("FSN"), [
     "SKU", "FSN", "Product Name", "Selling Price", "Ad Spend without GST", "Ad Spend with GST", "Ad Orders", "Ad Sales",
     "Total Orders", "Returns", "Final Orders", "Total Sales (gross)", "Net Sales", "CPC", "ACOS", "TACOS",
-    "ACOS denominator (Ad Sales used)", "ACOS basis", "TACOS denominator (Total Sales used)", "TACOS basis",
   ]);
   assert.equal(res.headerRows.length, 2);
   assert.equal(res.totalRows.length, 2);

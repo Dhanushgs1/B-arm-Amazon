@@ -17,7 +17,7 @@ import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/product
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, fetchMasterSkuidAmazonCatalog, fetchMasterSkuidsByName, gstMultiplierFromTax, DEFAULT_GST_MULTIPLIER } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 import { SITE_URL } from "@/lib/siteUrl";
-import { acos as acosRule, tacos as tacosRule, overallAcos as overallAcosRule, overallTacos as overallTacosRule, cpc as cpcRule, ratioCell, ratioJson, auditAoa, missingPriceRows, AUDIT_SHEET_NAME, BLANK, type AuditRow, type Ratio, type RatioBasis, type RatioJson, basisLabel } from "@/lib/acosTacosRules";
+import { acos as acosRule, tacos as tacosRule, overallAcos as overallAcosRule, overallTacos as overallTacosRule, cpc as cpcRule, ratioCell, ratioJson, auditAoa, missingPriceRows, AUDIT_SHEET_NAME, BLANK, type AuditRow, type Ratio, type RatioBasis, type RatioJson } from "@/lib/acosTacosRules";
 
 // ── Ad Spend Report ──────────────────────────────────────────────────────────
 // Cross-marketplace (Amazon + Flipkart + Meesho) ad-spend snapshot: which
@@ -2150,11 +2150,6 @@ type RatioSheetCell = ReturnType<typeof ratioCell>;
 /** Sheet cell for a ratio with no selling price (Google): actual %, 0% with no spend, else blank. */
 const actualAcosCell = (spend: number, adRevenue: number): number | string => ratioCell(acosRule({ spend, adRevenue }));
 const acosText = (a: WindowAgg, price: number): RatioSheetCell => ratioCell(windowAcos(a, price));
-/** Denominator and basis of one window's ACOS and TACOS: [ACOS denominator, ACOS basis, TACOS denominator, TACOS basis]. */
-const denomCellsOf = (w: WindowAgg, price: number): (string | number)[] => {
-  const ac = windowAcos(w, price), tc = windowTacos(w, price);
-  return [round2(ac.denominator ?? 0), basisLabel(ac.basis), round2(tc.denominator ?? 0), basisLabel(tc.basis)];
-};
 const tacosText = (a: WindowAgg, price: number): RatioSheetCell => ratioCell(windowTacos(a, price));
 /** Builds a sheet from an AOA (ratio cells are plain numbers, formatted 0.00% by the caller). */
 function ratioSheet(aoa: unknown[][]): { ws: XLSX.WorkSheet; est: { r: number; c: number }[] } {
@@ -2649,9 +2644,6 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   // Meta/Google rows leave it blank), inserted as columns once every row is built
   // (see sumCol below), so each row builder keeps its original column order.
   const sumExtras = new Map<number, (string | number | RatioSheetCell)[]>([[4, ["Sell price", "Ad orders", "Ad orders", "TACOS", "TACOS"]]]);
-  // ACOS / TACOS denominator + basis per platform product row: [day x4, range x4] (see denomCellsOf).
-  // Header names for the Ad spend report's denominator + basis columns (day block, then range block).
-  const DENOM_HEADERS = ["ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis", "ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis"];
   const sumLabelCells: { row: number; platform: Platform }[] = [];
   const platformTotals: AdSpendReportResult["platformTotals"] = [];
   const platformSummaries: PlatformEmailSummary[] = [];
@@ -3385,8 +3377,6 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   const detailHeaderRows: number[] = [];
   const detailLabelCells: { addr: string; platform: Platform }[] = [];
   const detailMerges: XLSX.Range[] = [];
-  // ACOS / TACOS denominator + basis per advertised-product row: [day x4, range x4] (see denomCellsOf).
-  const detailDenom = new Map<number, (string | number)[]>();
   // Per-row [Sell price, day Ad orders, range Ad orders], inserted as columns after the rows are
   // built (see detCol below) — same columns and sources as the Summary sheet's.
   const detailExtras = new Map<number, (string | number | RatioSheetCell)[]>();
@@ -3427,7 +3417,6 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     detailExtras.set(groupRow + 1, ["", "Ad orders", "Ad orders", "TACOS", "TACOS"]);
     rows.forEach((p) => {
       detailExtras.set(detailAoa.length, [sellPriceCell(p.day), adOrdersCell(p.day), adOrdersCell(p.range), tacosText(p.day, p.price), tacosText(p.range, p.price)]);
-      detailDenom.set(detailAoa.length, [...denomCellsOf(p.day, p.price), ...denomCellsOf(p.range, p.price)]);
       detailAoa.push([p.sku, ...productAoaRow(p, listingPriceFor(platform, p.sku))]);
     });
     if (!rows.length) detailAoa.push(["(no advertised products with activity in range)", ...Array(DETAIL_COLS - 1).fill("")]);
@@ -3518,10 +3507,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
 
   // Insert Ad orders after each block's Orders and TACOS after each block's ACOS (original index ->
   // new; the range TACOS is the new last column). No Sell price column since 7 Dec 2026 (user).
-  const detCol0 = (c: number) => c + (c >= 6 ? 1 : 0) + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0);
-  // Final layout: day block 3-13 (..., TACOS 9, ACOS denom. 10, ACOS basis 11, TACOS denom. 12, TACOS basis 13),
-  // range block 14-24 (same shape); the denominators sit after each block's TACOS.
-  const detCol = (c: number) => detCol0(c) + (c >= 8 ? 4 : 0);
+  const detCol = (c: number) => c + (c >= 6 ? 1 : 0) + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0);
   detailAoa.forEach((row, r) => {
     if (row.length < DETAIL_COLS) return;
     const [, adDay = "", adRange = "", tacosDay = "", tacosRange = ""] = detailExtras.get(r) ?? [];
@@ -3529,22 +3515,14 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     row.splice(11, 0, adRange);
     row.splice(8, 0, tacosDay);
     row.splice(6, 0, adDay);
-    // Denominator + basis cells: the metric header row carries the names, product rows their values.
-    const isMetricHeader = row[3] === METRIC_NAMES[0];
-    const den = isMetricHeader ? DENOM_HEADERS : (detailDenom.get(r) ?? Array(8).fill(""));
-    row.splice(17, 0, ...den.slice(4, 8));
-    row.splice(10, 0, ...den.slice(0, 4));
   });
-  // A block's group header (day 3-7, range 8-12) also spans its TACOS and denominator columns.
+  // A block's group header (day 3-7, range 8-12) also spans its new TACOS column.
   detailMerges.forEach((m) => {
-    const origS = m.s.c, origE = m.e.c;
     const wide = m.s.c !== m.e.c && (m.e.c === 7 || m.e.c === 12);
     m.s.c = detCol(m.s.c);
     m.e.c = detCol(m.e.c) + (wide ? 1 : 0);
-    if (origS === 3 && origE === 7) m.e.c = 13;
-    if (origS === 8 && origE === 12) { m.s.c = 14; m.e.c = 24; }
   });
-  const DETAIL_COLS_OUT = detCol(DETAIL_COLS - 1) + 2 + 8; // + the range TACOS and 8 denominator/basis columns
+  const DETAIL_COLS_OUT = detCol(DETAIL_COLS - 1) + 2; // + the range TACOS column
   const { ws: wsDetail, est: wsDetailEst } = ratioSheet(detailAoa);
   wsDetail["!merges"] = detailMerges;
   detailLabelCells.forEach(({ addr, platform }) => styleLabel(wsDetail, addr, PLATFORM_FILL[platform]));
@@ -3553,8 +3531,6 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   if (googleDetailLabelRow !== null) styleLabel(wsDetail, XLSX.utils.encode_cell({ r: googleDetailLabelRow, c: 0 }), GOOGLE_FILL);
   if (googleDetailHeaderRow !== null) styleHeader(wsDetail, googleDetailHeaderRow, 4, "312E81");
   wsDetail["!cols"] = [{ wch: 30 }, { wch: 60 }, { wch: 13 }, { wch: 13 }, ...Array.from({ length: DETAIL_COLS_OUT - 4 }, () => ({ wch: 13 }))];
-  // Basis text columns (denominator basis labels) need room: day 11 / 13, range 22 / 24.
-  for (const c of [11, 13, 22, 24]) wsDetail["!cols"]![c] = { wch: 30 };
   const detailFormats: Record<number, string> = {
     2: CURRENCY_FMT, 3: CURRENCY_FMT, 4: CURRENCY_FMT, 6: CURRENCY_FMT, 7: PERCENT_FMT,
     8: CURRENCY_FMT, 9: CURRENCY_FMT, 11: CURRENCY_FMT, 12: PERCENT_FMT,
@@ -3562,7 +3538,6 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   applyNumberFormats(wsDetail, 0, detailAoa.length, {
     ...Object.fromEntries(Object.entries(detailFormats).map(([c, f]) => [detCol(Number(c)), f])),
     [detCol(7) + 1]: PERCENT_FMT, [detCol(12) + 1]: PERCENT_FMT, // TACOS
-    10: CURRENCY_FMT, 12: CURRENCY_FMT, 21: CURRENCY_FMT, 23: CURRENCY_FMT, // ACOS / TACOS denominators (Ad Sales / Total Sales)
   });
   // (detailPlainAcos: since 27 Nov these no-sales ACOS cells are ordinary percentages — no special format.)
   // Long titles (a SKU with no product-master entry falls back to the raw
@@ -3600,7 +3575,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   // Flipkart's ads-export "Total Revenue"/direct+indirect Units Sold; Meesho's ad report's own
   // "Orders by ad" count, and that count x Price for Ad Sales (Meesho's ad export has no ₹ sales
   // figure directly).
-  const SKU_WISE_METRIC_NAMES = ["Spend (without tax)", "Spend (with tax)", "Orders", "Total Sales", "CPC", "ACOS", "TACOS", "Total Ad Sales", "Total Ad Orders", "ACOS denominator (Ad Sales used)", "ACOS basis", "TACOS denominator (Total Sales used)", "TACOS basis"];
+  const SKU_WISE_METRIC_NAMES = ["Spend (without tax)", "Spend (with tax)", "Orders", "Total Sales", "CPC", "ACOS", "TACOS", "Total Ad Sales", "Total Ad Orders"];
   const SKU_WISE_COLS = 3 + SKU_WISE_METRIC_NAMES.length * 2;
   const skuWiseRows: (string | number | null | RatioSheetCell)[][] = [];
   adPlatforms.forEach(({ platform, products, revenueRangeBySku }) => {
@@ -3627,16 +3602,10 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
           : round2((p.range.adOrders || 0) * p.price);
         const dayAdOrders = platform === "Amazon" ? (p.day.adOrders !== undefined ? p.day.adOrders : null) : p.day.adOrders || 0;
         const rangeAdOrders = platform === "Amazon" ? (p.range.adOrders !== undefined ? p.range.adOrders : null) : p.range.adOrders || 0;
-        // Denominator and basis: the exact sales each ratio divided by (windowAcos / windowTacos), so a
-        // derived or fallback denominator is shown with its own basis, not hidden behind the ratio.
-        const denomCells = (w: WindowAgg) => {
-          const ac = windowAcos(w, p.price), tc = windowTacos(w, p.price);
-          return [round2(ac.denominator ?? 0), basisLabel(ac.basis), round2(tc.denominator ?? 0), basisLabel(tc.basis)];
-        };
         skuWiseRows.push([
           p.sku, platform, priceCell(p.price),
-          round2(p.day.spend), round2(spendTax(p.day)), p.day.units, round2(dayTotalSales), round2(computeCpc(p.day)), acosText(p.day, p.price), tacosText(p.day, p.price), dayAdSales, dayAdOrders, ...denomCells(p.day),
-          round2(p.range.spend), round2(spendTax(p.range)), p.range.units, round2(rangeTotalSales), round2(computeCpc(p.range)), acosText(p.range, p.price), tacosText(p.range, p.price), rangeAdSales, rangeAdOrders, ...denomCells(p.range),
+          round2(p.day.spend), round2(spendTax(p.day)), p.day.units, round2(dayTotalSales), round2(computeCpc(p.day)), acosText(p.day, p.price), tacosText(p.day, p.price), dayAdSales, dayAdOrders,
+          round2(p.range.spend), round2(spendTax(p.range)), p.range.units, round2(rangeTotalSales), round2(computeCpc(p.range)), acosText(p.range, p.price), tacosText(p.range, p.price), rangeAdSales, rangeAdOrders,
         ]);
       });
   });

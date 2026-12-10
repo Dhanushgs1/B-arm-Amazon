@@ -20,7 +20,7 @@
 //   figure or total. No cell ever reads "Est.", "Estimated" or "N/A": an uncomputable ratio is blank.
 
 import {
-  acos, tacos, overallAcos, overallTacos, adSalesValue, cpc, ratioCell, type Ratio, type AuditRow, spendWithTax, basisLabel,
+  acos, tacos, overallAcos, overallTacos, adSalesValue, cpc, ratioCell, type Ratio, type AuditRow, spendWithTax,
 } from "./acosTacosRules.ts";
 
 const n = (v: unknown): number => {
@@ -141,13 +141,11 @@ export const ACOS_TACOS_SHEET_NAME = "ACOS & TACOS";
 export const ACOS_TACOS_COLS = [
   "SKU", "ASIN", "Product Name", "Selling Price", "Ad Spend without GST", "Ad Spend with GST", "Ad Orders",
   "Ad Sales", "Total Orders", "Returns", "Final Orders", "Total Sales (gross)", "Net Sales", "CPC", "ACOS", "TACOS",
-  "ACOS denominator (Ad Sales used)", "ACOS basis", "TACOS denominator (Total Sales used)", "TACOS basis",
 ] as const;
 /** Column indexes on the ACOS & TACOS sheet. */
 export const AT = {
   sku: 0, asin: 1, name: 2, price: 3, spend: 4, spendTax: 5, adOrders: 6, adSales: 7, orders: 8, returns: 9,
   final: 10, totalSales: 11, netSales: 12, cpc: 13, acos: 14, tacos: 15,
-  acosDen: 16, acosBasis: 17, tacosDen: 18, tacosBasis: 19,
 } as const;
 
 /** One SKU's figures for one window (SKU grain: every campaign advertising it summed). */
@@ -304,7 +302,6 @@ export function buildAcosTacosSheet(
         s.sku, s.asin, s.name, price > 0 ? r2(price) : "", r2(n(w.spend)), r2(n(w.spendTax)), n(w.adOrders),
         r2(adSales), n(w.orders), n(w.returns), final, r2(n(w.totalSales)), r2(net),
         r2(cpc(w.spendTax, w.adOrders)), ratioCell(a), ratioCell(ta),
-        r2(a.denominator ?? 0), basisLabel(a.basis), r2(ta.denominator ?? 0), basisLabel(ta.basis),
       ]);
       auditRows.push({ platform, window: windowName, sku: s.sku, name: s.name, sellingPrice: price, spend: w.spend, adSales, totalSales: w.totalSales, acos: a, tacos: ta });
       if (a.basis === "MissingPrice" || ta.basis === "MissingPrice") missingPrice.push({ sku: s.sku, window: windowName });
@@ -324,7 +321,6 @@ export function buildAcosTacosSheet(
       aoa.push([
         unmappedLabel, "", unmappedDescription, "",
         r2(n(w.spend)), r2(n(w.spendTax)), adOrders, r2(adSales), 0, 0, 0, 0, 0, r2(cpc(w.spendTax, adOrders)), ratioCell(a), ratioCell(ta),
-        r2(a.denominator ?? 0), basisLabel(a.basis), r2(ta.denominator ?? 0), basisLabel(ta.basis),
       ]);
       auditRows.push({ platform, window: windowName, sku: unmappedLabel, name: "", sellingPrice: 0, spend: w.spend, adSales, totalSales: 0, acos: a, tacos: ta });
       t.spend += n(w.spend); t.spendTax += n(w.spendTax); t.adOrders += adOrders; t.adSales += adSales;
@@ -341,7 +337,6 @@ export function buildAcosTacosSheet(
       totalLabel, "", "Σ of the rows above; ratios = Σ Spend ÷ Σ Ad Sales and Σ Spend ÷ Σ Total Sales", "",
       r2(tot.spend), r2(tot.spendTax), tot.adOrders, r2(tot.adSales), tot.orders, tot.returns, tot.final,
       r2(tot.totalSales), r2(tot.netSales), r2(tot.cpc), ratioCell(tot.acos), ratioCell(tot.tacos),
-      r2(tot.acos.denominator ?? 0), basisLabel(tot.acos.basis), r2(tot.tacos.denominator ?? 0), basisLabel(tot.tacos.basis),
     ]);
     auditRows.push({ platform, window: windowName, sku: totalLabel, name: "", sellingPrice: 0, spend: tot.spend, adSales: tot.adSales, totalSales: tot.totalSales, acos: tot.acos, tacos: tot.tacos });
   };

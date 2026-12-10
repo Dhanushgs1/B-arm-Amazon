@@ -3968,10 +3968,6 @@ function metricBlock(a, price, _listingPrice) {
 var tacosBasisOf = (a, price) => windowTacos(a, price).basis;
 var actualAcosCell = (spend, adRevenue) => ratioCell(acos({ spend, adRevenue }));
 var acosText = (a, price) => ratioCell(windowAcos(a, price));
-var denomCellsOf = (w, price) => {
-  const ac = windowAcos(w, price), tc = windowTacos(w, price);
-  return [round2(ac.denominator ?? 0), basisLabel(ac.basis), round2(tc.denominator ?? 0), basisLabel(tc.basis)];
-};
 var tacosText = (a, price) => ratioCell(windowTacos(a, price));
 function ratioSheet(aoa) {
   return { ws: XLSX4.utils.aoa_to_sheet(aoa), est: [] };
@@ -4169,7 +4165,6 @@ async function buildAdSpendReportWorkbook(opts) {
   ];
   const sumHeaderRowsStyled = [3, 4];
   const sumExtras = /* @__PURE__ */ new Map([[4, ["Sell price", "Ad orders", "Ad orders", "TACOS", "TACOS"]]]);
-  const DENOM_HEADERS = ["ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis", "ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis"];
   const sumLabelCells = [];
   const platformTotals = [];
   const platformSummaries = [];
@@ -4804,7 +4799,6 @@ async function buildAdSpendReportWorkbook(opts) {
   const detailHeaderRows = [];
   const detailLabelCells = [];
   const detailMerges = [];
-  const detailDenom = /* @__PURE__ */ new Map();
   const detailExtras = /* @__PURE__ */ new Map();
   const detailPlainAcos = [];
   adPlatforms.forEach(({ platform, products }) => {
@@ -4827,7 +4821,6 @@ async function buildAdSpendReportWorkbook(opts) {
     detailExtras.set(groupRow + 1, ["", "Ad orders", "Ad orders", "TACOS", "TACOS"]);
     rows.forEach((p) => {
       detailExtras.set(detailAoa.length, [sellPriceCell(p.day), adOrdersCell(p.day), adOrdersCell(p.range), tacosText(p.day, p.price), tacosText(p.range, p.price)]);
-      detailDenom.set(detailAoa.length, [...denomCellsOf(p.day, p.price), ...denomCellsOf(p.range, p.price)]);
       detailAoa.push([p.sku, ...productAoaRow(p, listingPriceFor(platform, p.sku))]);
     });
     if (!rows.length) detailAoa.push(["(no advertised products with activity in range)", ...Array(DETAIL_COLS - 1).fill("")]);
@@ -4911,8 +4904,7 @@ async function buildAdSpendReportWorkbook(opts) {
     googleOrders.perProduct.forEach((p) => detailAoa.push([p.name, p.quantity, round2(p.price), round2(p.quantity * p.price)]));
     detailAoa.push([]);
   }
-  const detCol0 = (c) => c + (c >= 6 ? 1 : 0) + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0);
-  const detCol = (c) => detCol0(c) + (c >= 8 ? 4 : 0);
+  const detCol = (c) => c + (c >= 6 ? 1 : 0) + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0);
   detailAoa.forEach((row, r) => {
     if (row.length < DETAIL_COLS) return;
     const [, adDay = "", adRange = "", tacosDay = "", tacosRange = ""] = detailExtras.get(r) ?? [];
@@ -4920,23 +4912,13 @@ async function buildAdSpendReportWorkbook(opts) {
     row.splice(11, 0, adRange);
     row.splice(8, 0, tacosDay);
     row.splice(6, 0, adDay);
-    const isMetricHeader = row[3] === METRIC_NAMES[0];
-    const den = isMetricHeader ? DENOM_HEADERS : detailDenom.get(r) ?? Array(8).fill("");
-    row.splice(17, 0, ...den.slice(4, 8));
-    row.splice(10, 0, ...den.slice(0, 4));
   });
   detailMerges.forEach((m) => {
-    const origS = m.s.c, origE = m.e.c;
     const wide = m.s.c !== m.e.c && (m.e.c === 7 || m.e.c === 12);
     m.s.c = detCol(m.s.c);
     m.e.c = detCol(m.e.c) + (wide ? 1 : 0);
-    if (origS === 3 && origE === 7) m.e.c = 13;
-    if (origS === 8 && origE === 12) {
-      m.s.c = 14;
-      m.e.c = 24;
-    }
   });
-  const DETAIL_COLS_OUT = detCol(DETAIL_COLS - 1) + 2 + 8;
+  const DETAIL_COLS_OUT = detCol(DETAIL_COLS - 1) + 2;
   const { ws: wsDetail, est: wsDetailEst } = ratioSheet(detailAoa);
   wsDetail["!merges"] = detailMerges;
   detailLabelCells.forEach(({ addr, platform }) => styleLabel(wsDetail, addr, PLATFORM_FILL[platform]));
@@ -4948,7 +4930,6 @@ async function buildAdSpendReportWorkbook(opts) {
   if (googleDetailLabelRow !== null) styleLabel(wsDetail, XLSX4.utils.encode_cell({ r: googleDetailLabelRow, c: 0 }), GOOGLE_FILL);
   if (googleDetailHeaderRow !== null) styleHeader(wsDetail, googleDetailHeaderRow, 4, "312E81");
   wsDetail["!cols"] = [{ wch: 30 }, { wch: 60 }, { wch: 13 }, { wch: 13 }, ...Array.from({ length: DETAIL_COLS_OUT - 4 }, () => ({ wch: 13 }))];
-  for (const c of [11, 13, 22, 24]) wsDetail["!cols"][c] = { wch: 30 };
   const detailFormats = {
     2: CURRENCY_FMT,
     3: CURRENCY_FMT,
@@ -4963,13 +4944,8 @@ async function buildAdSpendReportWorkbook(opts) {
   applyNumberFormats(wsDetail, 0, detailAoa.length, {
     ...Object.fromEntries(Object.entries(detailFormats).map(([c, f]) => [detCol(Number(c)), f])),
     [detCol(7) + 1]: PERCENT_FMT,
-    [detCol(12) + 1]: PERCENT_FMT,
+    [detCol(12) + 1]: PERCENT_FMT
     // TACOS
-    10: CURRENCY_FMT,
-    12: CURRENCY_FMT,
-    21: CURRENCY_FMT,
-    23: CURRENCY_FMT
-    // ACOS / TACOS denominators (Ad Sales / Total Sales)
   });
   for (let r = 0; r < detailAoa.length; r++) {
     [0, 1].forEach((c) => {
@@ -4980,7 +4956,7 @@ async function buildAdSpendReportWorkbook(opts) {
   blockDivider(wsDetail, detCol(8), detailAoa.map((row, r) => row.length >= DETAIL_COLS_OUT ? r : -1).filter((r) => r >= 0));
   finalizeRatioSheet(wsDetail, wsDetailEst);
   XLSX4.utils.book_append_sheet(wb, wsDetail, "Ad spend report");
-  const SKU_WISE_METRIC_NAMES = ["Spend (without tax)", "Spend (with tax)", "Orders", "Total Sales", "CPC", "ACOS", "TACOS", "Total Ad Sales", "Total Ad Orders", "ACOS denominator (Ad Sales used)", "ACOS basis", "TACOS denominator (Total Sales used)", "TACOS basis"];
+  const SKU_WISE_METRIC_NAMES = ["Spend (without tax)", "Spend (with tax)", "Orders", "Total Sales", "CPC", "ACOS", "TACOS", "Total Ad Sales", "Total Ad Orders"];
   const SKU_WISE_COLS = 3 + SKU_WISE_METRIC_NAMES.length * 2;
   const skuWiseRows = [];
   adPlatforms.forEach(({ platform, products, revenueRangeBySku }) => {
@@ -4992,10 +4968,6 @@ async function buildAdSpendReportWorkbook(opts) {
       const rangeAdSales = platform === "Amazon" ? p.range.adAttributedSales !== void 0 ? round2(p.range.adAttributedSales) : null : platform === "Flipkart" ? round2(p.range.adSales || 0) : round2((p.range.adOrders || 0) * p.price);
       const dayAdOrders = platform === "Amazon" ? p.day.adOrders !== void 0 ? p.day.adOrders : null : p.day.adOrders || 0;
       const rangeAdOrders = platform === "Amazon" ? p.range.adOrders !== void 0 ? p.range.adOrders : null : p.range.adOrders || 0;
-      const denomCells = (w) => {
-        const ac = windowAcos(w, p.price), tc = windowTacos(w, p.price);
-        return [round2(ac.denominator ?? 0), basisLabel(ac.basis), round2(tc.denominator ?? 0), basisLabel(tc.basis)];
-      };
       skuWiseRows.push([
         p.sku,
         platform,
@@ -5009,7 +4981,6 @@ async function buildAdSpendReportWorkbook(opts) {
         tacosText(p.day, p.price),
         dayAdSales,
         dayAdOrders,
-        ...denomCells(p.day),
         round2(p.range.spend),
         round2(spendTax(p.range)),
         p.range.units,
@@ -5018,8 +4989,7 @@ async function buildAdSpendReportWorkbook(opts) {
         acosText(p.range, p.price),
         tacosText(p.range, p.price),
         rangeAdSales,
-        rangeAdOrders,
-        ...denomCells(p.range)
+        rangeAdOrders
       ]);
     });
   });
