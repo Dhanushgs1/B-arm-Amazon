@@ -2150,6 +2150,11 @@ type RatioSheetCell = ReturnType<typeof ratioCell>;
 /** Sheet cell for a ratio with no selling price (Google): actual %, 0% with no spend, else blank. */
 const actualAcosCell = (spend: number, adRevenue: number): number | string => ratioCell(acosRule({ spend, adRevenue }));
 const acosText = (a: WindowAgg, price: number): RatioSheetCell => ratioCell(windowAcos(a, price));
+/** Denominator and basis of one window's ACOS and TACOS: [ACOS denominator, ACOS basis, TACOS denominator, TACOS basis]. */
+const denomCellsOf = (w: WindowAgg, price: number): (string | number)[] => {
+  const ac = windowAcos(w, price), tc = windowTacos(w, price);
+  return [round2(ac.denominator ?? 0), basisLabel(ac.basis), round2(tc.denominator ?? 0), basisLabel(tc.basis)];
+};
 const tacosText = (a: WindowAgg, price: number): RatioSheetCell => ratioCell(windowTacos(a, price));
 /** Builds a sheet from an AOA (ratio cells are plain numbers, formatted 0.00% by the caller). */
 function ratioSheet(aoa: unknown[][]): { ws: XLSX.WorkSheet; est: { r: number; c: number }[] } {
@@ -2644,6 +2649,9 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   // Meta/Google rows leave it blank), inserted as columns once every row is built
   // (see sumCol below), so each row builder keeps its original column order.
   const sumExtras = new Map<number, (string | number | RatioSheetCell)[]>([[4, ["Sell price", "Ad orders", "Ad orders", "TACOS", "TACOS"]]]);
+  // ACOS / TACOS denominator + basis per platform product row: [day x4, range x4] (see denomCellsOf).
+  const sumDenom = new Map<number, (string | number)[]>();
+  const SUM_DENOM_HEADERS = ["ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis", "ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis"];
   const sumLabelCells: { row: number; platform: Platform }[] = [];
   const platformTotals: AdSpendReportResult["platformTotals"] = [];
   const platformSummaries: PlatformEmailSummary[] = [];
@@ -2829,6 +2837,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
         const daySummaryAcos = acosText(p.day, p.price);
         const rangeSummaryAcos = acosText(p.range, p.price);
         sumExtras.set(sumAoa.length, [sellPriceCell(p.day), adOrdersCell(p.day), adOrdersCell(p.range), tacosText(p.day, p.price), tacosText(p.range, p.price)]);
+        sumDenom.set(sumAoa.length, [...denomCellsOf(p.day, p.price), ...denomCellsOf(p.range, p.price)]);
         sumAoa.push([
           // "Ad spend (without/with tax)" here is the SINGLE-DAY total, matching
           // the seller's own manual workbook's Summary sheet convention — the
@@ -3260,7 +3269,9 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   // Insert Ad orders after each block's Total Orders and TACOS after each block's ACOS. The Sell price
   // column was dropped (user, 7 Dec 2026) — its extras slot is ignored. Every Summary column index from
   // here on goes through sumCol (original index -> index after the 4 inserts).
-  const sumCol = (c: number) => c + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0) + (c >= 15 ? 1 : 0) + (c >= 18 ? 1 : 0);
+  // Final layout: day block 5-17 (Spend, Spend with tax, Units, Ad orders, Total Sales, CPC, ACOS, TACOS,
+  // Ad Sales, ACOS denom., ACOS basis, TACOS denom., TACOS basis), range block 18-30 (same shape), QTS/Value 31-32.
+  const sumCol = (c: number) => c + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0) + (c >= 15 ? 1 : 0) + (c >= 18 ? 1 : 0) + (c >= 12 ? 4 : 0) + (c >= 19 ? 4 : 0);
   sumAoa.forEach((row, r) => {
     if (row.length < 15) return;
     const [, adDay = "", adRange = "", tacosDay = "", tacosRange = ""] = sumExtras.get(r) ?? [];
@@ -3268,8 +3279,17 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     row.splice(15, 0, adRange);
     row.splice(11, 0, tacosDay);
     row.splice(8, 0, adDay);
+    // Denominator + basis cells: the header row carries the names, product rows their values, others blank.
+    const den = r === 4 ? SUM_DENOM_HEADERS : (sumDenom.get(r) ?? Array(8).fill(""));
+    row.splice(23, 0, ...den.slice(4, 8));
+    row.splice(14, 0, ...den.slice(0, 4));
   });
   sumMerges.forEach((m) => { m.s.c = sumCol(m.s.c); m.e.c = sumCol(m.e.c); });
+  // Block captions span their denominator columns too.
+  sumMerges.forEach((m) => {
+    if (m.s.r === 3 && m.s.c === sumCol(5)) m.e.c = sumCol(11) + 4;
+    if (m.s.r === 3 && m.s.c === sumCol(12)) m.e.c = sumCol(18) + 4;
+  });
   const SUM_COLS_OUT = sumCol(SUM_COLS - 1) + 1;
   const { ws: wsSummary, est: wsSummaryEst } = ratioSheet(sumAoa);
   wsSummary["!merges"] = sumMerges;
@@ -3306,6 +3326,8 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   sumWidths.splice(15, 0, { wch: 11 });
   sumWidths.splice(11, 0, { wch: 11 });
   sumWidths.splice(8, 0, { wch: 11 });
+  sumWidths.splice(23, 0, { wch: 13 }, { wch: 30 }, { wch: 13 }, { wch: 30 });
+  sumWidths.splice(14, 0, { wch: 13 }, { wch: 30 }, { wch: 13 }, { wch: 30 });
   sumWidths[4] = { wch: 13 }; // price: wide enough for ₹2,699.00
   wsSummary["!cols"] = sumWidths;
   const sumFormats: Record<number, string> = {
@@ -3317,6 +3339,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   applyNumberFormats(wsSummary, 5, sumAoa.length, {
     ...Object.fromEntries(Object.entries(sumFormats).map(([c, f]) => [sumCol(Number(c)), f])),
     [sumCol(10) + 1]: PERCENT_FMT, [sumCol(17) + 1]: PERCENT_FMT, // TACOS
+    14: CURRENCY_FMT, 16: CURRENCY_FMT, 27: CURRENCY_FMT, 29: CURRENCY_FMT, // ACOS / TACOS denominators (Ad Sales / Total Sales)
   });
   // Long titles (a SKU with no product-master entry falls back to the raw
   // marketing title) need to wrap within the column instead of overflowing
@@ -3377,6 +3400,8 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   const detailHeaderRows: number[] = [];
   const detailLabelCells: { addr: string; platform: Platform }[] = [];
   const detailMerges: XLSX.Range[] = [];
+  // ACOS / TACOS denominator + basis per advertised-product row: [day x4, range x4] (see denomCellsOf).
+  const detailDenom = new Map<number, (string | number)[]>();
   // Per-row [Sell price, day Ad orders, range Ad orders], inserted as columns after the rows are
   // built (see detCol below) — same columns and sources as the Summary sheet's.
   const detailExtras = new Map<number, (string | number | RatioSheetCell)[]>();
@@ -3417,6 +3442,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     detailExtras.set(groupRow + 1, ["", "Ad orders", "Ad orders", "TACOS", "TACOS"]);
     rows.forEach((p) => {
       detailExtras.set(detailAoa.length, [sellPriceCell(p.day), adOrdersCell(p.day), adOrdersCell(p.range), tacosText(p.day, p.price), tacosText(p.range, p.price)]);
+      detailDenom.set(detailAoa.length, [...denomCellsOf(p.day, p.price), ...denomCellsOf(p.range, p.price)]);
       detailAoa.push([p.sku, ...productAoaRow(p, listingPriceFor(platform, p.sku))]);
     });
     if (!rows.length) detailAoa.push(["(no advertised products with activity in range)", ...Array(DETAIL_COLS - 1).fill("")]);
@@ -3507,7 +3533,10 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
 
   // Insert Ad orders after each block's Orders and TACOS after each block's ACOS (original index ->
   // new; the range TACOS is the new last column). No Sell price column since 7 Dec 2026 (user).
-  const detCol = (c: number) => c + (c >= 6 ? 1 : 0) + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0);
+  const detCol0 = (c: number) => c + (c >= 6 ? 1 : 0) + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0);
+  // Final layout: day block 3-13 (..., TACOS 9, ACOS denom. 10, ACOS basis 11, TACOS denom. 12, TACOS basis 13),
+  // range block 14-24 (same shape); the denominators sit after each block's TACOS.
+  const detCol = (c: number) => detCol0(c) + (c >= 8 ? 4 : 0);
   detailAoa.forEach((row, r) => {
     if (row.length < DETAIL_COLS) return;
     const [, adDay = "", adRange = "", tacosDay = "", tacosRange = ""] = detailExtras.get(r) ?? [];
@@ -3515,14 +3544,22 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
     row.splice(11, 0, adRange);
     row.splice(8, 0, tacosDay);
     row.splice(6, 0, adDay);
+    // Denominator + basis cells: the metric header row carries the names, product rows their values.
+    const isMetricHeader = row[3] === METRIC_NAMES[0];
+    const den = isMetricHeader ? SUM_DENOM_HEADERS : (detailDenom.get(r) ?? Array(8).fill(""));
+    row.splice(17, 0, ...den.slice(4, 8));
+    row.splice(10, 0, ...den.slice(0, 4));
   });
-  // A block's group header (day 3-7, range 8-12) also spans its new TACOS column.
+  // A block's group header (day 3-7, range 8-12) also spans its TACOS and denominator columns.
   detailMerges.forEach((m) => {
+    const origS = m.s.c, origE = m.e.c;
     const wide = m.s.c !== m.e.c && (m.e.c === 7 || m.e.c === 12);
     m.s.c = detCol(m.s.c);
     m.e.c = detCol(m.e.c) + (wide ? 1 : 0);
+    if (origS === 3 && origE === 7) m.e.c = 13;
+    if (origS === 8 && origE === 12) { m.s.c = 14; m.e.c = 24; }
   });
-  const DETAIL_COLS_OUT = detCol(DETAIL_COLS - 1) + 2; // + the range TACOS column
+  const DETAIL_COLS_OUT = detCol(DETAIL_COLS - 1) + 2 + 8; // + the range TACOS and 8 denominator/basis columns
   const { ws: wsDetail, est: wsDetailEst } = ratioSheet(detailAoa);
   wsDetail["!merges"] = detailMerges;
   detailLabelCells.forEach(({ addr, platform }) => styleLabel(wsDetail, addr, PLATFORM_FILL[platform]));
@@ -3531,6 +3568,8 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   if (googleDetailLabelRow !== null) styleLabel(wsDetail, XLSX.utils.encode_cell({ r: googleDetailLabelRow, c: 0 }), GOOGLE_FILL);
   if (googleDetailHeaderRow !== null) styleHeader(wsDetail, googleDetailHeaderRow, 4, "312E81");
   wsDetail["!cols"] = [{ wch: 30 }, { wch: 60 }, { wch: 13 }, { wch: 13 }, ...Array.from({ length: DETAIL_COLS_OUT - 4 }, () => ({ wch: 13 }))];
+  // Basis text columns (denominator basis labels) need room: day 11 / 13, range 22 / 24.
+  for (const c of [11, 13, 22, 24]) wsDetail["!cols"]![c] = { wch: 30 };
   const detailFormats: Record<number, string> = {
     2: CURRENCY_FMT, 3: CURRENCY_FMT, 4: CURRENCY_FMT, 6: CURRENCY_FMT, 7: PERCENT_FMT,
     8: CURRENCY_FMT, 9: CURRENCY_FMT, 11: CURRENCY_FMT, 12: PERCENT_FMT,
@@ -3538,6 +3577,7 @@ export async function buildAdSpendReportWorkbook(opts: AdSpendReportOpts): Promi
   applyNumberFormats(wsDetail, 0, detailAoa.length, {
     ...Object.fromEntries(Object.entries(detailFormats).map(([c, f]) => [detCol(Number(c)), f])),
     [detCol(7) + 1]: PERCENT_FMT, [detCol(12) + 1]: PERCENT_FMT, // TACOS
+    10: CURRENCY_FMT, 12: CURRENCY_FMT, 21: CURRENCY_FMT, 23: CURRENCY_FMT, // ACOS / TACOS denominators (Ad Sales / Total Sales)
   });
   // (detailPlainAcos: since 27 Nov these no-sales ACOS cells are ordinary percentages — no special format.)
   // Long titles (a SKU with no product-master entry falls back to the raw
