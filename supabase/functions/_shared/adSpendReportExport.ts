@@ -1,4 +1,4 @@
-// Bundled for deploy (26 Nov 2026 IST): src/lib/adSpendReportExport.ts of Vercel commit --check with its src/lib deps,
+// Bundled for deploy (26 Nov 2026 IST): src/lib/adSpendReportExport.ts of Vercel commit 49c8f1f-plus-spend-with-tax-wip with its src/lib deps,
 // amazonReportUpload/siteUrl replaced by Deno stand-ins (same as v62). Source of truth = that commit.
 // src/lib/adSpendReportExport.ts
 import XLSX4 from "npm:xlsx-js-style@1.2.0";
@@ -4169,8 +4169,7 @@ async function buildAdSpendReportWorkbook(opts) {
   ];
   const sumHeaderRowsStyled = [3, 4];
   const sumExtras = /* @__PURE__ */ new Map([[4, ["Sell price", "Ad orders", "Ad orders", "TACOS", "TACOS"]]]);
-  const sumDenom = /* @__PURE__ */ new Map();
-  const SUM_DENOM_HEADERS = ["ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis", "ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis"];
+  const DENOM_HEADERS = ["ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis", "ACOS denom. (Ad Sales)", "ACOS basis", "TACOS denom. (Total Sales)", "TACOS basis"];
   const sumLabelCells = [];
   const platformTotals = [];
   const platformSummaries = [];
@@ -4282,7 +4281,6 @@ async function buildAdSpendReportWorkbook(opts) {
         const daySummaryAcos = acosText(p.day, p.price);
         const rangeSummaryAcos = acosText(p.range, p.price);
         sumExtras.set(sumAoa.length, [sellPriceCell(p.day), adOrdersCell(p.day), adOrdersCell(p.range), tacosText(p.day, p.price), tacosText(p.range, p.price)]);
-        sumDenom.set(sumAoa.length, [...denomCellsOf(p.day, p.price), ...denomCellsOf(p.range, p.price)]);
         sumAoa.push([
           // "Ad spend (without/with tax)" here is the SINGLE-DAY total, matching
           // the seller's own manual workbook's Summary sheet convention — the
@@ -4678,7 +4676,7 @@ async function buildAdSpendReportWorkbook(opts) {
   }
   await enrichAmazonActionRows(actionRows, amz.spRows, endDate, aiSuggestions);
   await enrichFlipkartActionRows(actionRows, fk.fsnRows, aiSuggestions);
-  const sumCol = (c) => c + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0) + (c >= 15 ? 1 : 0) + (c >= 18 ? 1 : 0) + (c >= 12 ? 4 : 0) + (c >= 19 ? 4 : 0);
+  const sumCol = (c) => c + (c >= 8 ? 1 : 0) + (c >= 11 ? 1 : 0) + (c >= 15 ? 1 : 0) + (c >= 18 ? 1 : 0);
   sumAoa.forEach((row, r) => {
     if (row.length < 15) return;
     const [, adDay = "", adRange = "", tacosDay = "", tacosRange = ""] = sumExtras.get(r) ?? [];
@@ -4686,17 +4684,10 @@ async function buildAdSpendReportWorkbook(opts) {
     row.splice(15, 0, adRange);
     row.splice(11, 0, tacosDay);
     row.splice(8, 0, adDay);
-    const den = r === 4 ? SUM_DENOM_HEADERS : sumDenom.get(r) ?? Array(8).fill("");
-    row.splice(23, 0, ...den.slice(4, 8));
-    row.splice(14, 0, ...den.slice(0, 4));
   });
   sumMerges.forEach((m) => {
     m.s.c = sumCol(m.s.c);
     m.e.c = sumCol(m.e.c);
-  });
-  sumMerges.forEach((m) => {
-    if (m.s.r === 3 && m.s.c === sumCol(5)) m.e.c = sumCol(11) + 4;
-    if (m.s.r === 3 && m.s.c === sumCol(12)) m.e.c = sumCol(18) + 4;
   });
   const SUM_COLS_OUT = sumCol(SUM_COLS - 1) + 1;
   const { ws: wsSummary, est: wsSummaryEst } = ratioSheet(sumAoa);
@@ -4743,8 +4734,6 @@ async function buildAdSpendReportWorkbook(opts) {
   sumWidths.splice(15, 0, { wch: 11 });
   sumWidths.splice(11, 0, { wch: 11 });
   sumWidths.splice(8, 0, { wch: 11 });
-  sumWidths.splice(23, 0, { wch: 13 }, { wch: 30 }, { wch: 13 }, { wch: 30 });
-  sumWidths.splice(14, 0, { wch: 13 }, { wch: 30 }, { wch: 13 }, { wch: 30 });
   sumWidths[4] = { wch: 13 };
   wsSummary["!cols"] = sumWidths;
   const sumFormats = {
@@ -4768,13 +4757,8 @@ async function buildAdSpendReportWorkbook(opts) {
   applyNumberFormats(wsSummary, 5, sumAoa.length, {
     ...Object.fromEntries(Object.entries(sumFormats).map(([c, f]) => [sumCol(Number(c)), f])),
     [sumCol(10) + 1]: PERCENT_FMT,
-    [sumCol(17) + 1]: PERCENT_FMT,
+    [sumCol(17) + 1]: PERCENT_FMT
     // TACOS
-    14: CURRENCY_FMT,
-    16: CURRENCY_FMT,
-    27: CURRENCY_FMT,
-    29: CURRENCY_FMT
-    // ACOS / TACOS denominators (Ad Sales / Total Sales)
   });
   for (let r = 5; r < sumAoa.length; r++) {
     const addr = XLSX4.utils.encode_cell({ r, c: 3 });
@@ -4937,7 +4921,7 @@ async function buildAdSpendReportWorkbook(opts) {
     row.splice(8, 0, tacosDay);
     row.splice(6, 0, adDay);
     const isMetricHeader = row[3] === METRIC_NAMES[0];
-    const den = isMetricHeader ? SUM_DENOM_HEADERS : detailDenom.get(r) ?? Array(8).fill("");
+    const den = isMetricHeader ? DENOM_HEADERS : detailDenom.get(r) ?? Array(8).fill("");
     row.splice(17, 0, ...den.slice(4, 8));
     row.splice(10, 0, ...den.slice(0, 4));
   });
