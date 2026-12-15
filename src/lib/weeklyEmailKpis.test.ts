@@ -65,6 +65,16 @@ test("weeklyKpis: GST x1.18, CPC on spend with GST / ad orders, ACOS on ad sales
   assert.equal(noOrders.cpc, 1180);
 });
 
+test("weeklyKpis: ROAS = ad sales ÷ Spend with Tax (spend × 1.18), same basis as ACOS; sheet row says so", () => {
+  const k = weeklyKpis({ ...base, hasAds: true, spend: 1000, adSales: 4000, adOrders: 5 });
+  assert.equal(k.roas.toFixed(6), (4000 / 1180).toFixed(6)); // 3.389831, not 4.000000 (ex-GST)
+  assert.equal((k.roas * k.acos.value!).toFixed(6), "1.000000"); // ROAS × ACOS = 1 on one basis
+  assert.equal(weeklyKpis({ ...base, hasAds: true, spend: 0, adSales: 4000, adOrders: 0 }).roas, 0);
+  const sheet = weeklyKpiSheetRows("last", "this", { last: k, now: k }).aoa;
+  assert.ok(sheet.some((r) => String(r[0]) === "ROAS (ad sales ÷ spend with Tax)"));
+  assert.equal(weeklyKpis({ ...base, hasAds: false, spend: 5, adSales: 9, adOrders: 1 }).roas, 0);
+});
+
 test("weeklyKpis: a platform with no ad data reads 0 spend and 0.00% ratios", () => {
   const k = weeklyKpis({ ...base, hasAds: false, spend: 999, adSales: 999, adOrders: 9 });
   assert.equal(k.spend, 0);

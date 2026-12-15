@@ -213,6 +213,11 @@ test("export source: orders are read from the ERP table only", () => {
   assert.match(SRC, /fetchMisAmazonOrders\([^\n]*\{ erpOnly: true \}\)/);
 });
 
+test("export source: the stale-data note no longer says ad spend is not gated by the ERP range (15 Dec 2026)", () => {
+  assert.ok(!/aren't gated by this/.test(SRC));
+  assert.match(SRC, /counted only through that same last ERP order day/);
+});
+
 test("export source: the old 'TACOS' sheet name is gone; ACOS & TACOS and the audit sheet are appended", () => {
   assert.ok(!SRC.includes('"TACOS")'));
   assert.ok(SRC.includes("book_append_sheet(wb, wsAt, ACOS_TACOS_SHEET_NAME)"));

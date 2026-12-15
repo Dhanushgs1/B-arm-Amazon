@@ -1105,7 +1105,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
     ["Ad Spend with GST (₹)", Math.round(gSpendTax), "", ""],
     ["Ad revenue — FSN Total Revenue (₹, actual)", Math.round(gAdRevenue), "", ""],
     ["Ad-attributed units", gAdUnits, "", ""],
-    ["Blended ROAS (ad revenue ÷ ad spend excl. GST)", gSpend > 0 ? Number((gAdRevenue / gSpend).toFixed(2)) : 0, "", ""],
+    ["Blended ROAS (ad revenue ÷ Spend with Tax)", gSpendTax > 0 ? Number((gAdRevenue / gSpendTax).toFixed(2)) : 0, "", ""],
     // Advertised-only, matching the Analysis report's GRAND TOTAL. The
     // non-advertised SKUs are counted separately below rather than silently
     // folded in, so these tie back to the sheet they came from.

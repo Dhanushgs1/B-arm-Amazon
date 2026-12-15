@@ -12,7 +12,6 @@ create or replace function public.fc_sales_lines(p_from date, p_to date)
 returns table(day date, channel text, sku text, title text, units numeric)
 language sql stable security invoker as $$
   with
-  am_max as (select max(left("purchase-date", 10))::date d from public.amazon_orders where "fulfillment-channel" = 'Merchant'),
   fk_lines as (
     select distinct on (btrim(regexp_replace(coalesce(f.order_item_id, ''), '^(OI|OD|SKU):\s*', '', 'i')))
            left(f.order_date, 10)::date as order_day, f.sku, f.product_title, f.quantity, f.order_item_status, f.fulfilment_type
@@ -40,7 +39,11 @@ language sql stable security invoker as $$
     cross join lateral (
       select case
                when o."Order Date" ~ '^\d{4}-\d\d-\d\d' then left(o."Order Date", 10)::date
-               when o."Order Date" ~ '^\d\d-[A-Za-z]{3}$' then to_date(o."Order Date" || '-2026', 'DD-Mon-YYYY')
+               -- legacy "DD-Mon" rows carry no year: the latest year that is not after the row's load date
+               when o."Order Date" ~ '^\d\d-[A-Za-z]{3}$' then
+                 case when to_date(o."Order Date" || '-' || extract(year from o.created_at)::int, 'DD-Mon-YYYY') > o.created_at::date
+                      then to_date(o."Order Date" || '-' || (extract(year from o.created_at)::int - 1), 'DD-Mon-YYYY')
+                      else to_date(o."Order Date" || '-' || extract(year from o.created_at)::int, 'DD-Mon-YYYY') end
              end as d
     ) od
     where od.d is not null and od.d between p_from and p_to

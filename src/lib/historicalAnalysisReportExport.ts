@@ -947,7 +947,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     : 0;
   const staleDataNote =
     staleDays > 0 && dataThrough
-      ? `⚠ READ THIS FIRST — the uploaded/synced Orders data only reaches ${dotDate(dataThrough)}, but "Last 7 days" runs to ${dotDate(win7.end)}. So the 7-day block above is measured over ${Math.max(0, 7 - staleDays)} day(s) of real order data, not 7 — any SKU showing 0 Orders/Returns/Final there most likely just has no synced data for those missing days, not zero sales. The 30-day block and Spend+Tax/Advertised Units figures are unaffected (ad spend and the 30-day window aren't gated by this). Either sync/upload newer orders, or set the dashboard end date to ${dotDate(dataThrough)} and regenerate.`
+      ? `⚠ READ THIS FIRST — the uploaded/synced Orders data only reaches ${dotDate(dataThrough)}, but "Last 7 days" runs to ${dotDate(win7.end)}. So the 7-day block above is measured over ${Math.max(0, 7 - staleDays)} day(s) of real order data, not 7 — any SKU showing 0 Orders/Returns/Final there most likely just has no synced data for those missing days, not zero sales. The 30-day block also ends at ${dotDate(dataThrough)}, and Spend+Tax / Advertised Units / Ad Sales are counted only through that same last ERP order day (advertising uploaded after it is excluded), so spend and sales cover the same dates. Either sync/upload newer orders, or set the dashboard end date to ${dotDate(dataThrough)} and regenerate.`
       : null;
   // Same idea per return source (AM returns stopped syncing on 3 Sep 2026 while orders ran on).
   const coverage = await coveragePromise;

@@ -95,7 +95,7 @@ export interface WeeklyKpis extends WeeklyKpiInput {
   cpc: number;
   acos: Ratio;
   tacos: Ratio;
-  /** Ad sales ÷ spend (0 with no spend). */
+  /** Ad sales ÷ Spend with Tax (spend × 1.18); 0 with no spend. */
   roas: number;
 }
 
@@ -122,7 +122,8 @@ export function weeklyKpis(i: WeeklyKpiInput): WeeklyKpis {
     cpc: cpcRule(spendInclGst, adOrders),
     acos: overallAcos(spend, adSales),
     tacos: overallTacos(spend, num(i.grossSales)),
-    roas: spend > 0 ? adSales / spend : 0,
+    // ROAS = Ad Sales ÷ Spend with Tax (spend × 1.18), the same GST-inclusive basis as ACOS / TACOS / CPC (acosTacosRules.roas).
+    roas: spendInclGst > 0 ? adSales / spendInclGst : 0,
   };
 }
 
@@ -201,7 +202,7 @@ export function weeklyKpiSheetRows(lastLabel: string, thisLabel: string, k: Week
   push("CPC (spend with GST ÷ ad orders)", r2(L.cpc), r2(T.cpc), change(L.cpc, T.cpc), "money");
   push("ACOS (Spend with Tax ÷ ad sales)", ratioCell(L.acos), ratioCell(T.acos), ratioChange(L.acos, T.acos), "pct");
   push("TACOS (Spend with Tax ÷ gross sales)", ratioCell(L.tacos), ratioCell(T.tacos), ratioChange(L.tacos, T.tacos), "pct");
-  push("ROAS (ad sales ÷ spend)", r2(L.roas), r2(T.roas), change(L.roas, T.roas), "text");
+  push("ROAS (ad sales ÷ spend with Tax)", r2(L.roas), r2(T.roas), change(L.roas, T.roas), "text");
   return { aoa, formats };
 }
 

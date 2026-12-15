@@ -5,6 +5,7 @@ import { amazonPurchaseIstDate, chunk, planReplaceByKey } from "@/lib/amazonOrde
 import { collectSkuLessSpend, spCampaignDays, isSplitCoveredCampaignRow, type AmAdsSpendRow, type SkuLessCampaignDay } from "@/lib/amazonSpendRules";
 import { isCampaignCardRow } from "@/lib/amazonAdSourceRules";
 import { daysBetween, retryOnTimeout } from "@/lib/statementTimeoutRetry";
+import { dedupeExactAdRows, adDedupeNote } from "@/lib/adUploadDedupeRules";
 
 // Ingests the seller's own hand-assembled "Last 7 days - DD-MM-YYYY.xlsx"
 // workbook in one shot. Writes each sheet's raw rows into its own dedicated
@@ -96,6 +97,9 @@ interface DailyMirrorSpec {
   replaceBy?: string;
   /** Per-row identity used to drop repeated lines within one file before inserting. */
   identityOf?: (row: Record<string, unknown>) => string;
+  /** Flipkart / Meesho ad sheets: skip rows repeated EXACTLY (every column) within the file and say so.
+   *  Same-key rows that differ are kept — see adUploadDedupeRules.ts. keyOf = the business key. */
+  dedupeExactAds?: { keyOf: (row: Record<string, unknown>) => string; spendOf: (row: Record<string, unknown>) => number };
 }
 
 // Deletes every row of `table` whose `column` is one of `values`, chunked so the IN-list stays
@@ -139,12 +143,20 @@ interface DailyMirrorOutcome {
   detail: string;
 }
 
+const inrText = (n: number) => `₹${n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
 async function mirrorSheetToDailyTable(ws: XLSX.WorkSheet, spec: DailyMirrorSpec): Promise<DailyMirrorOutcome> {
   const raw = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: "" });
   let mapped = raw.map(spec.buildRow).filter((r): r is Record<string, unknown> => r !== null);
 
   if (!mapped.length) {
     return { table: spec.table, status: "empty", detail: `0/${raw.length} rows had identifying data.` };
+  }
+  let dedupeNote = "";
+  if (spec.dedupeExactAds) {
+    const d = dedupeExactAdRows(mapped, spec.dedupeExactAds.keyOf, spec.dedupeExactAds.spendOf);
+    mapped = d.rows;
+    dedupeNote = adDedupeNote(d, inrText);
   }
   if (spec.replaceBy) {
     const plan = planReplaceByKey(mapped, spec.replaceBy, spec.identityOf);
@@ -167,7 +179,7 @@ async function mirrorSheetToDailyTable(ws: XLSX.WorkSheet, spec: DailyMirrorSpec
     return { table: spec.table, status: "error", detail: `Insert failed: ${insErr}` };
   }
 
-  return { table: spec.table, status: "ok", detail: `${mapped.length} rows mirrored to ${spec.table}.` };
+  return { table: spec.table, status: "ok", detail: `${mapped.length} rows mirrored to ${spec.table}.${dedupeNote ? ` ${dedupeNote}.` : ""}` };
 }
 
 const MIRROR_AM_ADS: DailyMirrorSpec = {
@@ -229,6 +241,11 @@ const MIRROR_AM_ORD: DailyMirrorSpec = {
 
 const MIRROR_FK_ADS: DailyMirrorSpec = {
   table: "barm_daily_fk_ads",
+  // Business key: day + campaign + ad group + SKU. Flipkart's stub/named split rows share it and both stay.
+  dedupeExactAds: {
+    keyOf: (r) => [r.report_date, r.campaign_id, r.ad_group_name, r.sku].map((v) => String(v ?? "")).join("|"),
+    spendOf: (r) => Number(r.ad_spend) || 0,
+  },
   buildRow: (r) => {
     const p = makePicker(r);
     const campaign_name = str(p("Campaign Name"));
@@ -282,6 +299,11 @@ const MIRROR_FK_ORD: DailyMirrorSpec = {
 function meeshoAdsMirror(table: string): DailyMirrorSpec {
   return {
     table,
+    // Business key: day + campaign + SKU + product.
+    dedupeExactAds: {
+      keyOf: (r) => [r.report_date, r.campaign_name, r.sku, r.product_name].map((v) => String(v ?? "")).join("|"),
+      spendOf: (r) => Number(r.spend) || 0,
+    },
     buildRow: (r) => {
       const p = makePicker(r);
       const campaign_name = str(p("Campaign name", "Campaign Name"));
@@ -397,6 +419,8 @@ interface ReportTableSpec {
    * summing `sumFields`, keeping the first row's value for everything else.
    */
   mergeSumFields?: string[];
+  /** FSN ads: skip whole-row repeats before the merge-and-sum below, so a repeated line is not summed twice. */
+  dedupeExactAds?: { keyOf: (row: Record<string, unknown>) => string; spendOf: (row: Record<string, unknown>) => number };
   buildRow: (r: Record<string, unknown>) => Record<string, unknown> | null;
 }
 
@@ -466,6 +490,10 @@ const REPORT_TARGETS: Record<string, ReportTableSpec> = {
     // same Postgres "cannot affect row a second time" failure as AM ads
     // above, so it needs the same merge-before-upsert treatment.
     mergeSumFields: ["views", "clicks", "direct_units_sold", "indirect_units_sold", "total_revenue", "ad_spend"],
+    dedupeExactAds: {
+      keyOf: (r) => [r.report_date, r.campaign_id, r.adgroup_id, r.sku_id].map((v) => String(v ?? "")).join("|"),
+      spendOf: (r) => Number(r.ad_spend) || 0,
+    },
     buildRow: (r) => {
       const p = makePicker(r);
       const report_date = parseFlexibleDate(p("Date"));
@@ -569,12 +597,19 @@ async function writeReportTable(ws: XLSX.WorkSheet, spec: ReportTableSpec): Prom
   const raw = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: "" });
   let mapped = raw.map(spec.buildRow).filter((r): r is Record<string, unknown> => r !== null);
   if (!mapped.length) return { detail: `0/${raw.length} rows usable for the report`, rows: [] };
+  let dedupeNote = "";
+  if (spec.dedupeExactAds) {
+    const d = dedupeExactAdRows(mapped, spec.dedupeExactAds.keyOf, spec.dedupeExactAds.spendOf);
+    mapped = d.rows;
+    dedupeNote = adDedupeNote(d, inrText);
+  }
   if (spec.strategy === "upsert" && spec.mergeSumFields) {
     mapped = mergeByConflictKey(mapped, spec.onConflict!.split(","), spec.mergeSumFields);
   }
-  const detail = spec.strategy === "upsert" ? await upsertRows(spec.table, mapped, spec.onConflict!)
+  const detail0 = spec.strategy === "upsert" ? await upsertRows(spec.table, mapped, spec.onConflict!)
     : spec.strategy === "replaceKeys" ? await replaceKeyRows(spec.table, spec.replaceBy!, mapped)
     : await replaceRangeRows(spec.table, spec.dateCol, mapped);
+  const detail = dedupeNote ? `${detail0} (${dedupeNote})` : detail0;
   return { detail, rows: mapped };
 }
 
