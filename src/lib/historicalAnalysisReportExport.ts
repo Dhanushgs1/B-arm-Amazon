@@ -13,6 +13,7 @@ import { bestPerforming, worstPerforming } from "@/lib/historicalRankingRules";
 import { fetchAllRows, fetchAllRowsByDateChunks, fetchAllRowsKeyset, isCancelledOrder, isGenuineAmReturn, isGenuineFbaReturn, isStandardOrderId, istDayWindowUtc, istDateOnly } from "@/lib/amazonReportShared";
 import { fetchMisAmazonOrders, fetchMisAmazonReturns, fetchMisFbaReturns, fetchMisSellerFlexReturns, fetchAllMisReportDataInfo } from "@/lib/misAdapters";
 import { staleSourceWarnings } from "@/lib/reportCoverage";
+import { erpThroughDate, adWindowEnd, clipAdRows, adWindowWarnings } from "@/lib/erpAdWindowRules";
 import { fetchProductMasterMap, buildProductMasterResolver } from "@/lib/productMasterUpload";
 import { fetchMasterSkuidMap, buildMasterSkuidResolver, fetchMasterSkuidAmazonCatalog, gstMultiplierFromTax } from "@/lib/masterProductSkuid";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
@@ -334,11 +335,24 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
   // the daily upload lacks falls back to the SP/SB/SD Upload-page cards. Before this the report read the
   // cards alone, which stop days before the window end (cards to 3 Dec vs daily to 7 Dec: ₹65,330 of
   // 7-day spend missing) — see amazonAdSourceRules.ts.
-  const adSource = amazonAdRowsForReports(spTableRows, sbTableRows, sdTableRows, dailyAmAdsRows);
+  // Date alignment (user rule, 15 Dec 2026): the ERP order days decide the range, so every ad row after the
+  // last ERP order day is dropped before the ad source is built, and ad days missing inside the ERP period
+  // are flagged. Selected range, formulas and sources are otherwise unchanged.
+  const erpThrough = erpThroughDate(orderRows.map((r) => (r.purchase_datetime ? istDateOnly(r.purchase_datetime) : null)));
+  const adEnd = adWindowEnd(endDate, erpThrough);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const adDate = (r: any) => r.report_date;
+  const adMaxDay = [...spTableRows, ...sbTableRows, ...sdTableRows, ...dailyAmAdsRows].map((r) => String(adDate(r) ?? "").slice(0, 10)).filter(Boolean).sort().pop() ?? null;
+  const spTableClip = clipAdRows(spTableRows, adDate, win30.start, adEnd);
+  const sbTableClip = clipAdRows(sbTableRows, adDate, win30.start, adEnd);
+  const sdTableClip = clipAdRows(sdTableRows, adDate, win30.start, adEnd);
+  const dailyAdClip = clipAdRows(dailyAmAdsRows, adDate, win30.start, adEnd);
+  const adSource = amazonAdRowsForReports(spTableClip, sbTableClip, sdTableClip, dailyAdClip);
   const spRows = adSource.spRows;
   const sbRows = adSource.sbRows;
   const sdRows = adSource.sdRows;
-  const adMissing30 = missingDays(win30.start, endDate, [...adSource.dailyDays, ...adSource.cardDays]);
+  const adMissing30 = adEnd ? missingDays(win30.start, adEnd, [...adSource.dailyDays, ...adSource.cardDays]) : [];
+  const adAlignWarnings = adWindowWarnings({ platform: "Amazon", selectedEnd: endDate, erpThrough, adMaxDay, missing: adMissing30 });
   const adMissing7 = adMissing30.filter((d) => d >= win7.start);
 
   // Campaign -> weighted SKU allocation. Sponsored Brands / Display exports have
@@ -2030,6 +2044,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     [`Data pulled at: ${dataPulledAt} (compare this against the Weekly Sales Report's own "Data pulled at" — the two files disagree on a SKU whenever they were generated far enough apart to see different uploads, not because either one is wrong).`],
     [""],
     ...ordersCoverageWarnings.map((w) => [w]),
+    ...adAlignWarnings.map((w) => [w]),
     ...(staleDataNote ? [[staleDataNote]] : []),
     ...returnCoverageWarnings.map((w) => [w]),
     ...(missingPriceSkus.length ? [[`⚠ MISSING SELLING PRICE: ${missingPriceSkus.length} SKU(s) need a price for ACOS or TACOS (spend with no ad revenue / no order revenue) but have no valid Selling Price (no priced sale in the window and no listing price uploaded): ${missingPriceSkus.join(", ")}. Their ACOS / TACOS cells are left blank — no price is invented — and they are listed on the 'Calculation audit' sheet. Upload the Price (All Listings) report and regenerate.`]] : []),
@@ -2192,7 +2207,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     totals7: { ...totalsJson(grand7), adMissingDays: adMissing7 },
     // Data-availability lines for the mail (the same READ THIS FIRST text as the Notes sheet; never
     // estimate or not-available labels). Empty when every source reaches the end date.
-    dataWarnings: [...ordersCoverageWarnings, ...(staleDataNote ? [staleDataNote] : []), ...returnCoverageWarnings],
+    dataWarnings: [...ordersCoverageWarnings, ...adAlignWarnings, ...(staleDataNote ? [staleDataNote] : []), ...returnCoverageWarnings],
     /** SKUs with a blank ACOS / TACOS for lack of a valid selling price (listed on the Calculation audit sheet). */
     missingPriceSkus,
     /** Blank-price order lines valued at quantity × the SKU's selling price (30-day window). */

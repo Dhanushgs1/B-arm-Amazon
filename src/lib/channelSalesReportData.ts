@@ -20,7 +20,7 @@ export async function loadChannelReportData(channel: SalesChannel, w: ReportWind
     }
     case "meesho": {
       const { loadMeeshoSkuPeriodData } = await import("@/lib/meeshoSkuPeriodData");
-      return loadMeeshoSkuPeriodData({ periods, erpOnly });
+      return loadMeeshoSkuPeriodData({ periods, erpOnly, alignAdsToErp: erpOnly });
     }
     case "website": {
       // Website = Shopify only (user, 30 Nov 2026).

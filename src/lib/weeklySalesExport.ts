@@ -1,5 +1,6 @@
 import * as XLSX from "xlsx-js-style";
 import { CATEGORY_COLORS } from "@/lib/categoryMap";
+import { adWindowEnd } from "@/lib/erpAdWindowRules";
 import { loadAmazonSkuPeriodData, EXCLUDED_CATEGORIES, type PeriodWindow } from "@/lib/amazonSkuPeriodData";
 import { grossOf as grossOfStat } from "@/lib/channelSalesReportRules";
 import { fetchAllRows } from "@/lib/historicalAnalysisReportExport";
@@ -104,8 +105,11 @@ export function appendWeeklyKpiSheet(wb: XLSX.WorkBook, opts: { channelName: str
  *  Historical 7/30 reports (amazonAdRowsForReports): the daily combined upload per day with the SB/SD
  *  cards, the Upload-page cards only for a day the daily upload lacks. A split-covered SB/SD campaign-day
  *  is dropped whole (its spend and sales are already on the SP split rows). Spend is ex-GST. */
-export async function loadAmazonWeeklyAdTotals(periods: PeriodWindow[]): Promise<Record<string, WeekAdTotals>> {
-  const start = periods[0].start, end = periods[periods.length - 1].end;
+export async function loadAmazonWeeklyAdTotals(periods: PeriodWindow[], opts: { erpThrough?: string | null } = {}): Promise<Record<string, WeekAdTotals>> {
+  const start = periods[0].start;
+  // erpThrough given (Weekly report, user rule 15 Dec 2026): ads are read only up to the last ERP order day.
+  const end = "erpThrough" in opts ? adWindowEnd(periods[periods.length - 1].end, opts.erpThrough ?? null) : periods[periods.length - 1].end;
+  if (end === null) return Object.fromEntries(periods.map((p) => [p.label, weekAdKpis([], [], [], p.start, p.end)]));
   /* eslint-disable @typescript-eslint/no-explicit-any */
   const [spCard, sbCard, sdCard, daily] = await Promise.all([
     fetchAllRows("barm_amazon_sp_advertised_product", (q: any) => q.gte("report_date", start).lte("report_date", end)),
@@ -153,10 +157,8 @@ export async function buildWeeklySalesWorkbookFromHistorical(opts: {
 }) {
   const periods = weeklyPeriods(opts.thisWeek, opts.lastWeek);
   // ERP ONLY (user rule, 9 Dec 2026): amazon_orders + the ERP return tables, never the daily upload.
-  const [data, adTotals] = await Promise.all([
-    loadAmazonSkuPeriodData({ periods, erpOnly: true }),
-    loadAmazonWeeklyAdTotals(periods),
-  ]);
+  const data = await loadAmazonSkuPeriodData({ periods, erpOnly: true, alignAdsToErp: true });
+  const adTotals = await loadAmazonWeeklyAdTotals(periods, { erpThrough: data.dataThrough });
   return renderWeeklySalesWorkbook({ ...opts, periods, data, channel: AMAZON_CHANNEL, adTotals });
 }
 

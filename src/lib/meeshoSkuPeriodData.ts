@@ -1,3 +1,4 @@
+import { erpThroughDate, adWindowEnd, clipAdRows, missingAdDays, adWindowWarnings } from "@/lib/erpAdWindowRules";
 import { fetchAllRows } from "@/lib/amazonReportShared";
 import { EXCLUDED_CATEGORIES, type PeriodWindow, type ProductRow } from "@/lib/amazonSkuPeriodData";
 import { fetchMeeshoOrderRows, fetchMeeshoReturnRows } from "@/lib/meeshoBarmOrd";
@@ -32,7 +33,7 @@ function fmtDot(iso: string): string {
   return `${d}.${m}.${y}`;
 }
 
-export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[]; /** Weekly / Historical: meesho_barm_ord only (user rule 9 Dec 2026). */ erpOnly?: boolean }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[]; priceOf: (sku: string, start: string, end: string) => { price: number; source: string }; adSkus: string[] }> {
+export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[]; /** Weekly / Historical: meesho_barm_ord only (user rule 9 Dec 2026). */ erpOnly?: boolean; /** Weekly / Historical (user rule 15 Dec 2026): ad rows after the last ERP order day are dropped; missing ad days inside it are flagged. */ alignAdsToErp?: boolean }): Promise<WeeklySkuPeriodData & { cancelledOrdersByPeriod: Map<string, Set<string>>; orderDays: string[]; priceOf: (sku: string, start: string, end: string) => { price: number; source: string }; adSkus: string[] }> {
   const { periods } = opts;
   if (periods.length === 0) throw new Error("loadMeeshoSkuPeriodData: no periods");
   const rangeStart = periods[0].start;
@@ -41,7 +42,8 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[]; /
   const periodForDate = (dayIso: string | null): PeriodWindow | undefined =>
     dayIso ? periods.find((p) => dayIso >= p.start && dayIso <= p.end) : undefined;
 
-  const [orderRows, returnRows, adRows, productMaster, masterSkuid, productMarketing] = await Promise.all([
+  // eslint-disable-next-line prefer-const
+  let [orderRows, returnRows, adRows, productMaster, masterSkuid, productMarketing] = await Promise.all([
     fetchMeeshoOrderRows({ erpOnly: !!opts.erpOnly }),
     fetchMeeshoReturnRows(),
     fetchAllRows("barm_daily_ms_barm_ads", (q) => q.gte("report_date", rangeStart).lte("report_date", rangeEnd)).catch(() => []),
@@ -62,15 +64,32 @@ export async function loadMeeshoSkuPeriodData(opts: { periods: PeriodWindow[]; /
   const staleDays = dataThrough
     ? Math.max(0, Math.round((Date.parse(`${rangeEnd}T00:00:00Z`) - Date.parse(`${dataThrough}T00:00:00Z`)) / 86_400_000))
     : 0;
+  const adAlignWarnings: string[] = [];
+  if (opts.alignAdsToErp) {
+    const erpThrough = erpThroughDate(orderDates);
+    const adEnd = adWindowEnd(rangeEnd, erpThrough);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const adDate = (r: any) => r.report_date;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const adMaxDay = (adRows as any[]).map((r) => String(adDate(r) ?? "").slice(0, 10)).filter(Boolean).sort().pop() ?? null;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    adRows = clipAdRows(adRows as any[], adDate, rangeStart, adEnd);
+    adAlignWarnings.push(...adWindowWarnings({
+      platform: "Meesho", selectedEnd: rangeEnd, erpThrough, adMaxDay,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      missing: missingAdDays((adRows as any[]).map(adDate), rangeStart, adEnd),
+    }));
+  }
   const returnDates = returnRows.map((r) => r.return_created_date).filter((d): d is string => !!d).sort();
   const returnsThrough = returnDates.length ? returnDates[returnDates.length - 1] : null;
-  const returnCoverageWarnings =
+  const returnCoverageWarnings: string[] =
     returnsThrough && returnsThrough < rangeEnd
       ? [
           `⚠ Meesho returns (meesho_barm_return_* tables) only reach ${fmtDot(returnsThrough)}, but the report runs to ${fmtDot(rangeEnd)}. All Returns and Customer Returns are understated for those days, so Total Orders and Total Sales are overstated.`,
         ]
       : [];
 
+  returnCoverageWarnings.unshift(...adAlignWarnings);
   {
     const erpDays = orderRows.filter((r) => r.source === "erp").map((r) => r.order_date).filter((d): d is string => !!d).sort();
     const today = istToday();

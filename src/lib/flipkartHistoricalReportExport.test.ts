@@ -67,9 +67,11 @@ const order = (id: string, date: string, sku: string, qty: number, status = "DEL
   tables: {
     barm_flipkart_fsn_report: [
       fsn("2026-11-20", "X1", 60, 2, 600),
-      fsn("2026-12-05", "X1", 40, 1, 400),
-      fsn("2026-12-06", "B-SITZ-SALT-400G", 40, 0, 0), // no price anywhere → blank ratios
-      fsn("2026-12-07", null, 10, 0, 0),               // spend with no SKU → unmapped row
+      fsn("2026-11-22", "X1", 40, 1, 400),
+      fsn("2026-11-23", "B-SITZ-SALT-400G", 40, 0, 0), // no price anywhere → blank ratios
+      fsn("2026-11-24", null, 10, 0, 0),               // spend with no SKU → unmapped row
+      // Ad upload after the last ERP order day (26 Nov): excluded by the 15 Dec 2026 date-alignment rule.
+      fsn("2026-12-02", "X1", 999, 5, 9999),
     ],
     barm_flipkart_earn_more: [],
     barm_flipkart_listings: [{ seller_sku_id: "X1", selling_price: 500, mrp: 600, stock_count: 9, listing_status: "ACTIVE" }],
@@ -125,6 +127,7 @@ test("Flipkart workbook: ACOS & TACOS sheet, gross Total Sales, unmapped spend, 
   assert.deepEqual(built.totals30.acos, { value: 0.177, basis: "Actual" });
   assert.deepEqual(built.totals30.tacos, { value: 0.0708, basis: "Actual" });
   assert.deepEqual(built.missingPriceSkus, ["B-SITZ-SALT-400G"]);
+  assert.ok(built.dataAvailabilityWarnings.some((w: string) => /Flipkart advertising is counted only through 26\.11\.2026/.test(w)), "ads after the last ERP day are flagged as excluded");
   assert.ok(built.dataAvailabilityWarnings.some((w: string) => /^⚠ Data availability: Flipkart ERP orders \(fk_orders\) only reach 26-11-2026/.test(w)));
 
   // Nothing user-facing reads Est. / Estimated / N/A.

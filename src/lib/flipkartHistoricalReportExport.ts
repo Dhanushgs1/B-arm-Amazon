@@ -3,6 +3,7 @@ import { fetchAllRows } from "@/lib/amazonReportShared";
 import { FK_REPORT_LABEL } from "@/lib/flipkartReportUpload";
 import { fetchMisFkOrders, fetchMisFkReturns } from "@/lib/misAdapters";
 import { dedupeFkOrderLines, fkDaysWithoutData } from "@/lib/flipkartOrderRules";
+import { erpThroughDate, adWindowEnd, clipAdRows, missingAdDays, adWindowWarnings } from "@/lib/erpAdWindowRules";
 import { istToday } from "@/lib/amazonOrderTimeRules";
 import { dedupeFkReturns } from "@/lib/flipkartReturnRules";
 import {
@@ -213,7 +214,8 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   const win7 = getDateWindow(endDate, 7);
 
   // One 30-day fetch per source; the 7-day block is a filter over these.
-  const [fsnRows, earnRows, orderRows, listingRows, returnsRows, masterSkuid, productMarketing] = await Promise.all([
+  // eslint-disable-next-line prefer-const
+  let [fsnRows, earnRows, orderRows, listingRows, returnsRows, masterSkuid, productMarketing] = await Promise.all([
     fetchAllRows(FSN_TABLE, (q) => q.gte("report_date", win30.start).lte("report_date", endDate)),
     fetchAllRows(EARN_MORE_TABLE, (q) => q.gte("order_date", win30.start).lte("order_date", endDate)),
     fetchMisFkOrders((q) => q.gte("order_date", win30.start).lte("order_date", endDate)),
@@ -229,6 +231,23 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
   // master_product_marketing is the marketing team's freshest, most current master — checked
   // first; master_product_skuid only fills in a SKU it doesn't have.
   const resolveSkuidName = (sku: string, fallback: string) => resolveMarketingName(sku, resolveSkuidNameRaw(sku, fallback));
+
+  // Date alignment (user rule, 15 Dec 2026): the ERP (fk_orders) decides the range, so FSN ad rows after its
+  // last order day are dropped and ad days missing inside the ERP period are flagged (not read as zero spend).
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const erpThrough = erpThroughDate((orderRows as any[]).map((r) => r.order_date));
+  const adEnd = adWindowEnd(endDate, erpThrough);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const adDate = (r: any) => r.report_date;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const adMaxDay = (fsnRows as any[]).map((r) => String(adDate(r) ?? "").slice(0, 10)).filter(Boolean).sort().pop() ?? null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  fsnRows = clipAdRows(fsnRows as any[], adDate, win30.start, adEnd);
+  const adAlignWarnings = adWindowWarnings({
+    platform: "Flipkart", selectedEnd: endDate, erpThrough, adMaxDay,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    missing: missingAdDays((fsnRows as any[]).map(adDate), win30.start, adEnd),
+  });
 
   // Collapse Order report rows repeating an (order item ID, status, quantity)
   // triple — the same key the uploader uses, applied again here to catch rows
@@ -1206,6 +1225,7 @@ export async function buildFlipkartHistoricalReportWorkbook(opts: FlipkartReport
       : erpStaleDays > 0
         ? [`⚠ Data availability: Flipkart ERP orders (fk_orders) only reach ${dotDate(maxOrder)}, but the selected range runs to ${dotDate(endDate)} — the last ${erpStaleDays} day(s) of each window have no order data yet (missing, not zero). The range is not changed: Total Sales cover only the days on file while ad spend covers the whole range, so TACOS reads high until those days are loaded.`]
         : []),
+    ...adAlignWarnings,
     ...(staleDays > 0 && dataThrough
       ? [`⚠ Data availability: the newest row in any source (FSN ads, fk_orders, earn more) is from ${dotDate(dataThrough)}, but both windows end on the selected date ${dotDate(endDate)} — the last ${staleDays} day(s) have no data yet. Upload / load the newer files, or pick ${dotDate(dataThrough)} as the end date.`]
       : []),

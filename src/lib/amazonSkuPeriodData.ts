@@ -1,5 +1,6 @@
 import { fetchAllRows, isGenuineAmReturn, isGenuineFbaReturn } from "@/lib/historicalAnalysisReportExport";
 import { istDayWindowUtc, istDateOnly, isStandardOrderId, fetchAllRowsKeyset } from "@/lib/amazonReportShared";
+import { erpThroughDate, adWindowEnd, clipAdRows, missingAdDays, adWindowWarnings } from "@/lib/erpAdWindowRules";
 import { dedupeSellerFlexReturns, spCampaignDays, isSplitCoveredCampaignRow } from "@/lib/amazonSpendRules";
 import { amazonAdRowsForReports, allocateCampaignSpend } from "@/lib/amazonAdSourceRules";
 import { fetchMisAmazonOrders, fetchMisAmazonReturns, fetchMisFbaReturns, fetchMisSellerFlexReturns, fetchAllMisReportDataInfo } from "@/lib/misAdapters";
@@ -81,6 +82,9 @@ export async function loadAmazonSkuPeriodData(opts: {
   fillFromDailyUpload?: boolean;
   /** Weekly / Historical (user rule 9 Dec 2026): ERP amazon_orders ONLY, never filled from the daily upload. */
   erpOnly?: boolean;
+  /** Weekly / Historical (user rule 15 Dec 2026): the ERP order days decide the range, so ad rows after the last ERP
+   *  order day are dropped and ad days missing inside it are flagged (erpAdWindowRules.ts). */
+  alignAdsToErp?: boolean;
 }) {
   const { periods, includeAds = true, includeStock = true } = opts;
   if (periods.length === 0) throw new Error("loadAmazonSkuPeriodData: no periods");
@@ -151,7 +155,7 @@ export async function loadAmazonSkuPeriodData(opts: {
     fetchMasterSkuidAmazonCatalog(),
     fetchProductMarketingMap(),
   ]);
-  const { adRows, campaignAdRows } = adSource;
+  let { adRows, campaignAdRows } = adSource;
   const { resolveName: resolveBarmName, resolveCategory: resolveBarmCategory } = buildProductMasterResolver(productMaster);
   const { resolveName: resolveSkuidName, resolveCategory: resolveSkuidCategory } = buildMasterSkuidResolver(masterSkuid);
   const { resolveName: resolveMarketingName, resolveCategory: resolveMarketingCategory } = buildProductMarketingResolver(productMarketing);
@@ -174,6 +178,18 @@ export async function loadAmazonSkuPeriodData(opts: {
   const staleDays = dataThrough
     ? Math.max(0, Math.round((Date.parse(`${rangeEnd}T00:00:00Z`) - Date.parse(`${dataThrough}T00:00:00Z`)) / 86_400_000))
     : 0;
+  const adAlignWarnings: string[] = [];
+  if (opts.alignAdsToErp && includeAds) {
+    const adEnd = adWindowEnd(rangeEnd, erpThroughDate(orderDates));
+    const dateOf = (r: { report_date?: unknown }) => r.report_date;
+    const adMaxDay = [...adRows, ...campaignAdRows.rows].map((r) => String(dateOf(r) ?? "").slice(0, 10)).filter(Boolean).sort().pop() ?? null;
+    adRows = clipAdRows(adRows, dateOf, rangeStart, adEnd);
+    campaignAdRows = { ...campaignAdRows, rows: clipAdRows(campaignAdRows.rows, dateOf, rangeStart, adEnd) };
+    adAlignWarnings.push(...adWindowWarnings({
+      platform: "Amazon", selectedEnd: rangeEnd, erpThrough: erpThroughDate(orderDates), adMaxDay,
+      missing: missingAdDays([...adRows, ...campaignAdRows.rows].map(dateOf), rangeStart, adEnd),
+    }));
+  }
   // Same idea per return source: AM returns stopped syncing on 3 Sep 2026 while orders ran on, and
   // the report showed 0 AM returns for the later days as if none happened.
   const coverage = await coveragePromise;
@@ -193,6 +209,7 @@ export async function loadAmazonSkuPeriodData(opts: {
     const lag = rangeEnd >= expectedErpThrough(today) ? erpFeedLagWarning("amazon_orders", erpDays[erpDays.length - 1] ?? null, today) : null;
     if (lag) returnCoverageWarnings.push(lag);
   }
+  returnCoverageWarnings.unshift(...adAlignWarnings);
   // ERP-only reports (Weekly): the selected range is never extended or changed, so say plainly when it
   // runs past the ERP order data.
   if (opts.erpOnly && staleDays > 0 && dataThrough) {

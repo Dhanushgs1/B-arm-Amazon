@@ -9,6 +9,7 @@ import { fetchMasterSkuidMap, buildMasterSkuidResolver } from "@/lib/masterProdu
 import { appendWeeklyKpiSheet } from "@/lib/weeklySalesExport";
 import { weeklyKpis, GST_MULTIPLIER, type WeeklyKpiPair } from "@/lib/weeklyEmailKpis";
 import { adSalesValue } from "@/lib/acosTacosRules";
+import { adWindowEnd, clipAdRows, missingAdDays, adWindowWarnings } from "@/lib/erpAdWindowRules";
 import { fetchProductMarketingMap, buildProductMarketingResolver } from "@/lib/productMarketingUpload";
 
 // Flipkart's SKU-wise weekly report: last week vs this week, one row per SKU.
@@ -91,7 +92,8 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
 
   // One fetch across the combined 2-week span; each period is a filter over it.
   // Listings is a current snapshot with no date column, so it is fetched whole.
-  const [orderRowsAll, returnRowsAll, listingRows, fsnRows, adSpendRows, masterSkuid, productMarketing] = await Promise.all([
+  // eslint-disable-next-line prefer-const
+  let [orderRowsAll, returnRowsAll, listingRows, fsnRows, adSpendRows, masterSkuid, productMarketing] = await Promise.all([
     fetchMisFkOrders((q) => q.gte("order_date", lastWeek.start).lte("order_date", thisWeek.end)),
     fetchMisFkReturns((q) =>
       q.gte("return_requested_date", lastWeek.start).lte("return_requested_date", thisWeek.end)
@@ -137,6 +139,18 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
   const staleDays = dataThrough
     ? Math.max(0, Math.round((Date.parse(`${thisWeek.end}T00:00:00Z`) - Date.parse(`${dataThrough}T00:00:00Z`)) / 86_400_000))
     : 0;
+
+  // Date alignment (user rule, 15 Dec 2026): the ERP (fk_orders) decides the range — ad rows after its last
+  // order day are dropped, and ad days missing inside the ERP period are flagged, never read as zero spend.
+  const adEnd = adWindowEnd(thisWeek.end, dataThrough);
+  const adDate = (r: { report_date?: unknown }) => r.report_date;
+  const adMaxDay = [...(adSpendRows as { report_date?: unknown }[]), ...(fsnRows as { report_date?: unknown }[])].map((r) => String(adDate(r) ?? "").slice(0, 10)).filter(Boolean).sort().pop() ?? null;
+  adSpendRows = clipAdRows(adSpendRows as { report_date?: unknown }[], adDate, lastWeek.start, adEnd);
+  fsnRows = clipAdRows(fsnRows as { report_date?: unknown }[], adDate, lastWeek.start, adEnd);
+  const adAlignWarnings = adWindowWarnings({
+    platform: "Flipkart", selectedEnd: thisWeek.end, erpThrough: dataThrough, adMaxDay,
+    missing: missingAdDays((adSpendRows as { report_date?: unknown }[]).map(adDate), lastWeek.start, adEnd),
+  });
 
   // ── Listings snapshot: price, stock and the cleanest product title we have ──
   const priceBySku = new Map<string, number>();
@@ -1776,6 +1790,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
         ? [[`⚠ DATA NOT AVAILABLE — fk_orders has no Flipkart orders for ${gaps.map(fmtDot).join(", ")} (not loaded yet, or missing from the load). These days are NOT zero sales; they fill in when the next fk_orders load covers them.`]]
         : [];
     })()),
+    ...adAlignWarnings.map((w) => [w]),
     ...(staleDays > 0
       ? [[`⚠ READ THIS FIRST — data availability: the ERP order table (fk_orders) only reaches ${fmtDot(dataThrough!)}, but "this week" runs to ${fmtDot(thisWeek.end)}. The selected range is kept as is (never extended or shifted), so this week is measured over ${Math.max(0, 7 - staleDays)} day(s) of data against a full 7 for last week, and EVERY Growth % below is therefore more negative than reality. This is missing data, not falling demand. Regenerate once fk_orders covers the full week, or pick an end date of ${fmtDot(dataThrough!)}.`]]
       : []),
@@ -1835,6 +1850,7 @@ export async function buildFlipkartWeeklySalesWorkbook(opts: {
     channelName: "Flipkart", lastLabel, thisLabel, kpis,
     notes: [
       "Flipkart's order report has no prices: Gross Sales = listing price × units ordered (before returns), the same basis as the Flipkart Historical report.",
+      ...adAlignWarnings,
       ...(staleDays > 0 && dataThrough ? [`⚠ Data availability: fk_orders only reaches ${fmtDot(dataThrough)}; the selected range runs to ${fmtDot(thisWeek.end)} and is kept as selected.`] : []),
     ],
   });

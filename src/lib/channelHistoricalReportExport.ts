@@ -70,7 +70,7 @@ async function loadFor(channel: HistoricalChannel, period: PeriodWindow): Promis
   if (channel === "meesho") {
     const { loadMeeshoSkuPeriodData } = await import("@/lib/meeshoSkuPeriodData");
     // ERP tables only (meesho_barm_ord), strictly the selected window.
-    return loadMeeshoSkuPeriodData({ periods: [period], erpOnly: true });
+    return loadMeeshoSkuPeriodData({ periods: [period], erpOnly: true, alignAdsToErp: true });
   }
   const { loadShopifySkuPeriodData } = await import("@/lib/shopifySkuPeriodData");
   return loadShopifySkuPeriodData({ periods: [period] });

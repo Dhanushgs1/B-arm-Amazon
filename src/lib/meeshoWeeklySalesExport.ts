@@ -42,7 +42,7 @@ export async function buildMeeshoWeeklySalesWorkbook(opts: {
 }) {
   const periods = weeklyPeriods(opts.thisWeek, opts.lastWeek);
   // ERP ONLY (user rule, 9 Dec 2026): meesho_barm_ord, never merged with the daily upload.
-  const data = await loadMeeshoSkuPeriodData({ periods, erpOnly: true });
+  const data = await loadMeeshoSkuPeriodData({ periods, erpOnly: true, alignAdsToErp: true });
   // Platform ad totals: every SKU with ad rows counts (also one with spend and no sale). Ad sales = ad
   // orders × the week's Meesho price (no rupee revenue in Meesho's ad export).
   const adTotals: Record<string, WeekAdTotals> = Object.fromEntries(periods.map((pd) => [pd.label, data.adSkus.reduce((a, sku) => {
