@@ -16,7 +16,7 @@ export const FC_APPROVED_SOURCES: Record<string, readonly string[]> = {
   flipkart: ["fk_orders"],
   meesho: ["meesho_barm_ord"],
   website: ["barm_shopify_orders_summary", "barm_online_orders"],
-  sellerflex: ["barm_sellerflex_shipments"],
+  sellerflex: ["amazon_seller_flex_return"], // returns-based, deduplicated by Shipment ID + mSKU (user decision 15 Dec 2026)
 };
 
 /** Sources reported by the database that are not on the approved list (empty = ERP-only). */

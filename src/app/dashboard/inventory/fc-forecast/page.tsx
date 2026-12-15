@@ -13,13 +13,13 @@ import { KPICard } from "@/components/KPICard";
 import { QueryErrorState } from "@/components/QueryErrorState";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import { FC_KEYS, fetchFcLines, fetchFcMap, fetchFcProductList, fetchFcProductNames, fetchFcSourceDates, saveSkuMappings } from "@/lib/fcForecastData";
+import { fetchSfReturnsInfo, SF_RETURNS_TABLE } from "@/lib/fcReturnsInfo";
+import { normalizeSku } from "@/lib/sellerFlexShipments";
 import { fcDefaultAsOf, fcFileName, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL } from "@/lib/fcForecastRules";
 import { CHANNEL_LABEL, NA, type FcEngineResult, type FcForecastRow, type FcMapRow, type FcUnmappedRow, type LookupMode } from "@/lib/fcEngine";
 import { runFcForecast, fcWindows } from "@/lib/fcForecastRun";
-import { normalizeSku } from "@/lib/sellerFlexShipments";
 import { buildFcWorkbook } from "@/lib/fcWorkbook";
-import { uploadSellerFlexCsv } from "@/lib/sellerFlexUpload";
-import { Loader2, Upload, Download, Search, CheckCircle2, AlertTriangle } from "lucide-react";
+import { Loader2, Download, Search, CheckCircle2, AlertTriangle } from "lucide-react";
 
 const int = (v: number | null | undefined) => new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Math.round(v ?? 0));
 const cellNum = (v: number | typeof NA) => (v === NA ? NA : int(v));
@@ -45,7 +45,6 @@ export default function FcForecastPage() {
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<[number, number] | null>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
 
   // The same windows and run as the weekly job and the download (src/lib/fcForecastRun.ts).
   const sources = useQuery({ queryKey: FC_KEYS.sources, queryFn: fetchFcSourceDates });
@@ -62,6 +61,8 @@ export default function FcForecastPage() {
   });
   const map = useQuery({ queryKey: FC_KEYS.map, queryFn: fetchFcMap });
   const productList = useQuery({ queryKey: FC_KEYS.productList, queryFn: fetchFcProductList });
+  // Seller Flex source freshness and the excluded count (records without a valid pick-up date).
+  const sfReturns = useQuery({ queryKey: ["fc_sf_returns_info"], queryFn: fetchSfReturnsInfo, staleTime: 10 * 60 * 1000 });
   const productNames = useQuery({ queryKey: FC_KEYS.products, queryFn: () => fetchFcProductNames(map.data ?? []), enabled: !!map.data, staleTime: 10 * 60 * 1000 });
 
   // Both lookups from the same data: "excel" is what the manual sheet does, "cleaned" is shown beside it.
@@ -121,22 +122,6 @@ export default function FcForecastPage() {
     XLSX.writeFile(buildFcWorkbook({ result, map: map.data, modeDiffs: runs.diffs, asOf }), fcFileName(asOf));
   };
 
-  const uploadSellerFlex = async (file: File | undefined) => {
-    if (!file) return;
-    setBusy(true);
-    setNote(null);
-    try {
-      const r = await uploadSellerFlexCsv(supabasePublic, file);
-      setNote({ ok: true, text: `Seller Flex: ${int(r.saved)} shipments saved (${dateLong(r.minDate)} – ${dateLong(r.maxDate)})${r.skipped ? `, ${r.skipped} rows skipped` : ""}.` });
-      await refreshAll();
-    } catch (e) {
-      setNote({ ok: false, text: e instanceof Error ? e.message : "Upload failed" });
-    } finally {
-      setBusy(false);
-      if (fileRef.current) fileRef.current.value = "";
-    }
-  };
-
   const sortBy = (key: SortKey) => setSort((s) => (s.key === key ? { key, desc: !s.desc } : { key, desc: key !== "product" }));
   const th = "px-2.5 py-2.5 text-right whitespace-nowrap cursor-pointer select-none hover:text-foreground";
   const td = "px-2.5 py-2 text-right tabular-nums";
@@ -175,15 +160,6 @@ export default function FcForecastPage() {
         <button onClick={download} disabled={!result} className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60">
           <Download className="h-3.5 w-3.5" /> Download xlsx
         </button>
-        <input ref={fileRef} id="sellerflex-file" type="file" accept=".csv" className="hidden" onChange={(e) => uploadSellerFlex(e.target.files?.[0])} />
-        <button
-          onClick={() => fileRef.current?.click()}
-          disabled={busy}
-          title='Amazon Seller Flex "VSNC-CUSTOMER_SHIPMENTS-ALL-<from>-<to>.csv"'
-          className="flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-background px-3.5 py-2 text-xs font-bold text-indigo-700 hover:bg-indigo-50 disabled:opacity-60 dark:border-indigo-700 dark:text-indigo-300 dark:hover:bg-indigo-950"
-        >
-          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />} Upload Seller Flex shipments CSV
-        </button>
         {note && (
           <span className={`flex items-center gap-1.5 text-xs font-semibold ${note.ok ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400"}`}>
             {note.ok ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}{note.text}
@@ -198,6 +174,12 @@ export default function FcForecastPage() {
             {FC_CHANNEL_LABEL[c]}: {dateLong(newestByChannel.get(c))}{stale.includes(c) ? " (before the as-of date)" : ""}
           </span>
         ))}
+      </div>
+
+      <div id="fc-sf-source" className="text-[11px] text-muted-foreground">
+        <span className="font-semibold">Seller Flex source:</span> {SF_RETURNS_TABLE} (Seller Flex returns, one record per Shipment ID + mSKU, largest Units, earliest pick-up date) — latest{" "}
+        {sfReturns.isError ? "couldn't be read" : sfReturns.data ? `${dateLong(sfReturns.data.latest)}; ${int(sfReturns.data.pairs)} records, ${int(sfReturns.data.excluded)} excluded (no valid pick-up date)` : "…"}.
+        {" "}Limitation: returns-only data, so Seller Flex units read far below actual Seller Flex sales.
       </div>
 
       {sourceNotice && (

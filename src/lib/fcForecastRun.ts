@@ -48,7 +48,7 @@ export function runFcForecast(input: { asOf: string; lines: FcLine[]; map: FcMap
 
 /** A run of this many days or more with no sales line in a marketplace channel means a missing upload. */
 export const FC_GAP_DAYS = 5;
-/** Seller Flex shipments are uploaded weekly (Thursdays); they may trail the as-of date by this many days. */
+/** Seller Flex (amazon_seller_flex_return) may trail the as-of date by this many days. */
 export const FC_SELLERFLEX_LAG_DAYS = 6;
 /** Channels sold every day; a gap in these is a missing upload, not a quiet day. */
 export const FC_DAILY_CHANNELS: readonly FcChannel[] = ["amazon", "flipkart", "meesho"];
@@ -92,7 +92,7 @@ export function validateFcData(input: { asOf: string; sources: FcSourceDate[]; l
 
   const known = new Set(sources.map((s) => s.channel));
   const newest = (c: string) => sources.filter((s) => s.channel === c && s.max_day).map((s) => s.max_day!).sort().at(-1) ?? null;
-  // Seller Flex comes from the shipments CSV uploaded by hand on Thursdays (data to about the Monday before), so it
+  // Seller Flex comes from amazon_seller_flex_return (Seller Flex RETURNS, deduplicated by Shipment ID + mSKU), so it
   // may trail the as-of date by up to FC_SELLERFLEX_LAG_DAYS; the gap is reported below. Every other channel syncs daily.
   const sfNewest = newest("sellerflex");
   const sfLimit = addDays(asOf, -FC_SELLERFLEX_LAG_DAYS);
@@ -104,13 +104,13 @@ export function validateFcData(input: { asOf: string; sources: FcSourceDate[]; l
   checks.push({
     name: `Every channel has data up to the as-of date (Seller Flex: within ${FC_SELLERFLEX_LAG_DAYS} days)`, ok: stale.length === 0, blocking: true,
     detail: stale.length
-      ? `Not up to date: ${stale.map((c) => `${label(c)} (data to ${newest(c) ?? "none"})`).join(", ")}${stale.includes("sellerflex") ? " — upload the Seller Flex shipments CSV" : ""}`
+      ? `Not up to date: ${stale.map((c) => `${label(c)} (data to ${newest(c) ?? "none"})`).join(", ")}${stale.includes("sellerflex") ? " — Seller Flex returns data is behind" : ""}`
       : `All channels reach ${asOf}${sfNewest && sfNewest < asOf ? `; Seller Flex reaches ${sfNewest}` : ""}`,
   });
   if (sfNewest && sfNewest < asOf && sfNewest >= sfLimit) {
     checks.push({
       name: "Seller Flex trails the as-of date", ok: false, blocking: false,
-      detail: `Seller Flex shipments reach ${sfNewest}; ${addDays(sfNewest, 1)} to ${asOf} are not in the last 30 days yet (next Thursday upload)`,
+      detail: `Seller Flex returns data reaches ${sfNewest}; ${addDays(sfNewest, 1)} to ${asOf} are not in the last 30 days yet`,
     });
   }
 
