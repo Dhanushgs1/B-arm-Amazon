@@ -209,8 +209,8 @@ test("export source: no Est. / Estimated / N/A string anywhere (cells, Notes, pa
   assert.ok(!/\bEst\.|Estimated|N\/A/.test(SRC), "banned word found in historicalAnalysisReportExport.ts");
 });
 
-test("export source: orders are read from the ERP table only", () => {
-  assert.match(SRC, /fetchMisAmazonOrders\([^\n]*\{ erpOnly: true \}\)/);
+test("export source: orders are read from the ERP table plus the daily upload fill (15 Dec 2026)", () => {
+  assert.doesNotMatch(SRC, /fetchMisAmazonOrders\([^\n]*erpOnly: true/);
 });
 
 test("export source: the old 'TACOS' sheet name is gone; ACOS & TACOS and the audit sheet are appended", () => {

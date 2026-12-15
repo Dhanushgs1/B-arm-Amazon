@@ -34,7 +34,7 @@ const CHANNEL_INFO: Record<HistoricalChannel, { name: string; hasAds: boolean; e
     hasAds: true,
     erpTable: "meesho_barm_ord",
     notes: [
-      "Sources (Supabase), ERP tables only (Weekly / Historical rule, 9 Dec 2026): meesho_barm_ord (Units, Orders, Total Sales, Price — the daily upload table barm_daily_ms_barm_orders is NOT merged in), meesho_barm_return_intransit / _ofd / _delivered (Returns), barm_daily_ms_barm_ads (Ad Spend, Orders by ad).",
+      "Sources (Supabase): meesho_barm_ord merged with the daily upload table barm_daily_ms_barm_orders, one row per Sub Order No (Units, Orders, Total Sales, Price), meesho_barm_return_intransit / _ofd / _delivered (Returns), barm_daily_ms_barm_ads (Ad Spend, Orders by ad).",
       "Units = units ordered by Order Date, every status except CANCELLED, each Sub Order No once at its latest status. Returns = all returns (customer + courier RTO) by Return Created Date.",
       "Total Sales = Σ Quantity × Supplier Listed Price (Incl. GST + Commission) over the window's non-cancelled order lines — real order values, gross (before returns). Net Sales = Total Sales − Returns × Price.",
       "Ad Spend = the Meesho ad export's Spend (without GST). Spend with GST = Spend × 1.18. CPC = Spend with GST ÷ Ad Orders (Spend with GST when there are no ad orders).",
@@ -69,8 +69,8 @@ type LoadedData = WeeklySkuPeriodData & { priceOf?: PriceOf; adSkus?: string[] }
 async function loadFor(channel: HistoricalChannel, period: PeriodWindow): Promise<LoadedData> {
   if (channel === "meesho") {
     const { loadMeeshoSkuPeriodData } = await import("@/lib/meeshoSkuPeriodData");
-    // ERP tables only (meesho_barm_ord), strictly the selected window.
-    return loadMeeshoSkuPeriodData({ periods: [period], erpOnly: true });
+    // meesho_barm_ord plus the daily Meesho order upload (user rule, 15 Dec 2026).
+    return loadMeeshoSkuPeriodData({ periods: [period] });
   }
   const { loadShopifySkuPeriodData } = await import("@/lib/shopifySkuPeriodData");
   return loadShopifySkuPeriodData({ periods: [period] });

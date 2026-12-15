@@ -7,8 +7,8 @@ import type { WeeklySkuPeriodData } from "@/lib/weeklySalesExport";
  *  website orders can be genuine, so its completeness is judged by its data end date and order numbers. */
 export async function loadChannelReportData(channel: SalesChannel, w: ReportWindows): Promise<WeeklySkuPeriodData & { orderDays?: string[] }> {
   const periods: PeriodWindow[] = [w.previous, w.current].map((p) => ({ label: p.label, start: p.start, end: p.end }));
-  // Weekly (user rule, 9 Dec 2026): the ERP order + return tables ONLY, never the daily uploads.
-  const erpOnly = w.period === "weekly";
+  // Weekly / Monthly (user rule, 15 Dec 2026): the ERP tables plus the daily uploads for days the ERP has not reached.
+  const erpOnly = false;
   switch (channel) {
     case "amazon": {
       const { loadAmazonSkuPeriodData } = await import("@/lib/amazonSkuPeriodData");
