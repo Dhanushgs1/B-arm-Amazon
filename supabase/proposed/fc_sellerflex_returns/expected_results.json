@@ -1,0 +1,124 @@
+{
+ "asOf": "2026-12-10",
+ "totalMinStockBefore": 17919,
+ "totalMinStockAfter": 17299,
+ "sellerFlexLast30After": 54,
+ "sellerFlexLast30Before": 124,
+ "changedProducts": [
+  {
+   "product": "Insemination kit (Pack of 5)",
+   "before": 1662,
+   "after": 1340
+  },
+  {
+   "product": "IR thermometer White",
+   "before": 612,
+   "after": 504
+  },
+  {
+   "product": "Insemination kit (Pack of 2)",
+   "before": 209,
+   "after": 171
+  },
+  {
+   "product": "Insemination Kit- Catheter type-15cm (Pack of 5)",
+   "before": 137,
+   "after": 113
+  },
+  {
+   "product": "Nascool nasal power suction irrigation system",
+   "before": 84,
+   "after": 63
+  },
+  {
+   "product": "Ovulation thermometer",
+   "before": 263,
+   "after": 243
+  },
+  {
+   "product": "Insemination Kit- Catheter type-12cm (Pack of 5)",
+   "before": 144,
+   "after": 131
+  },
+  {
+   "product": "Insemination Kit- Catheter type-15cm (Pack of 2)",
+   "before": 69,
+   "after": 60
+  },
+  {
+   "product": "Nylon 19mm Suture Thread",
+   "before": 92,
+   "after": 83
+  },
+  {
+   "product": "Polypropylene 19mm Suture Thread",
+   "before": 111,
+   "after": 102
+  },
+  {
+   "product": "Ovulation Strips (Pack of 5)",
+   "before": 153,
+   "after": 146
+  },
+  {
+   "product": "Silk 19mm Suture Thread",
+   "before": 57,
+   "after": 50
+  },
+  {
+   "product": "Insemination kit-17cm Supplier 2 (Pack of 2)",
+   "before": 11,
+   "after": 5
+  },
+  {
+   "product": "Lactospark Strips (Pack of 50)",
+   "before": 50,
+   "after": 44
+  },
+  {
+   "product": "Silk 2-0 19mm suture thread",
+   "before": 71,
+   "after": 65
+  },
+  {
+   "product": "Nylon 2-0 19mm suture thread",
+   "before": 93,
+   "after": 90
+  },
+  {
+   "product": "Ovulation strips (Pack of 20)",
+   "before": 17,
+   "after": 14
+  },
+  {
+   "product": "Insemination Kit- Catheter type-12cm (Pack of 2)",
+   "before": 17,
+   "after": 15
+  },
+  {
+   "product": "Ovulation cassette (Pack of 5)",
+   "before": 476,
+   "after": 474
+  },
+  {
+   "product": "Polyglycolic suture thread",
+   "before": 17,
+   "after": 15
+  },
+  {
+   "product": "Lactospark Lactatemeter25 strips",
+   "before": 42,
+   "after": 41
+  },
+  {
+   "product": "Ovulation strips (Pack of 10)",
+   "before": 75,
+   "after": 74
+  },
+  {
+   "product": "Sonmol Peak Flow meter (without BLE)",
+   "before": 27,
+   "after": 26
+  }
+ ]
+}
