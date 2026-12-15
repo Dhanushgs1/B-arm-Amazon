@@ -7,6 +7,25 @@
 
 export type FcSourceDate = { channel: string; source: string; max_day: string | null };
 
+/**
+ * FC Forecast is ERP-only (user rule, 15 Dec 2026): no daily-upload table may feed it. These are the only sources
+ * fc_source_dates() may report; anything else (barm_daily_*, barm_flipkart_order_report, ...) is a violation.
+ */
+export const FC_APPROVED_SOURCES: Record<string, readonly string[]> = {
+  amazon: ["amazon_orders"],
+  flipkart: ["fk_orders"],
+  meesho: ["meesho_barm_ord"],
+  website: ["barm_shopify_orders_summary", "barm_online_orders"],
+  sellerflex: ["barm_sellerflex_shipments"],
+};
+
+/** Sources reported by the database that are not on the approved list (empty = ERP-only). */
+export function fcSourceViolations(sources: readonly FcSourceDate[]): string[] {
+  return sources
+    .filter((s) => !(FC_APPROVED_SOURCES[s.channel] ?? []).includes(s.source))
+    .map((s) => `${s.channel}: ${s.source}`);
+}
+
 export const FC_CHANNELS = ["amazon", "flipkart", "meesho", "website", "sellerflex"] as const;
 export const FC_CHANNEL_LABEL: Record<string, string> = {
   amazon: "Amazon", flipkart: "Flipkart", meesho: "Meesho", website: "Website", sellerflex: "Seller Flex",

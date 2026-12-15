@@ -4,7 +4,7 @@
 
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import { normalizeSku } from "@/lib/sellerFlexShipments";
-import type { FcSourceDate } from "@/lib/fcForecastRules";
+import { fcSourceViolations, type FcSourceDate } from "@/lib/fcForecastRules";
 import type { FcChannel, FcLine, FcMapRow } from "@/lib/fcEngine";
 
 export const FC_KEYS = {
@@ -107,6 +107,7 @@ export const sortFcLines = (lines: FcLine[]) =>
  * the same rows of the same function, sorted the same way.
  */
 export async function fetchFcLines(from: string, to: string, onProgress?: (done: number, total: number) => void): Promise<FcLine[]> {
+  await assertErpOnly(); // never compute a forecast while the database still feeds it daily-upload data
   const months = monthChunks(from, to);
   let done = 0;
   const parts: (FcLine[] | null)[] = await Promise.all(months.map(async ([a, b]) => {
@@ -147,6 +148,12 @@ export async function fetchFcProductList(): Promise<string[]> {
   const p = await supabasePublic.from("fc_products").select("product").eq("active", true).order("product");
   if (p.error) throw new Error(p.error.message);
   return (p.data ?? []).map((r: { product: unknown }) => String(r.product));
+}
+
+/** Refuses to run unless fc_source_dates() reports ERP-approved sources only (see FC_APPROVED_SOURCES). */
+async function assertErpOnly(): Promise<void> {
+  const bad = fcSourceViolations(await fetchFcSourceDates());
+  if (bad.length) throw new Error(`FC Forecast must use ERP data only, but the database still reads: ${bad.join(", ")}. Apply the ERP-only FC migration.`);
 }
 
 export async function fetchFcSourceDates(): Promise<FcSourceDate[]> {
