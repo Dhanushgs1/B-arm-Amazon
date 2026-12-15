@@ -131,7 +131,7 @@ const AMAZON_CHANNEL: WeeklyChannel = {
   pulledAtNote: (dataPulledAt) =>
     `Data pulled at: ${dataPulledAt} (compare against the Historical Analysis Report's own "Data pulled at" — a per-SKU difference between the two files is expected, not a bug, when they were generated far enough apart to see different uploads).`,
   methodNotes: [
-    "Orders come from the ERP order table (amazon_orders); orders it is missing are added from the verified daily 'AM ord' upload and stop counting once the ERP feed has them. The selected range is never extended or changed.",
+    "Orders come from the ERP order table (amazon_orders) ONLY — never mixed with the daily 'AM ord' upload — strictly within the selected dates. The range is never extended or changed; when it runs past the ERP data a data-availability warning is shown above.",
     "Orders/returns are bucketed by IST calendar day (purchase_datetime / return_date shifted +5:30), matching the Historical Analysis Report's convention, not by the raw UTC date.",
     "All Returns = AM returns + FBA returns + SellerFlex returns, every distinct return (each SF return counted once — the MIS table stores repeat uploads), each order line capped at the units ordered on it — the same rule the Historical 7/30 report uses, so both count the same returns for the same dates. Customer Returns excludes courier RTO / undelivered parcels.",
     "Total Orders = Orders − All Returns, left UNCLAMPED — it can go negative for a SKU that had a return recorded this period with no matching order in it (the order belongs to an earlier period).",
@@ -152,9 +152,9 @@ export async function buildWeeklySalesWorkbookFromHistorical(opts: {
   lastWeek: { start: string; end: string };
 }) {
   const periods = weeklyPeriods(opts.thisWeek, opts.lastWeek);
-  // amazon_orders first, plus the daily "AM ord" upload for what the ERP feed is missing (user rule, 15 Dec 2026).
+  // ERP ONLY (user rule, 9 Dec 2026): amazon_orders + the ERP return tables, never the daily upload.
   const [data, adTotals] = await Promise.all([
-    loadAmazonSkuPeriodData({ periods }),
+    loadAmazonSkuPeriodData({ periods, erpOnly: true }),
     loadAmazonWeeklyAdTotals(periods),
   ]);
   return renderWeeklySalesWorkbook({ ...opts, periods, data, channel: AMAZON_CHANNEL, adTotals });

@@ -256,8 +256,9 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     fetchAllRowsByDateChunks("barm_amazon_sp_advertised_product", "report_date", win30.start, endDate),
     fetchAllRows("barm_amazon_sb_campaign", (q) => q.gte("report_date", win30.start).lte("report_date", endDate)),
     fetchAllRows("barm_amazon_sd_campaign", (q) => q.gte("report_date", win30.start).lte("report_date", endDate)),
-    // ERP feed first; orders it is missing come from the verified daily "AM ord" upload (user rule, 15 Dec 2026).
-    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", win30Ist.gte).lt("purchase_datetime", win30Ist.lt)),
+    // ERP feed ONLY (user rule, 9 Dec 2026): never filled from barm_daily_am_orders. When the window runs
+    // past the ERP data the Notes sheet carries a READ THIS FIRST warning instead (see ordersCoverageWarnings).
+    fetchMisAmazonOrders((q) => q.gte("purchase_datetime", win30Ist.gte).lt("purchase_datetime", win30Ist.lt), { erpOnly: true }),
     fetchMisAmazonReturns((q) => q.gte("return_request_date", win30.start).lte("return_request_date", endDate)),
     fetchMisFbaReturns((q) => q.gte("return_date", win30Ist.gte).lt("return_date", win30Ist.lt)),
     // No "id" column on this table (it's a plain campaign->SKU weight map,
@@ -2038,7 +2039,7 @@ export async function buildHistoricalAnalysisReportWorkbook(opts: BuildOpts) {
     ["A SKU that had orders or returns this window but was never advertised and carries no FBA stock still gets a row here (Row Labels blank campaign, falls back to its product name) — Orders/Returns are real, Spend+Tax and Advertised SKU Units are correctly 0. Previously such SKUs were left out of this sheet entirely (it only covered advertised/FBA-tracked SKUs), which is why a plain SKU export could show far fewer rows here than on the order-driven Weekly Sales Report."],
     ["Sponsored Brands / Display spend is only ever known per campaign (Amazon's own export has no SKU column). Each such campaign's spend is split across the SKUs assigned to it on the Upload Reports page, in proportion to the WEIGHT given to each. Weights are relative, so {2,1,1} and {50,25,25} split identically. Campaigns with no mapping at all are grouped under the '⚠ Unmapped SB/SD campaigns' row rather than being dropped, so their spend still appears in the totals."],
     ["Spend (ex-GST) = raw Ad Spend without GST (stored raw). Spend+Tax = Spend with Tax = ad spend x 1.18 (GST-inclusive, 10 Dec 2026), the figure every ACOS, TACOS, CPC and ROAS uses (a flat 18% GST for every product) — computed from each row's raw 'spend' field, summed per campaign x SKU, then multiplied once. Used by every ACOS, TACOS, CPC and ROAS. Not a formula in the Analysis report / ACOS & TACOS sheets (matches the original workbook), but is a live formula (Spend x rate) in the 'Orders, returns, adspend' sheet."],
-    ["Orders source (15 Dec 2026): the ERP Amazon orders table (amazon_orders); orders it is missing (days or single orders it has not received yet) are added from the verified daily 'AM ord' upload (barm_daily_am_orders) and stop counting the moment the ERP feed has them. The selected range is never changed."],
+    ["Orders source (9 Dec 2026): the ERP Amazon orders table (amazon_orders) ONLY — nothing is filled from the daily order upload (barm_daily_am_orders). When the selected range runs past the ERP data, a READ THIS FIRST line at the top says so; the range itself is never changed."],
     ["Orders = the SUM OF ORDER QUANTITY for the SKU (units ordered), NOT the number of order records — matching the seller's own pivot. CANCELLED orders are excluded: they were never sold, so counting them would inflate Orders and depress ACOS/TACOS."],
     [
       refreshedOrderStatuses.length

@@ -18,7 +18,7 @@ const MEESHO_CHANNEL: WeeklyChannel = {
   listingCheck: "listing status and search visibility",
   pulledAtNote: (dataPulledAt) => `Data pulled at: ${dataPulledAt}.`,
   methodNotes: [
-    "Sources (Supabase): meesho_barm_ord merged with the daily Meesho order upload (barm_daily_ms_barm_orders), one row per Sub Order No (Orders, Price) — strictly within the selected dates (the range is never extended or changed); meesho_barm_return_intransit / _ofd / _delivered (Returns); barm_daily_ms_barm_ads (ad spend, ad orders, clicks).",
+    "Sources (Supabase): meesho_barm_ord (Orders, Price) ONLY — the ERP order table, never mixed with the daily Meesho order upload — strictly within the selected dates (the range is never extended or changed; when it runs past the ERP data a data-availability warning is shown); meesho_barm_return_intransit / _ofd / _delivered (Returns); barm_daily_ms_barm_ads (ad spend, ad orders, clicks).",
     "Advertising (Sales & Ads Summary): Meesho's ad export has spend and 'Orders by ad' but no rupee revenue, so Ad Sales = ad orders × the week's Meesho price (the shared Meesho price rule, as the Daily Ad Spend and Historical reports use). Spend is without GST; with GST = × 1.18. ACOS = spend ÷ ad sales; TACOS = spend ÷ GROSS sales; CPC = spend with GST ÷ ad orders.",
     "Orders = units ordered, by Order Date, every status except CANCELLED. meesho_barm_ord holds repeat loads of the same file, so each Sub Order No is counted once, at its latest status.",
     "All Returns = every return in the three return tables (in transit, out for delivery, delivered), each Suborder Number once, by Return Created Date — customer returns AND courier RTO. Customer Returns = only the 'Customer Return' type (courier RTO excluded).",
@@ -41,8 +41,8 @@ export async function buildMeeshoWeeklySalesWorkbook(opts: {
   lastWeek: { start: string; end: string };
 }) {
   const periods = weeklyPeriods(opts.thisWeek, opts.lastWeek);
-  // meesho_barm_ord merged with the daily upload, one row per Sub Order No (user rule, 15 Dec 2026).
-  const data = await loadMeeshoSkuPeriodData({ periods });
+  // ERP ONLY (user rule, 9 Dec 2026): meesho_barm_ord, never merged with the daily upload.
+  const data = await loadMeeshoSkuPeriodData({ periods, erpOnly: true });
   // Platform ad totals: every SKU with ad rows counts (also one with spend and no sale). Ad sales = ad
   // orders × the week's Meesho price (no rupee revenue in Meesho's ad export).
   const adTotals: Record<string, WeekAdTotals> = Object.fromEntries(periods.map((pd) => [pd.label, data.adSkus.reduce((a, sku) => {

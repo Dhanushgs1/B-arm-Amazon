@@ -4,7 +4,6 @@ import { supabasePublic } from "@/lib/amazonReportUpload";
 import type { UploadReportType } from "@/lib/amazonReportUpload";
 import { parseFkReturnDate } from "@/lib/flipkartReturnRules";
 import { fillMissingMisDays, type AmOrderRow } from "@/lib/amazonWeeklyFillRules";
-import { fillMissingFkDays } from "@/lib/flipkartOrderRules";
 import { misPurchaseDateToUtcIso, istDateOf } from "@/lib/amazonOrderTimeRules";
 
 // Adapters for the 6 report tables the client moved from this app's own
@@ -497,37 +496,13 @@ export async function fetchMisSellerFlexReturns(apply: ApplyFn): Promise<ReturnT
   return applyMemoryFilter(rows.map(mapMisSfReturnRow), apply);
 }
 
-export async function fetchMisFkOrders(apply: ApplyFn, opts: { erpOnly?: boolean } = {}): Promise<ReturnType<typeof mapMisFkOrderRow>[]> {
+export async function fetchMisFkOrders(apply: ApplyFn): Promise<ReturnType<typeof mapMisFkOrderRow>[]> {
   // order_date is the same field name and timeline raw and mapped — still a
   // 1-day margin since callers may pass a bare date while the raw column
   // carries a full timestamp.
-  const rows = await fetchMisDateFiltered("fk_orders", "order_date", "order_date", 1, apply, mapMisFkOrderRow);
-  if (opts.erpOnly) return rows;
-  // User rule (15 Dec 2026): Weekly / Historical use the daily upload for what fk_orders has not reached.
-  // Per order line: a barm_daily_fk_orders line is added only when fk_orders has no line with its
-  // order_item_id, so fk_orders stays the source for every day it covers and the copy stops counting the
-  // moment fk_orders receives the line (fillMissingFkDays in flipkartOrderRules.ts).
-  const { start, end } = peekDateBound(apply, "order_date");
-  if (!start || !end) return rows;
-  const s = start.slice(0, 10), e = end.slice(0, 10);
-  const daily = await fetchAllRows("barm_daily_fk_orders", (q) => q.gte("report_date", s).lte("report_date", e), ["report_date", "id"]).catch(() => []);
-  if (!daily.length) return rows;
-  const tagOf = (v: unknown) => String(v ?? "").trim().replace(/^(OI|OD|SKU):\s*/i, "").trim();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const dailyById = new Map<string, any>((daily as any[]).map((d) => [tagOf(d.order_item_id), d]));
-  const fill = fillMissingFkDays(rows, daily as Record<string, unknown>[], s, e, (d) => {
-    const src = dailyById.get(d.order_item_id);
-    const raw = (src?.raw && typeof src.raw === "object" ? src.raw : {}) as Record<string, unknown>;
-    return {
-      ...mapMisFkOrderRow({
-        order_item_id: d.order_item_id, order_id: d.order_id, order_date: d.order_date, order_item_status: d.order_item_status,
-        sku: d.sku, fsn: src?.fsn, product_title: src?.product_name, quantity: d.quantity,
-        fulfilment_type: raw.fulfilment_type, fulfilment_source: raw.fulfilment_source,
-      }),
-      created_at: d.created_at,
-    } as unknown as (typeof rows)[number];
-  });
-  return fill.filledDays.length || fill.rows.length !== rows.length ? applyMemoryFilter(fill.rows, apply) : rows;
+  // fk_orders ONLY (user, 30 Nov 2026): the daily Flipkart upload (barm_daily_fk_orders) is not used to
+  // fill days fk_orders hasn't reached — those days are reported as missing data, never as zero sales.
+  return fetchMisDateFiltered("fk_orders", "order_date", "order_date", 1, apply, mapMisFkOrderRow);
 }
 
 export async function fetchMisFkReturns(apply: ApplyFn): Promise<ReturnType<typeof mapMisFkReturnRow>[]> {

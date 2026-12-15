@@ -188,11 +188,11 @@ function allCells(wb: any): string[] {
   return out;
 }
 
-test("Meesho workbook: ERP + daily upload loader, renamed sheet, audit last, unmapped-SKU spend included, no Est./N/A", async () => {
+test("Meesho workbook: ERP-only loader, renamed sheet, audit last, unmapped-SKU spend included, no Est./N/A", async () => {
   const calls: unknown[] = [];
   (globalThis as Record<string, unknown>).__fakeMeesho = { calls, build: (p: P) => fakeData(p, { stale: 12, withAds: true }) };
   const built = await chMod.buildChannelHistoricalReportWorkbook({ channel: "meesho", endDate: "2026-12-08" });
-  assert.ok(calls.length === 2 && calls.every((c) => !(c as { erpOnly?: boolean }).erpOnly));
+  assert.ok(calls.length === 2 && calls.every((c) => (c as { erpOnly?: boolean }).erpOnly === true));
   assert.deepEqual(built.wb.SheetNames, ["Analysis Report", ACOS_TACOS_SHEET_NAME, "Notes", AUDIT_SHEET_NAME]);
   const at = XLSX.utils.sheet_to_json(built.wb.Sheets[ACOS_TACOS_SHEET_NAME], { header: 1, defval: "" }) as unknown[][];
   const head = acosTacosHeader("Product ID");
@@ -209,7 +209,7 @@ test("Meesho workbook: ERP + daily upload loader, renamed sheet, audit last, unm
   assert.match(built.dataAvailabilityWarnings[0], /^⚠ Data availability/);
   const cells = allCells(built.wb);
   assert.ok(cells.some((c) => c.startsWith("⚠ Data availability")));
-  assert.ok(cells.some((c) => /meesho_barm_ord merged with the daily upload/.test(c)));
+  assert.ok(cells.some((c) => /meesho_barm_ord.*NOT merged/.test(c)));
   const bad = cells.filter((c) => FORBIDDEN.test(c));
   assert.deepEqual(bad, []);
   assert.doesNotMatch(JSON.stringify({ t30: built.totals30, t7: built.totals7, w: built.topWorstAcos, d: built.dataAvailabilityWarnings }), FORBIDDEN);
