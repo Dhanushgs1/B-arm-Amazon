@@ -8,8 +8,9 @@
 //   - Platform ads: ROAS 4+ (ACOS ≤ 25%) is doing well; under 2 (ACOS > 50%, the worst search-term
 //     bucket) needs attention. TACOS (ad spend incl. GST ÷ sales) over 15% needs attention.
 //   - Sales moving 10% or more against the previous period of the same length is called out.
-// Campaign spend is ad-console spend (no GST), the same as the ads reports; platform Ad Spend adds
-// 18% GST like the rest of the dashboard.
+// Campaign spend is ad-console spend (no GST). The Overall page keeps showing it that way (gst = false).
+// The emails (Daily Digest, High ACOS) pass gst = true: every ACOS, ROAS and verdict is then computed on
+// spend × 1.18, applied exactly once here from the raw ex-GST figure (final business rule, 15 Dec 2026).
 import type { ChannelAdRow } from "./highAcosChannels.ts";
 
 export const GST_MULTIPLIER = 1.18; // same as DEFAULT_GST_MULTIPLIER (masterProductSkuid.ts)
@@ -31,6 +32,8 @@ export interface CampaignStat {
   id: string;
   name: string;
   spend: number;
+  /** spend × 1.18 (always set; the figure the emails show). */
+  spendGst: number;
   sales: number | null;   // null: the platform's report has no sales per campaign (Google, Meta)
   orders: number | null;
   clicks: number | null;
@@ -39,18 +42,18 @@ export interface CampaignStat {
   verdict: CampaignVerdict;
 }
 
-export function judgeCampaign(spend: number, sales: number | null, minSpend: number): CampaignVerdict {
+export function judgeCampaign(spend: number, sales: number | null, minSpend: number, gst = false): CampaignVerdict {
   if (sales === null) return "spend-only";
   if (spend < minSpend) return "small";
   if (sales <= 0) return "losing";
-  const acos = (spend / sales) * 100;
+  const acos = ((spend * (gst ? GST_MULTIPLIER : 1)) / sales) * 100;
   if (acos <= GOOD_ACOS) return "best";
   if (acos > BAD_ACOS) return "losing";
   return "ok";
 }
 
 /** Uploaded marketplace ad rows (Amazon / Flipkart / Meesho) summed per campaign over start..end. */
-export function campaignStatsFromRows(rows: ChannelAdRow[], start: string, end: string, minSpend: number): CampaignStat[] {
+export function campaignStatsFromRows(rows: ChannelAdRow[], start: string, end: string, minSpend: number, gst = false): CampaignStat[] {
   const m = new Map<string, { id: string; name: string; spend: number; sales: number; orders: number }>();
   for (const r of rows) {
     if (r.date < start || r.date > end) continue;
@@ -64,10 +67,11 @@ export function campaignStatsFromRows(rows: ChannelAdRow[], start: string, end: 
     .filter((c) => c.spend > 0 || c.sales > 0)
     .map((c) => ({
       ...c,
+      spendGst: c.spend * GST_MULTIPLIER,
       clicks: null,
-      roas: c.spend > 0 ? c.sales / c.spend : null,
-      acos: c.sales > 0 ? (c.spend / c.sales) * 100 : null,
-      verdict: judgeCampaign(c.spend, c.sales, minSpend),
+      roas: c.spend > 0 ? c.sales / (c.spend * (gst ? GST_MULTIPLIER : 1)) : null,
+      acos: c.sales > 0 ? ((c.spend * (gst ? GST_MULTIPLIER : 1)) / c.sales) * 100 : null,
+      verdict: judgeCampaign(c.spend, c.sales, minSpend, gst),
     }))
     .sort((a, b) => b.spend - a.spend);
 }
@@ -77,7 +81,7 @@ export function campaignStatsFromSpend(campaigns: { name: string; spend: number;
   return campaigns
     .filter((c) => c.spend > 0)
     .map((c) => ({
-      id: c.name, name: c.name, spend: c.spend, sales: null, orders: null,
+      id: c.name, name: c.name, spend: c.spend, spendGst: c.spend * GST_MULTIPLIER, sales: null, orders: null,
       clicks: c.clicks > 0 ? c.clicks : null, roas: null, acos: null, verdict: "spend-only" as const,
     }))
     .sort((a, b) => b.spend - a.spend);
@@ -114,8 +118,8 @@ export interface PlatformSnapshot {
 export const growthPct = (now: number | null, before: number | null): number | null =>
   now === null || before === null || before <= 0 ? null : ((now - before) / before) * 100;
 
-export function platformMetrics(p: PlatformSnapshot) {
-  const roas = p.adSpend && p.adSpend > 0 && p.adSales !== null ? p.adSales / p.adSpend : null;
+export function platformMetrics(p: PlatformSnapshot, gst = false) {
+  const roas = p.adSpend && p.adSpend > 0 && p.adSales !== null ? p.adSales / (p.adSpend * (gst ? GST_MULTIPLIER : 1)) : null;
   const tacos = !p.attributed && p.adSpend !== null && p.sales && p.sales > 0 ? ((p.adSpend * GST_MULTIPLIER) / p.sales) * 100 : null;
   return { salesGrowth: growthPct(p.sales, p.salesPrev), spendGrowth: growthPct(p.adSpend, p.adSpendPrev), roas, tacos };
 }
@@ -127,15 +131,15 @@ const rupees = (v: number) => `₹${new Intl.NumberFormat("en-IN", { maximumFrac
 const dot = (iso: string) => iso.split("-").reverse().join(".");
 const one = (v: number) => (Math.round(v * 10) / 10).toFixed(1);
 
-export function platformInsights(p: PlatformSnapshot): Insight[] {
+export function platformInsights(p: PlatformSnapshot, gst = false): Insight[] {
   const out: Insight[] = [];
-  const { salesGrowth: g, spendGrowth: sg, roas, tacos } = platformMetrics(p);
+  const { salesGrowth: g, spendGrowth: sg, roas, tacos } = platformMetrics(p, gst);
   const add = (tone: Insight["tone"], text: string) => out.push({ platform: p.label, tone, text });
 
   if (p.dataThrough && p.dataThrough < p.rangeEnd) add("watch", `Data only goes up to ${dot(p.dataThrough)} — upload the latest file; the last days read as zero.`);
   if (g !== null && g >= SALES_MOVE) add("good", `Sales up ${one(g)}% (${rupees(p.sales!)} vs ${rupees(p.salesPrev!)}).`);
   if (g !== null && g <= -SALES_MOVE) add("watch", `Sales down ${one(-g)}% (${rupees(p.sales!)} vs ${rupees(p.salesPrev!)}).`);
-  if (p.adSpend !== null && p.adSpend > 0 && p.adSales === 0) add("watch", `Spent ${rupees(p.adSpend)} on ads with no sales credited to them.`);
+  if (p.adSpend !== null && p.adSpend > 0 && p.adSales === 0) add("watch", gst ? `Spent ${rupees(p.adSpend * GST_MULTIPLIER)} (incl. 18% GST) on ads with no sales credited to them.` : `Spent ${rupees(p.adSpend)} on ads with no sales credited to them.`);
   else if (roas !== null && roas >= GOOD_ROAS) add("good", `Ads bring ₹${one(roas)} of sales for every ₹1 spent (ROAS ${one(roas)}x).`);
   else if (roas !== null && roas < BAD_ROAS) add("watch", `Ads return only ${one(roas)}x what they cost — check the losing campaigns.`);
   if (tacos !== null && tacos > MAX_TACOS) add("watch", `Ad spend is ${one(tacos)}% of sales (TACOS above ${MAX_TACOS}%).`);

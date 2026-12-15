@@ -988,7 +988,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
     const multi = Array.isArray(data.channels);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const rowHtml = (c: any) => `<tr>
-        <td style="padding:6px 6px;border:1px solid #e5e7eb;font-size:11px;color:#111;font-weight:700;">${clip(c.name)}<br><span style="color:#6b7280;font-weight:600;">${money(c.spend)} spend &#183; ${c.orders} orders</span></td>
+        <td style="padding:6px 6px;border:1px solid #e5e7eb;font-size:11px;color:#111;font-weight:700;">${clip(c.name)}<br><span style="color:#6b7280;font-weight:600;">${money(c.spendWithTax)} spend incl. 18% GST &#183; ${c.orders} orders</span></td>
         ${(c.days || []).map(acosCell).join("")}
         <td style="${cellStyle}font-weight:800;color:#111;">${c.acos == null ? "No sale" : Math.round(c.acos) + "%"}</td>
         <td style="${cellStyle}">${TREND[c.trend] || ""}<br><span style="color:#6b7280;">${c.daysAbove}/${dates.length} days</span></td>
@@ -1017,7 +1017,6 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
     const range = dates.length ? `${dayLabel(dates[0])} – ${dayLabel(dates[dates.length - 1])}` : "";
     const lastLabel = dates.length ? dayLabel(dates[dates.length - 1]) : "";
     const total = channels.reduce((a, c) => a + (c.campaigns || []).length, 0);
-    const acosPct = (spend: number, sales: number) => (sales > 0 ? `${Math.round((spend / sales) * 100)}%` : "–");
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const section = (ch: any, i: number) => {
@@ -1033,7 +1032,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
           <h2 style="margin:0;color:#111;font-size:${multi ? 17 : 20}px;font-weight:800;">&#128200; ${list.length ? `${list.length} campaign${list.length === 1 ? "" : "s"} above ${t}% ACOS` : `No campaign above ${t}% ACOS`}</h2>
           <p style="margin:4px 0 0;color:#6b7280;font-size:12px;font-weight:600;">
             ${data.accountName || "B-ARM"}${multi ? ` &#183; ${ch.label}` : ""} &nbsp;&#183;&nbsp; ${range}
-            ${list.length ? `&nbsp;&#183;&nbsp; <strong style="color:#b91c1c;">${money(ch.flaggedSpend)}</strong> of ${money(ch.totalSpend)} ad spend &nbsp;&#183;&nbsp; ${worse} getting worse` : ""}
+            ${list.length ? `&nbsp;&#183;&nbsp; <strong style="color:#b91c1c;">${money(ch.flaggedSpendWithTax)}</strong> of ${money(ch.totalSpendWithTax)} ad spend incl. 18% GST &nbsp;&#183;&nbsp; ${worse} getting worse` : ""}
           </p>
         </td></tr>
         ${list.length ? `<tr><td style="overflow-x:auto;">
@@ -1057,7 +1056,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
             ${channels.map((c) => `<td style="padding:10px;border:1px solid #e5e7eb;border-radius:10px;vertical-align:top;width:${Math.floor(100 / channels.length)}%;">
               <p style="margin:0;font-size:11px;font-weight:800;color:${c.color};text-transform:uppercase;">${c.label}</p>
               <p style="margin:4px 0 0;font-size:20px;font-weight:800;color:#111;">${(c.campaigns || []).length}</p>
-              <p style="margin:2px 0 0;font-size:11px;color:#6b7280;font-weight:600;">above ${t}%<br>${money(c.flaggedSpend)} of ${money(c.totalSpend)} spend<br>overall ACOS ${acosPct(Number(c.totalSpend) || 0, Number(c.totalSales) || 0)}${c.tacos !== undefined ? `<br>TACOS ${c.tacos == null ? "–" : `${Math.round(Number(c.tacos) * 100)}%`}${c.orderSales != null ? ` of ${money(Number(c.orderSales) || 0)} total sales` : ""}` : ""}</p>
+              <p style="margin:2px 0 0;font-size:11px;color:#6b7280;font-weight:600;">above ${t}%<br>${money(c.flaggedSpendWithTax)} of ${money(c.totalSpendWithTax)} spend (incl. 18% GST)<br>overall ACOS ${c.overallAcos == null ? "–" : `${Math.round(Number(c.overallAcos))}%`}${c.overallRoas == null ? "" : ` &#183; ROAS ${(Math.round(Number(c.overallRoas) * 10) / 10).toFixed(1)}x`}${c.tacos !== undefined ? `<br>TACOS ${c.tacos == null ? "–" : `${Math.round(Number(c.tacos) * 100)}%`}${c.orderSales != null ? ` of ${money(Number(c.orderSales) || 0)} total sales` : ""}` : ""}</p>
             </td>`).join("")}
           </tr></table>
         </td></tr>` : "";
@@ -1071,8 +1070,8 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
         </td></tr>
         <tr><td style="padding-top:16px;">
           <p style="margin:0;color:#9ca3af;font-size:11px;line-height:1.6;">
-            Campaigns whose ${dates.length}-day ACOS (spend &#247; ad sales) is above ${t}%, or that spent with no sales, and spent at least the channel's minimum in the period${multi ? ` (${channels.map((c) => `${c.label} ${money(c.minSpend || 0)}`).join(", ")})` : ` (${money(data.minSpend || 0)})`}. Highest 7-day ACOS first.
-            Each day's cell is that day's ACOS: green at or under ${t}%, amber above, red above ${t * 2}%, "No sale" when it spent with no sales, "–" when it did not spend.${multi ? " TACOS (channel cards) = the channel's ad spend (without tax) &#247; its total sales over these days, every order, from the uploaded order reports." : ""}
+            Campaigns whose ${dates.length}-day ACOS (ad spend including 18% GST &#247; ad sales) is above ${t}%, or that spent with no sales, and spent at least the channel's minimum in the period${multi ? ` (${channels.map((c) => `${c.label} ${money(c.minSpend || 0)}`).join(", ")})` : ` (${money(data.minSpend || 0)})`}. Highest 7-day ACOS first.
+            Each day's cell is that day's ACOS: green at or under ${t}%, amber above, red above ${t * 2}%, "No sale" when it spent with no sales, "–" when it did not spend.${multi ? " All spend, ACOS, ROAS and TACOS are on ad spend including 18% GST (raw spend &#215; 1.18, applied once). TACOS (channel cards) = the channel's ad spend incl. GST &#247; its total sales over these days, every order, from the uploaded order reports." : ""}
             Trend compares the last 3 days with the 4 before them. "x/${dates.length} days" counts the days above ${t}%.
             ${multi ? `Source: the uploaded "Last 7 days" ads reports &#8212; Amazon Sponsored Products (7-day attributed sales), Flipkart ads (revenue), Meesho B-ARM ads (orders &#215; average selling price).` : "Source: SellerMate campaign performance (all statuses); the most recent day can still be filling in."}
           </p>
@@ -1102,10 +1101,11 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
         <td style="${cell}text-align:left;font-weight:800;color:${COLORS[r.key] || "#111"};">${r.label}${r.late && r.day ? `<br><span style="color:#b45309;font-size:10px;font-weight:700;">data of ${dayLabel(r.day)}</span>` : ""}${!r.day ? `<br><span style="color:#b45309;font-size:10px;font-weight:700;">no recent data</span>` : ""}</td>
         <td style="${cell}font-weight:700;">${val(r.sales, money)}${growth(r.salesGrowth)}</td>
         <td style="${cell}">${val(r.orders, count)}</td>
-        <td style="${cell}">${val(r.adSpend, money)}</td>
+        <td style="${cell}">${val(r.adSpendGst, money)}</td>
         <td style="${cell}">${val(r.adSales, money)}</td>
         <td style="${cell}">${val(r.roas, (x) => one(x) + "x")}</td>
         <td style="${cell}">${val(r.acos, (x) => one(x) + "%")}</td>
+        <td style="${cell}">${val(r.tacos, (x) => one(x) + "%")}</td>
       </tr>`;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const note = (i: any, color: string) => `<p style="margin:0 0 6px;font-size:12px;line-height:1.5;color:#111;"><strong style="color:${color};">${i.platform}:</strong> ${i.text}</p>`;
@@ -1116,13 +1116,13 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const campRows = (list: any[], spendOnly: boolean) => list.map((c) => `<tr>
         <td style="${sub}text-align:left;white-space:normal;font-weight:700;">${c.name}</td>
-        <td style="${sub}">${money(c.spend)}</td>
+        <td style="${sub}">${money(c.spendGst)}</td>
         ${spendOnly ? `<td style="${sub}">${val(c.clicks, count)}</td>` : `<td style="${sub}">${money(c.sales || 0)}</td><td style="${sub}">${val(c.acos, (x) => one(x) + "%")}</td>`}
       </tr>`).join("");
     const campTable = (title: string, color: string, list: unknown[], spendOnly: boolean) => (list.length ? `
         <p style="margin:8px 0 4px;font-size:11px;font-weight:800;color:${color};">${title}</p>
         <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-          <tr><th style="${subHead}text-align:left;">Campaign</th><th style="${subHead}">Spend</th>${spendOnly ? `<th style="${subHead}">Clicks</th>` : `<th style="${subHead}">Ad sales</th><th style="${subHead}">ACOS</th>`}</tr>
+          <tr><th style="${subHead}text-align:left;">Campaign</th><th style="${subHead}">Spend incl. 18% GST</th>${spendOnly ? `<th style="${subHead}">Clicks</th>` : `<th style="${subHead}">Ad sales</th><th style="${subHead}">ACOS (incl. GST)</th>`}</tr>
           ${campRows(list as unknown[], spendOnly)}
         </table>` : "");
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1151,14 +1151,14 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
             </td>
             <td style="width:8px;"></td>
             <td style="padding:12px;border:1px solid #e5e7eb;border-radius:10px;width:33%;vertical-align:top;">
-              <p style="margin:0;color:#6b7280;font-size:10px;font-weight:800;text-transform:uppercase;">Ad spend</p>
-              <p style="margin:4px 0 0;color:#111;font-size:18px;font-weight:800;">${money(t.adSpend)}</p>
-              <p style="margin:2px 0 0;color:#6b7280;font-size:11px;">${money(t.adSpendGst)} incl. 18% GST</p>
+              <p style="margin:0;color:#6b7280;font-size:10px;font-weight:800;text-transform:uppercase;">Ad spend (incl. 18% GST)</p>
+              <p style="margin:4px 0 0;color:#111;font-size:18px;font-weight:800;">${money(t.adSpendGst)}</p>
+              <p style="margin:2px 0 0;color:#6b7280;font-size:11px;">${money(t.adSpend)} before GST</p>
             </td>
             <td style="width:8px;"></td>
             <td style="padding:12px;border:1px solid #e5e7eb;border-radius:10px;width:33%;vertical-align:top;">
-              <p style="margin:0;color:#6b7280;font-size:10px;font-weight:800;text-transform:uppercase;">ROAS &nbsp;/&nbsp; TACOS</p>
-              <p style="margin:4px 0 0;color:#111;font-size:18px;font-weight:800;">${val(t.roas, (x) => one(x) + "x")} &nbsp;/&nbsp; ${val(t.tacos, (x) => one(x) + "%")}</p>
+              <p style="margin:0;color:#6b7280;font-size:10px;font-weight:800;text-transform:uppercase;">ROAS &nbsp;/&nbsp; ACOS &nbsp;/&nbsp; TACOS (on spend incl. GST)</p>
+              <p style="margin:4px 0 0;color:#111;font-size:18px;font-weight:800;">${val(t.roas, (x) => one(x) + "x")} &nbsp;/&nbsp; ${val(t.acos, (x) => one(x) + "%")} &nbsp;/&nbsp; ${val(t.tacos, (x) => one(x) + "%")}</p>
               <p style="margin:2px 0 0;color:#6b7280;font-size:11px;">${money(t.adSales)} ad sales</p>
             </td>
           </tr></table>
@@ -1167,17 +1167,18 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
           <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
             <tr>
               <th style="${head}text-align:left;">Channel</th><th style="${head}">Sales</th><th style="${head}">Orders</th>
-              <th style="${head}">Ad spend</th><th style="${head}">Ad sales</th><th style="${head}">ROAS</th><th style="${head}">ACOS</th>
+              <th style="${head}">Ad spend incl. 18% GST</th><th style="${head}">Ad sales</th><th style="${head}">ROAS</th><th style="${head}">ACOS</th><th style="${head}">TACOS</th>
             </tr>
             ${rows.map(rowHtml).join("")}
             <tr style="background:#f9fafb;">
               <td style="${cell}text-align:left;font-weight:800;">Total</td>
               <td style="${cell}font-weight:800;">${money(t.sales)}</td>
               <td style="${cell}font-weight:800;">${count(t.orders)}</td>
-              <td style="${cell}font-weight:800;">${money(t.adSpend)}</td>
+              <td style="${cell}font-weight:800;">${money(t.adSpendGst)}</td>
               <td style="${cell}font-weight:800;">${money(t.adSales)}</td>
               <td style="${cell}font-weight:800;">${val(t.roas, (x) => one(x) + "x")}</td>
-              <td style="${cell}font-weight:800;">${t.adSales > 0 ? one((t.adSpend / t.adSales) * 100) + "%" : dash}</td>
+              <td style="${cell}font-weight:800;">${val(t.acos, (x) => one(x) + "%")}</td>
+              <td style="${cell}font-weight:800;">${val(t.tacos, (x) => one(x) + "%")}</td>
             </tr>
           </table>
           ${lateNotes.map((n) => `<p style="margin:6px 0 0;color:#b45309;font-size:11px;font-weight:700;">&#9888;&#65039; ${n}</p>`).join("")}
@@ -1199,7 +1200,7 @@ export function buildHtml(type: string, data: Record<string, any>, toEmail: stri
         <tr><td style="padding-top:16px;">
           <p style="margin:0;color:#9ca3af;font-size:11px;line-height:1.6;">
             Sales: Amazon, Flipkart and Meesho gross sales from the uploaded order reports; Shopify is the order total of non-cancelled website orders. Google Ads and Meta Ads sales are the Shopify orders that came from those ads, so they are already inside Shopify and not added again.
-            Ad spend is as each ad console shows it (no GST); ad sales are what each ads report credits to its ads. TACOS = ad spend incl. GST &#247; total sales.
+            All ad spend is shown including 18% GST (the ad console figure &#215; 1.18, applied once). ACOS = ad spend incl. GST &#247; ad sales; ROAS = ad sales &#247; ad spend incl. GST; TACOS = ad spend incl. GST &#247; the channel's total sales (Shopify: its Google + Meta spend). Ad sales are what each ads report credits to its ads.
             Best campaigns: ACOS 13% or lower. Losing: ACOS above 40%, or spend with no sales. Campaigns under &#8377;200 spend in the day (Meesho &#8377;50) are not judged.
             Sent once the day's Last 7 days workbook, Google Ads and Meta ads uploads are all in.
           </p>

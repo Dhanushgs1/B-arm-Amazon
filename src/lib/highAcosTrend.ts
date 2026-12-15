@@ -29,7 +29,10 @@ export interface DayCampaignRow {
 
 export interface AcosDay {
   date: string;
+  /** Raw ad spend (before GST). */
   spend: number;
+  /** spend × 1.18, applied once (spendWithTax). */
+  spendWithTax: number;
   sales: number;
   /** null = no spend that day (nothing to measure); Infinity is never used — see noSales. */
   acos: number | null;
@@ -41,7 +44,10 @@ export interface AcosTrendRow {
   campaignId: string;
   name: string;
   days: AcosDay[];
+  /** Raw 7-day spend (before GST). */
   spend: number;
+  /** 7-day spend × 1.18 — what the email and CSV show as spend. */
+  spendWithTax: number;
   sales: number;
   orders: number;
   /** 7-day ACOS in %, null when there were no sales at all (spend with no sales). */
@@ -93,7 +99,7 @@ export function buildAcosTrend(
   for (const [campaignId, c] of byId) {
     const days: AcosDay[] = perDay.map(({ date }) => {
       const d = c.days.get(date) || { spend: 0, sales: 0, orders: 0 };
-      return { date, spend: d.spend, sales: d.sales, acos: d.spend > 0 ? acosOf(d.spend, d.sales) : null, noSales: d.spend > 0 && d.sales <= 0 };
+      return { date, spend: d.spend, spendWithTax: spendWithTax(d.spend), sales: d.sales, acos: d.spend > 0 ? acosOf(d.spend, d.sales) : null, noSales: d.spend > 0 && d.sales <= 0 };
     });
     const spend = days.reduce((a, d) => a + d.spend, 0);
     const sales = days.reduce((a, d) => a + d.sales, 0);
@@ -102,7 +108,7 @@ export function buildAcosTrend(
     const acos = acosOf(spend, sales);
     if (acos !== null && acos <= threshold) continue;
     out.push({
-      campaignId, name: c.name, days, spend, sales, orders, acos,
+      campaignId, name: c.name, days, spend, spendWithTax: spendWithTax(spend), sales, orders, acos,
       daysAbove: days.filter((d) => d.noSales || (d.acos !== null && d.acos > threshold)).length,
       trend: trendOf(days, threshold),
     });
@@ -127,8 +133,8 @@ export function acosTrendCsv(rows: AcosTrendRow[], dates: string[]): string {
   const q = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const cell = (d: AcosDay) => (d.noSales ? "No sales" : d.acos === null ? "" : d.acos.toFixed(1));
   const lines = [
-    ["Campaign", ...dates.map((d) => `ACOS % ${d}`), "7-day ACOS %", "7-day spend", "7-day sales", "Orders", "Days above limit", "Trend"].map(q).join(","),
-    ...rows.map((r) => [r.name, ...r.days.map(cell), r.acos === null ? "No sales" : r.acos.toFixed(1), r.spend.toFixed(2), r.sales.toFixed(2), r.orders, r.daysAbove, r.trend].map(q).join(",")),
+    ["Campaign", ...dates.map((d) => `ACOS % ${d} (incl. 18% GST)`), "7-day ACOS % (incl. 18% GST)", "7-day spend incl. 18% GST", "7-day spend before GST", "7-day sales", "7-day ROAS (sales ÷ spend incl. GST)", "Orders", "Days above limit", "Trend"].map(q).join(","),
+    ...rows.map((r) => [r.name, ...r.days.map(cell), r.acos === null ? "No sales" : r.acos.toFixed(1), r.spendWithTax.toFixed(2), r.spend.toFixed(2), r.sales.toFixed(2), r.spendWithTax > 0 ? (r.sales / r.spendWithTax).toFixed(2) : "", r.orders, r.daysAbove, r.trend].map(q).join(",")),
   ];
   return "﻿" + lines.join("\r\n");
 }

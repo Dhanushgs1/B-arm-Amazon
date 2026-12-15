@@ -58,7 +58,7 @@ test("one row per channel, in order, each for its own day", () => {
   assert.deepEqual([fk.day, fk.late, fk.sales], ["2026-11-10", true, 30000]);
   assert.deepEqual([ms.day, ms.late, ms.sales, ms.orders, ms.adSpend], [D, false, 0, 0, 0]); // no data at all: marked 0
   assert.deepEqual([shop.sales, shop.adSpend, shop.salesGrowth], [20000, null, 100]); // its ads are the Google / Meta rows
-  assert.deepEqual([google.sales, google.orders, google.adSpend, google.adSales, google.roas, google.acos], [null, 4, 2000, 8000, 4, 25]);
+  assert.deepEqual([google.sales, google.orders, google.adSpend, google.adSales, google.roas, google.acos], [null, 4, 2000, 8000, 8000 / (2000 * 1.18), (2000 * 1.18 / 8000) * 100]); // ROAS / ACOS on spend incl. 18% GST
   assert.deepEqual([meta.adSales, meta.roas, meta.acos], [0, 0, null]);
 });
 

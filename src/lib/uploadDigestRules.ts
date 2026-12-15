@@ -71,11 +71,17 @@ export interface DigestRow {
   sales: number | null;
   salesGrowth: number | null;
   orders: number | null;
-  /** Ad spend as the ad console shows it (no GST). Null = no ads of its own (Shopify). */
+  /** Raw ad spend as the ad console shows it (no GST), kept for reference. Null = no ads of its own (Shopify). */
   adSpend: number | null;
+  /** adSpend × 1.18 — what the email shows. ROAS, ACOS and TACOS below are all on this figure. */
+  adSpendGst: number | null;
   adSales: number | null;
+  /** adSales ÷ adSpendGst */
   roas: number | null;
+  /** adSpendGst ÷ adSales × 100 */
   acos: number | null;
+  /** adSpendGst ÷ own sales × 100 (marketplaces; Shopify = its Google + Meta spend). Null where sales are not the channel's own. */
+  tacos: number | null;
 }
 
 export interface DigestCampaigns {
@@ -94,7 +100,7 @@ export interface DigestData {
   rows: DigestRow[];
   total: {
     sales: number; salesGrowth: number | null; orders: number;
-    adSpend: number; adSpendGst: number; adSales: number; roas: number | null; tacos: number | null;
+    adSpend: number; adSpendGst: number; adSales: number; roas: number | null; acos: number | null; tacos: number | null;
   };
   good: Insight[];
   watch: Insight[];
@@ -121,7 +127,7 @@ export function buildDigest(input: DigestInput): DigestData {
   for (const m of input.markets) {
     if (!m.day || !m.summary) {
       // No data at all for this channel: marked 0 and the mail still goes out (user, 2026-11-13).
-      rows.push({ key: m.key, label: m.label, day, late: false, sales: 0, salesGrowth: null, orders: 0, adSpend: 0, adSales: 0, roas: null, acos: null });
+      rows.push({ key: m.key, label: m.label, day, late: false, sales: 0, salesGrowth: null, orders: 0, adSpend: 0, adSpendGst: 0, adSales: 0, roas: null, acos: null, tacos: null });
       lateNotes.push(`${m.label}: data for ${dot(day)} is not available — marked as 0.`);
       continue;
     }
@@ -141,9 +147,11 @@ export function buildDigest(input: DigestInput): DigestData {
     rows.push({
       key: m.key, label: m.label, day: m.day, late,
       sales: snap.sales, salesGrowth: growthPct(snap.sales, snap.salesPrev), orders: snap.orders,
-      adSpend: a.spend, adSales: a.sales, roas: ratio(a.sales, a.spend), acos: pctOf(a.spend, a.sales),
+      adSpend: a.spend, adSpendGst: a.spend * GST_MULTIPLIER, adSales: a.sales,
+      roas: ratio(a.sales, a.spend * GST_MULTIPLIER), acos: pctOf(a.spend * GST_MULTIPLIER, a.sales),
+      tacos: (snap.sales ?? 0) > 0 ? ((a.spend * GST_MULTIPLIER) / (snap.sales ?? 0)) * 100 : null,
     });
-    const stats = campaignStatsFromRows(m.ads, m.day, m.day, CAMPAIGN_MIN_SPEND[m.key]);
+    const stats = campaignStatsFromRows(m.ads, m.day, m.day, CAMPAIGN_MIN_SPEND[m.key], true);
     const { best, losing } = campaignHighlights(stats);
     campaigns.push({ key: m.key, label: m.label, day: m.day, spendOnly: false, best, losing, top: [] });
   }
@@ -159,7 +167,8 @@ export function buildDigest(input: DigestInput): DigestData {
   rows.push({
     key: "shopify", label: "Shopify (website)", day, late: false,
     sales: shop.current.sales ?? 0, salesGrowth: growthPct(shop.current.sales ?? 0, shop.previous.sales ?? 0), orders: shop.current.orders,
-    adSpend: null, adSales: null, roas: null, acos: null,
+    adSpend: null, adSpendGst: null, adSales: null, roas: null, acos: null,
+    tacos: (shop.current.sales ?? 0) > 0 ? ((paidSpend * GST_MULTIPLIER) / (shop.current.sales ?? 0)) * 100 : null,
   });
   for (const p of input.paid) {
     snaps.push({
@@ -170,8 +179,8 @@ export function buildDigest(input: DigestInput): DigestData {
     rows.push({
       key: p.key, label: p.label, day, late: false,
       sales: null, salesGrowth: null, orders: p.detail.netOrders,
-      adSpend: p.now.spend, adSales: p.detail.coveredSales,
-      roas: ratio(p.detail.coveredSales, p.now.spend), acos: pctOf(p.now.spend, p.detail.coveredSales),
+      adSpend: p.now.spend, adSpendGst: p.now.spend * GST_MULTIPLIER, adSales: p.detail.coveredSales,
+      roas: ratio(p.detail.coveredSales, p.now.spend * GST_MULTIPLIER), acos: pctOf(p.now.spend * GST_MULTIPLIER, p.detail.coveredSales), tacos: null,
     });
     campaigns.push({ key: p.key, label: p.label, day, spendOnly: true, best: [], losing: [], top: campaignStatsFromSpend(p.now.campaigns).slice(0, 5) });
   }
@@ -188,13 +197,13 @@ export function buildDigest(input: DigestInput): DigestData {
   const tacosSales = salesRows.reduce((t, r) => t + (r.sales ?? 0), 0);
   const tacosSpend = salesRows.reduce((t, r) => t + (r.key === "shopify" ? paidSpend : r.adSpend ?? 0), 0);
 
-  const insights = snaps.flatMap((s) => platformInsights(s));
+  const insights = snaps.flatMap((s) => platformInsights(s, true));
 
   return {
     day, rows,
     total: {
       sales, salesGrowth: growthPct(sales, salesPrev), orders: salesRows.reduce((t, r) => t + (r.orders ?? 0), 0),
-      adSpend, adSpendGst: adSpend * GST_MULTIPLIER, adSales, roas: ratio(adSales, adSpend),
+      adSpend, adSpendGst: adSpend * GST_MULTIPLIER, adSales, roas: ratio(adSales, adSpend * GST_MULTIPLIER), acos: pctOf(adSpend * GST_MULTIPLIER, adSales),
       tacos: tacosSales > 0 ? ((tacosSpend * GST_MULTIPLIER) / tacosSales) * 100 : null,
     },
     good: insights.filter((i) => i.tone === "good"),

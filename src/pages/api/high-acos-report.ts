@@ -139,17 +139,22 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       const totalSpend = perDay.reduce((a, d) => a + d.rows.reduce((b, r) => b + (Number(r.spend) || 0), 0), 0);
       const totalSales = perDay.reduce((a, d) => a + d.rows.reduce((b, r) => b + (Number(r.sales) || 0), 0), 0);
       const flaggedSpend = campaigns.reduce((a, c) => a + c.spend, 0);
+      // GST once, from the raw spend: the email and CSV show these, never the raw figures.
+      const totalSpendWithTax = spendWithTax(totalSpend);
+      const flaggedSpendWithTax = spendWithTax(flaggedSpend);
+      const overallAcos = totalSales > 0 ? (totalSpendWithTax / totalSales) * 100 : null;
+      const overallRoas = totalSpendWithTax > 0 ? totalSales / totalSpendWithTax : null;
       // Yesterday missing for this channel = its sheet was not in the upload, not "nothing above the limit".
       const uploaded = rows.some((r) => r.date === lastDate);
       // TACOS = the channel's Spend with Tax ÷ its total sales, every order (7 Dec 2026).
       const orderSales = channelSales[ch.key] ?? null;
       const tacos = orderSales != null && orderSales > 0 && totalSpend > 0 ? spendWithTax(totalSpend) / orderSales : null;
-      return { ...ch, campaigns, totalSpend, totalSales, orderSales, tacos, flaggedSpend, uploaded };
+      return { ...ch, campaigns, totalSpend, totalSpendWithTax, totalSales, orderSales, tacos, flaggedSpend, flaggedSpendWithTax, overallAcos, overallRoas, uploaded };
     });
     const flagged = channels.reduce((a, c) => a + c.campaigns.length, 0);
     const summary = {
       dates, threshold: limit, campaigns: flagged,
-      channels: channels.map((c) => ({ key: c.key, campaigns: c.campaigns.length, totalSpend: c.totalSpend, totalSales: c.totalSales, orderSales: c.orderSales, tacos: c.tacos, flaggedSpend: c.flaggedSpend, uploaded: c.uploaded })),
+      channels: channels.map((c) => ({ key: c.key, campaigns: c.campaigns.length, totalSpend: c.totalSpend, totalSpendWithTax: c.totalSpendWithTax, totalSales: c.totalSales, orderSales: c.orderSales, tacos: c.tacos, overallAcos: c.overallAcos, overallRoas: c.overallRoas, flaggedSpend: c.flaggedSpend, flaggedSpendWithTax: c.flaggedSpendWithTax, uploaded: c.uploaded })),
     };
 
     if (dryRun) return res.status(200).json({ ...summary, dryRun: true, rows: channels.map((c) => ({ key: c.key, campaigns: c.campaigns })) });
