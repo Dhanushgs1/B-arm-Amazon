@@ -95,6 +95,27 @@ export function unmappedKpi(items: readonly unknown[] | undefined, failed: boole
   return { value: String(items.length), ok: items.length === 0 };
 }
 
+/**
+ * ERP cutoff: the latest day every marketplace (Amazon, Flipkart, Meesho) has ERP data for = the oldest of their
+ * newest days. Website and Seller Flex are not part of it (Seller Flex has its own freshness warning). Null when a
+ * marketplace has no data.
+ */
+export function fcErpCutoff(sources: readonly FcSourceDate[]): string | null {
+  const days: string[] = [];
+  for (const ch of ["amazon", "flipkart", "meesho"]) {
+    const newest = sources.filter((s) => s.channel === ch && s.max_day).map((s) => s.max_day as string).sort().at(-1);
+    if (!newest) return null;
+    days.push(newest);
+  }
+  return days.sort()[0];
+}
+
+/** Default as-of: yesterday, but never later than the ERP cutoff (dynamic, from fc_source_dates). */
+export function fcDefaultAsOf(yesterday: string, sources: readonly FcSourceDate[] | undefined): string {
+  const cutoff = sources ? fcErpCutoff(sources) : null;
+  return cutoff && cutoff < yesterday ? cutoff : yesterday;
+}
+
 /** Banner text for the data-up-to line, or null when every channel is current. */
 export function sourceCheckNotice(failed: boolean, stale: string[]): string | null {
   if (failed) return "Couldn't check how recent each channel's data is, so a stale source would not be flagged. Reload the page before trusting the last 30 days.";

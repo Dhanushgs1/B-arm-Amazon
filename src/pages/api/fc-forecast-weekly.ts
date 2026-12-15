@@ -27,6 +27,7 @@ export const config = { maxDuration: 300 };
 const IST_OFFSET_MS = 330 * 60 * 1000;
 
 const fcWeeklyDeps: FcWeeklyDeps = {
+  sourceDates: fetchFcSourceDates,
   async loadData(asOf, from) {
     const [lines, map, products, sources] = await Promise.all([fetchFcLines(from, asOf), fetchFcMap(), fetchFcProductList(), fetchFcSourceDates()]);
     return { lines, map, products, sources };

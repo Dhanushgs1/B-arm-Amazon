@@ -42,3 +42,36 @@ test("ERP-only FC SQL migration reads no daily table", () => {
   assert.doesNotMatch(sql, DAILY);
   for (const t of ["amazon_orders", "fk_orders", "meesho_barm_ord", "barm_sellerflex_shipments"]) assert.match(sql, new RegExp(t));
 });
+
+import { fcErpCutoff, fcDefaultAsOf, staleChannels } from "./fcForecastRules.ts";
+import { runFcWeekly } from "./fcWeekly.ts";
+
+const src = (am: string, fk: string, ms: string) => [
+  { channel: "amazon", source: "amazon_orders", max_day: am }, { channel: "flipkart", source: "fk_orders", max_day: fk },
+  { channel: "meesho", source: "meesho_barm_ord", max_day: ms }, { channel: "website", source: "barm_shopify_orders_summary", max_day: "2026-12-15" },
+  { channel: "sellerflex", source: "barm_sellerflex_shipments", max_day: "2026-11-17" },
+];
+
+test("ERP cutoff = oldest newest day of the three marketplaces; default as-of follows it dynamically", () => {
+  assert.equal(fcErpCutoff(src("2026-12-10", "2026-12-10", "2026-12-10")), "2026-12-10");
+  assert.equal(fcErpCutoff(src("2026-12-12", "2026-12-10", "2026-12-11")), "2026-12-10");
+  assert.equal(fcDefaultAsOf("2026-12-14", src("2026-12-10", "2026-12-10", "2026-12-10")), "2026-12-10");
+  assert.equal(fcDefaultAsOf("2026-12-14", src("2026-12-20", "2026-12-20", "2026-12-20")), "2026-12-14"); // never after yesterday
+  assert.equal(fcDefaultAsOf("2026-12-14", undefined), "2026-12-14");
+  assert.equal(fcErpCutoff([{ channel: "amazon", source: "amazon_orders", max_day: "2026-12-10" }]), null);
+});
+
+test("at the cutoff the marketplaces are not stale, Seller Flex still is (warning stays visible)", () => {
+  assert.deepEqual(staleChannels(src("2026-12-10", "2026-12-10", "2026-12-10"), "2026-12-10"), ["sellerflex"]);
+});
+
+test("weekly job uses the same cutoff: yesterday Mon 14 Dec but ERP ends 10 Dec → Sunday on/before 10 Dec", async () => {
+  let asOfSeen = "";
+  const deps = {
+    sourceDates: async () => src("2026-12-10", "2026-12-10", "2026-12-10"),
+    snapshotsFor: async (a: string) => { asOfSeen = a; return [{ status: "sent" }]; },
+  } as never;
+  const r = await runFcWeekly(deps, { trigger: "cron", yesterday: "2026-12-14", isMonday: true, to: "x@example.com" } as never);
+  assert.equal(r.asOf, "2026-12-06");
+  assert.equal(asOfSeen, "2026-12-06");
+});

@@ -13,7 +13,7 @@ import { KPICard } from "@/components/KPICard";
 import { QueryErrorState } from "@/components/QueryErrorState";
 import { supabasePublic } from "@/lib/amazonReportUpload";
 import { FC_KEYS, fetchFcLines, fetchFcMap, fetchFcProductList, fetchFcProductNames, fetchFcSourceDates, saveSkuMappings } from "@/lib/fcForecastData";
-import { fcFileName, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL } from "@/lib/fcForecastRules";
+import { fcDefaultAsOf, fcFileName, rangeLabel, staleChannels, sourceCheckNotice, unmappedKpi, yesterdayIst, FC_CHANNELS, FC_CHANNEL_LABEL } from "@/lib/fcForecastRules";
 import { CHANNEL_LABEL, NA, type FcEngineResult, type FcForecastRow, type FcMapRow, type FcUnmappedRow, type LookupMode } from "@/lib/fcEngine";
 import { runFcForecast, fcWindows } from "@/lib/fcForecastRun";
 import { normalizeSku } from "@/lib/sellerFlexShipments";
@@ -38,7 +38,7 @@ const sortVal = (r: FcForecastRow, k: SortKey): number | string => {
 export default function FcForecastPage() {
   const qc = useQueryClient();
   const yesterday = yesterdayIst();
-  const [asOf, setAsOf] = useState(yesterday);
+  const [pickedAsOf, setAsOf] = useState<string | null>(null);
   const [mode, setMode] = useState<LookupMode>("excel");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "minStock", desc: true });
@@ -48,16 +48,20 @@ export default function FcForecastPage() {
   const fileRef = useRef<HTMLInputElement>(null);
 
   // The same windows and run as the weekly job and the download (src/lib/fcForecastRun.ts).
+  const sources = useQuery({ queryKey: FC_KEYS.sources, queryFn: fetchFcSourceDates });
+  // Default as-of = the latest day every marketplace has ERP data for (never later than yesterday); the user can pick another.
+  const asOf = pickedAsOf ?? fcDefaultAsOf(yesterday, sources.data);
+  const sourcesSettled = sources.isSuccess || sources.isError;
   const { months, last30: l30, from } = fcWindows(asOf);
 
   const lines = useQuery({
     queryKey: FC_KEYS.lines(from, asOf),
     queryFn: () => fetchFcLines(from, asOf, (d, t) => setProgress([d, t])),
     staleTime: 5 * 60 * 1000,
+    enabled: pickedAsOf !== null || sourcesSettled,
   });
   const map = useQuery({ queryKey: FC_KEYS.map, queryFn: fetchFcMap });
   const productList = useQuery({ queryKey: FC_KEYS.productList, queryFn: fetchFcProductList });
-  const sources = useQuery({ queryKey: FC_KEYS.sources, queryFn: fetchFcSourceDates });
   const productNames = useQuery({ queryKey: FC_KEYS.products, queryFn: () => fetchFcProductNames(map.data ?? []), enabled: !!map.data, staleTime: 10 * 60 * 1000 });
 
   // Both lookups from the same data: "excel" is what the manual sheet does, "cleaned" is shown beside it.

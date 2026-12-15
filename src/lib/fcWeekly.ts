@@ -10,7 +10,7 @@
 import type { FcLine, FcMapRow } from "./fcEngine.ts";
 import { NA } from "./fcEngine.ts";
 import type { FcSourceDate } from "./fcForecastRules.ts";
-import { fcFileName, rangeLabel, FC_CHANNEL_LABEL } from "./fcForecastRules.ts";
+import { fcDefaultAsOf, fcFileName, rangeLabel, FC_CHANNEL_LABEL } from "./fcForecastRules.ts";
 import { fcWeeklyAsOf, fcWindows, runFcForecast, snapshotRows, validateFcData, weekChanges, type FcCheck, type FcRun, type FcSnapshotRow, type FcWeekChange } from "./fcForecastRun.ts";
 
 export const FC_SNAPSHOT_TABLE = "fc_forecast_snapshots";
@@ -32,6 +32,8 @@ export interface FcSnapshotRecord {
 }
 
 export interface FcWeeklyDeps {
+  /** fc_source_dates(); used for the ERP cutoff before the as-of date is chosen (optional). */
+  sourceDates?(): Promise<FcSourceDate[]>;
   loadData(asOf: string, from: string): Promise<{ lines: FcLine[]; map: FcMapRow[]; products: string[]; sources: FcSourceDate[] }>;
   /** Snapshots already stored for this as-of date (any status). */
   snapshotsFor(asOf: string): Promise<{ status: string }[]>;
@@ -122,7 +124,10 @@ export function fcWeeklyHtml(run: FcRun, checks: FcCheck[], changes: FcWeekChang
 const toBase64 = (bytes: Uint8Array) => (typeof Buffer !== "undefined" ? Buffer.from(bytes).toString("base64") : btoa(String.fromCharCode(...bytes)));
 
 export async function runFcWeekly(deps: FcWeeklyDeps, opt: FcWeeklyOptions): Promise<FcWeeklyResult> {
-  const asOf = fcWeeklyAsOf(opt.yesterday);
+  // Same ERP cutoff as the page's default as-of date (fcDefaultAsOf): never forecast past what the ERP holds.
+  let sourceDays: FcSourceDate[] | undefined;
+  try { sourceDays = deps.sourceDates ? await deps.sourceDates() : undefined; } catch { sourceDays = undefined; }
+  const asOf = fcWeeklyAsOf(fcDefaultAsOf(opt.yesterday, sourceDays));
   const recipients = opt.to ? `to: ${opt.to}${opt.cc ? ` | cc: ${opt.cc}` : ""}` : "";
 
   if (opt.trigger === "cron") {
